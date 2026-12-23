@@ -1,0 +1,158 @@
+namespace cljs_ts.ir
+
+pub const NO_EXPR: u32 = 0xFFFF_FFFFu32
+
+pub struct FnArity {
+    params: Vec<str>
+    rest_param: str
+    body: u32
+    has_recur: bool
+}
+
+pub struct ProtoMethodImpl {
+    proto_ns: str
+    proto_name: str
+    method_name: str
+    params: Vec<str>
+    body: u32
+}
+
+pub struct ProtoImpl {
+    proto_ns: str
+    proto_name: str
+    methods: Vec<ProtoMethodImpl>
+}
+
+pub struct CaseClause {
+    tests: Vec<u32>
+    body: u32
+}
+
+pub struct JsObjEntry {
+    key: str
+    val: u32
+}
+
+pub struct LetBinding {
+    name: str
+    init: u32
+}
+
+pub struct BindPair {
+    var_ns: str
+    var_name: str
+    val: u32
+}
+
+pub enum ExprKind {
+    Nil
+    Bool { val: bool }
+    Int { raw: str }
+    Float { raw: str }
+    Str { val: str }
+    Regex { pattern: str }
+    Keyword { ns: str, name: str }
+    SymbolLit { ns: str, name: str }
+    Local { name: str }
+    VarRef { ns: str, name: str }
+    JsGlobal { path: str }
+    NpmRef { pkg_var: str, prop: str }
+    Vector { items: Vec<u32> }
+    Map { entries: Vec<u32> }
+    Set { items: Vec<u32> }
+    ListLit { items: Vec<u32> }
+    JsArray { items: Vec<u32> }
+    JsObject { entries: Vec<JsObjEntry> }
+    Quote { form_id: u32 }
+    Def { name: str, init: u32, is_export: bool, is_fn: bool, doc: str }
+    Do { exprs: Vec<u32> }
+    If { test_e: u32, then_e: u32, else_e: u32 }
+    Let { bindings: Vec<LetBinding>, body: u32 }
+    Letfn { fns: Vec<LetBinding>, body: u32 }
+    Loop { bindings: Vec<LetBinding>, body: u32 }
+    Recur { args: Vec<u32> }
+    Fn { name: str, arities: Vec<FnArity> }
+    Call { callee: u32, args: Vec<u32> }
+    MethodCall { target: u32, method: str, args: Vec<u32> }
+    PropGet { target: u32, prop: str }
+    New { ctor: u32, args: Vec<u32> }
+    SetBang { target: u32, value: u32 }
+    Throw { err: u32 }
+    Try { body: u32, catch_var: str, catch_body: u32, finally_body: u32 }
+    Case { expr: u32, clauses: Vec<CaseClause>, default_e: u32 }
+    DefMulti { name: str, dispatch_fn: u32, hierarchy: u32, is_export: bool }
+    DefMethod { multi: u32, dispatch_val: u32, fn_e: u32 }
+    DefProtocol { name: str, methods: Vec<str> }
+    DefType { name: str, fields: Vec<str>, is_record: bool, impls: Vec<ProtoImpl> }
+    Reify { impls: Vec<ProtoImpl> }
+    ExtendType { target_expr: u32, target_name: str, impls: Vec<ProtoImpl> }
+    Binding { pairs: Vec<BindPair>, body: u32 }
+    VarObj { ns: str, name: str }
+    Exists { path: str }
+}
+
+pub struct ExprNode {
+    kind: ExprKind
+    span: cljs_ts.span.Span
+}
+
+pub struct ExprPool {
+    nodes: Vec<ExprNode>
+}
+
+pub fn ExprPool.new() -> ExprPool {
+    ExprPool { nodes: Vec.with_capacity<ExprNode>(256) }
+}
+
+pub fn ExprPool.add(mut ep: ExprPool, move kind: ExprKind, span: cljs_ts.span.Span) -> u32 {
+    let id = ep.nodes.len().to_u32()
+    ep.nodes.push(ExprNode { kind: move kind, span })
+    id
+}
+
+/// Shared semantic representation of a top-level definition (consumed by both JS codegen and `.d.ts` emitter).
+pub struct DefIr {
+    name: str
+    is_export: bool
+    is_private: bool
+    is_fn: bool
+    doc: str
+    /// Parameter names per arity (each arity may end with ["&", rest_name]).
+    arglists: Vec<Vec<str>>
+    /// FormId in `NsIr.pool` for the Malli `:schema` metadata (`NO_FORM` if none).
+    schema_form: u32
+    /// FormId in `NsIr.pool` for the raw initializer expression (used for `.cljs`-local schema defs).
+    init_form: u32
+    /// FormId in `NsIr.pool` for var-level `:ts/overloads` metadata (`NO_FORM` if none).
+    overloads_form: u32
+    /// FormId in `NsIr.pool` for `:ts/preserves-kind` metadata (`NO_FORM` if none).
+    preserves_kind_form: u32
+    span: cljs_ts.span.Span
+}
+
+/// Shared semantic representation of an `(mr/def ::key [doc] schema)` registration.
+pub struct SchemaDefIr {
+    key_ns: str
+    key_name: str
+    doc: str
+    schema_form: u32
+    span: cljs_ts.span.Span
+}
+
+/// Complete analyzed namespace unit shared by runtime JS emission and TypeScript declaration emission.
+pub struct NsIr {
+    ns: str
+    rel_path: str
+    source_path: str = ""
+    source_text: str = ""
+    source_hash: u64
+    decl: cljs_ts.ns_graph.NsDecl
+    pool: cljs_ts.edn.FormPool
+    exprs: ExprPool
+    top_exprs: Vec<u32>
+    defs: Vec<DefIr>
+    schema_defs: Vec<SchemaDefIr>
+    /// All local var names defined in this namespace (for unqualified resolution).
+    defined_vars: Set<str>
+    diagnostics: Vec<cljs_ts.span.Diagnostic>
+}

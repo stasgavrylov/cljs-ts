@@ -1,0 +1,470 @@
+namespace cljs_ts.ns_graph
+
+pub struct NpmRequire {
+    pkg: str
+    alias: str
+    default_alias: str
+    refers: Vec<str>
+}
+
+pub struct NsDecl {
+    ns: str
+    req_ns: Vec<str>
+    require_macros: Vec<str>
+    /// Map from alias name -> full target namespace name (includes `:as` and `:as-alias`).
+    aliases: Map<str, str>
+    /// Map from referred symbol name -> (target_ns, orig_name).
+    refers: Map<str, (str, str)>
+    /// Map from referred macro name -> (target_ns, orig_name).
+    macro_refers: Map<str, (str, str)>
+    /// Map from macro alias -> full macro namespace name.
+    macro_aliases: Map<str, str>
+    /// Imported Closure/host classes: short_name -> full_name.
+    imports: Map<str, str>
+    npm_requires: Vec<NpmRequire>
+    excluded_core: Set<str>
+}
+
+pub fn NsDecl.empty(ns: str) -> NsDecl {
+    NsDecl {
+        ns: ns.clone()
+        req_ns: []
+        require_macros: []
+        aliases: Map.new()
+        refers: Map.new()
+        macro_refers: Map.new()
+        macro_aliases: Map.new()
+        imports: Map.new()
+        npm_requires: []
+        excluded_core: Set.new()
+    }
+}
+
+priv fn push_unique(mut xs: Vec<str>, val: str) {
+    for i in 0..xs.len() {
+        if xs[i] == val { return }
+    }
+    xs.push(val.clone())
+}
+
+priv fn parse_refer_vec(
+    pool: cljs_ts.edn.FormPool,
+    vec_id: u32,
+    target_ns: str,
+    mut out_refers: Map<str, (str, str)>,
+) {
+    let items: Vec<u32> = match pool.nodes[vec_id.to_u64()].kind {
+        .Vector { items } | .List { items } => items.clone()
+        _ => return
+    }
+    for i in 0..items.len() {
+        if pool.sym_full_name(items[i]) is .Some(sym) {
+            out_refers.insert(sym.clone(), (target_ns.clone(), sym))
+        }
+    }
+}
+
+priv fn parse_rename_map(
+    pool: cljs_ts.edn.FormPool,
+    map_id: u32,
+    target_ns: str,
+    mut out_refers: Map<str, (str, str)>,
+) {
+    let entries: Vec<u32> = match pool.nodes[map_id.to_u64()].kind {
+        .Map { entries } => entries.clone()
+        _ => return
+    }
+    let i: u64 = 0
+    while i + 1 < entries.len() {
+        let orig = pool.sym_full_name(entries[i]) ?? ""
+        let renamed = pool.sym_full_name(entries[i + 1]) ?? ""
+        if !orig.is_empty() && !renamed.is_empty() {
+            out_refers.insert(renamed, (target_ns.clone(), orig))
+        }
+        i += 2
+    }
+}
+
+priv fn parse_require_spec(
+    pool: cljs_ts.edn.FormPool,
+    spec_id: u32,
+    prefix: str,
+    is_macro_clause: bool,
+    mut decl: NsDecl,
+) {
+    let idx = spec_id.to_u64()
+    if idx >= pool.nodes.len() { return }
+    // Bare symbol
+    if pool.sym_full_name(spec_id) is .Some(sym) {
+        let full = if prefix.is_empty() { sym } else { "$prefix.$sym" }
+        if is_macro_clause {
+            push_unique(mut decl.require_macros, full)
+        } else {
+            push_unique(mut decl.req_ns, full)
+        }
+        return
+    }
+    // Bare string npm require
+    if pool.str_val(spec_id) is .Some(pkg) {
+        decl.npm_requires.push(NpmRequire { pkg, alias: "", default_alias: "", refers: [] })
+        return
+    }
+    let items: Vec<u32> = match pool.nodes[idx].kind {
+        .Vector { items } | .List { items } => items.clone()
+        _ => return
+    }
+    if items.len() == 0 { return }
+
+    // String npm require spec: ["dayjs" :as dayjs] or ["dayjs" :default dayjs :refer [x]]
+    if pool.str_val(items[0]) is .Some(pkg) {
+        let alias = ""
+        let default_alias = ""
+        let refers: Vec<str> = []
+        let i: u64 = 1
+        while i + 1 < items.len() {
+            let opt = pool.kw_full_name(items[i]) ?? ""
+            if opt == "as" {
+                alias = pool.sym_full_name(items[i + 1]) ?? ""
+            } else if opt == "default" {
+                default_alias = pool.sym_full_name(items[i + 1]) ?? ""
+            } else if opt == "refer" {
+                let ritems: Vec<u32> = match pool.nodes[items[i + 1].to_u64()].kind {
+                    .Vector { items: vi } | .List { items: vi } => vi.clone()
+                    _ => []
+                }
+                for j in 0..ritems.len() {
+                    if pool.sym_full_name(ritems[j]) is .Some(s) {
+                        refers.push(s)
+                    }
+                }
+            }
+            i += 2
+        }
+        decl.npm_requires.push(NpmRequire { pkg, alias, default_alias, refers: move refers })
+        return
+    }
+
+    let .Some(head_sym) = pool.sym_full_name(items[0]) else { return }
+    // Prefix list: (prefix sub1 [sub2 :as x]) when second element is NOT a keyword
+    if items.len() > 1 && pool.kw_full_name(items[1]) is .None {
+        let new_prefix = if prefix.is_empty() { head_sym } else { "$prefix.$head_sym" }
+        for i in 1..items.len() {
+            parse_require_spec(pool, items[i], new_prefix, is_macro_clause, mut decl)
+        }
+        return
+    }
+
+    let full = if prefix.is_empty() { head_sym } else { "$prefix.$head_sym" }
+    let as_alias_only = false
+    let i: u64 = 1
+    while i + 1 < items.len() {
+        let opt = pool.kw_full_name(items[i]) ?? ""
+        let val = items[i + 1]
+        if opt == "as" {
+            if pool.sym_full_name(val) is .Some(a) {
+                if is_macro_clause {
+                    decl.macro_aliases.insert(a.clone(), full.clone())
+                }
+                decl.aliases.insert(a, full.clone())
+            }
+        } else if opt == "as-alias" {
+            as_alias_only = true
+            if pool.sym_full_name(val) is .Some(a) {
+                decl.aliases.insert(a, full.clone())
+            }
+        } else if opt == "refer" {
+            if is_macro_clause {
+                parse_refer_vec(pool, val, full, mut decl.macro_refers)
+            } else {
+                parse_refer_vec(pool, val, full, mut decl.refers)
+            }
+        } else if opt == "rename" {
+            if is_macro_clause {
+                parse_rename_map(pool, val, full, mut decl.macro_refers)
+            } else {
+                parse_rename_map(pool, val, full, mut decl.refers)
+            }
+        } else if opt == "refer-macros" {
+            push_unique(mut decl.require_macros, full)
+            parse_refer_vec(pool, val, full, mut decl.macro_refers)
+        } else if opt == "include-macros" {
+            push_unique(mut decl.require_macros, full)
+        }
+        i += 2
+    }
+    if !as_alias_only {
+        if is_macro_clause {
+            push_unique(mut decl.require_macros, full)
+        } else {
+            push_unique(mut decl.req_ns, full)
+        }
+    }
+}
+
+/// Parses the `(ns ...)` form from a file's top-level forms.
+pub fn parse_ns_decl(pool: cljs_ts.edn.FormPool, forms: Vec<u32>, fallback_ns: str) -> NsDecl {
+    for fi in 0..forms.len() {
+        let fid = forms[fi]
+        let items: Vec<u32> = match pool.nodes[fid.to_u64()].kind {
+            .List { items } => items.clone()
+            _ => continue
+        }
+        if items.len() < 2 || !pool.is_sym(items[0], "ns") {
+            continue
+        }
+        let ns_name = pool.sym_full_name(items[1]) ?? fallback_ns
+        let decl = NsDecl.empty(ns_name)
+        for ci in 2..items.len() {
+            let clause: Vec<u32> = match pool.nodes[items[ci].to_u64()].kind {
+                .List { items: ci_items } => ci_items.clone()
+                _ => continue
+            }
+            if clause.len() == 0 { continue }
+            let kind = pool.kw_full_name(clause[0]) ?? ""
+            if kind == "require" || kind == "use" {
+                for si in 1..clause.len() {
+                    parse_require_spec(pool, clause[si], "", false, mut decl)
+                }
+            } else if kind == "require-macros" {
+                for si in 1..clause.len() {
+                    parse_require_spec(pool, clause[si], "", true, mut decl)
+                }
+            } else if kind == "import" {
+                for si in 1..clause.len() {
+                    let spec = clause[si]
+                    if pool.sym_full_name(spec) is .Some(full_cls) {
+                        let segs = full_cls.split(".")
+                        if segs.len() > 0 {
+                            decl.imports.insert(segs[segs.len() - 1].clone(), full_cls)
+                        }
+                    } else {
+                        let sitems: Vec<u32> = match pool.nodes[spec.to_u64()].kind {
+                            .List { items: li } | .Vector { items: li } => li.clone()
+                            _ => []
+                        }
+                        if sitems.len() >= 2 {
+                            let pkg = pool.sym_full_name(sitems[0]) ?? ""
+                            for k in 1..sitems.len() {
+                                if pool.sym_full_name(sitems[k]) is .Some(cls) {
+                                    decl.imports.insert(cls.clone(), "$pkg.$cls")
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if kind == "refer-clojure" {
+                let k: u64 = 1
+                while k + 1 < clause.len() {
+                    let opt = pool.kw_full_name(clause[k]) ?? ""
+                    if opt == "exclude" {
+                        let eitems: Vec<u32> = match pool.nodes[clause[k + 1].to_u64()].kind {
+                            .Vector { items: ei } | .List { items: ei } => ei.clone()
+                            _ => []
+                        }
+                        for e in 0..eitems.len() {
+                            if pool.sym_full_name(eitems[e]) is .Some(s) {
+                                let _ = decl.excluded_core.insert(move s)
+                            }
+                        }
+                    }
+                    k += 2
+                }
+            }
+        }
+        return decl
+    }
+    NsDecl.empty(fallback_ns)
+}
+
+/// Parses `:builds -> :app -> :entries` from `shadow-cljs.edn`.
+pub fn read_shadow_entries(shadow_edn_text: str) -> Vec<str> fails { cljs_ts.reader.ReadError } {
+    let pool = cljs_ts.edn.FormPool.new()
+    let forms = cljs_ts.reader.read_all(shadow_edn_text, 0, ["clj"], mut pool)?
+    let entries: Vec<str> = []
+    if forms.len() == 0 { return entries }
+    let .Some(builds) = pool.map_get_kw(forms[0], "", "builds") else { return entries }
+    let .Some(app) = pool.map_get_kw(builds, "", "app") else { return entries }
+    let .Some(ent_vec) = pool.map_get_kw(app, "", "entries") else { return entries }
+    let items: Vec<u32> = match pool.nodes[ent_vec.to_u64()].kind {
+        .Vector { items } | .List { items } => items.clone()
+        _ => return entries
+    }
+    for i in 0..items.len() {
+        if pool.sym_full_name(items[i]) is .Some(ns) {
+            entries.push(ns)
+        }
+    }
+    entries
+}
+
+pub fn read_shadow_aliases(shadow_edn_text: str) -> Vec<str> fails { cljs_ts.reader.ReadError } {
+    let pool = cljs_ts.edn.FormPool.new()
+    let forms = cljs_ts.reader.read_all(shadow_edn_text, 0, ["clj"], mut pool)?
+    let aliases: Vec<str> = []
+    if forms.len() > 0 {
+        if pool.map_get_kw(forms[0], "", "deps") is .Some(deps_map) {
+            if pool.map_get_kw(deps_map, "", "aliases") is .Some(al_vec) {
+                let items: Vec<u32> = match pool.nodes[al_vec.to_u64()].kind {
+                    .Vector { items } | .List { items } => items.clone()
+                    _ => []
+                }
+                for i in 0..items.len() {
+                    match pool.nodes[items[i].to_u64()].kind {
+                        .Keyword { name, .. } => aliases.push(name.clone())
+                        .Symbol { name, .. } => aliases.push(name.clone())
+                        _ => ()
+                    }
+                }
+            }
+        }
+    }
+    if aliases.len() == 0 {
+        aliases.push("cljs")
+    }
+    aliases
+}
+
+pub struct ParsedUnit {
+    ns: str
+    rel_path: str
+    source_path: str = ""
+    source_text: str = ""
+    source_hash: u64
+    decl: NsDecl
+    pool: cljs_ts.edn.FormPool
+    forms: Vec<u32>
+}
+
+pub struct GraphError {
+    message: str
+}
+
+/// Discovers, reads, and topologically sorts all reachable CLJS namespaces from `entries`.
+pub fn load_reachable_graph(
+    cp: cljs_ts.classpath.Classpath,
+    entries: Vec<str>,
+    features: Vec<str>,
+) -> Vec<ParsedUnit> needs { std.sys.Fs } fails { GraphError } {
+    let visited: Set<str> = Set.new()
+    let units_by_ns: Map<str, ParsedUnit> = Map.new()
+    let queue: Vec<str> = []
+    for i in 0..entries.len() {
+        queue.push(entries[i].clone())
+    }
+    let next_file_id: u32 = 1
+
+    let qi: u64 = 0
+    while qi < queue.len() {
+        let ns = queue[qi].clone()
+        qi += 1
+        if visited.contains(ns) || ns == "cljs.core" || ns == "clojure.core" ||
+           ns.starts_with("goog.") || ns == "goog" {
+            continue
+        }
+        let _ = visited.insert(ns.clone())
+        let .Some(rel_path) = cp.resolve_cljs(ns) else {
+            // Skip host/js-only or missing optional namespaces cleanly
+            continue
+        }
+        let src = cp.read_source(rel_path) catch {
+            cljs_ts.classpath.CpError { message } => fail GraphError { message }
+        }
+        let source_path = cp.source_display_path(rel_path)
+        let source_hash = std.hash.xxh64(src, 0u64)
+        let pool = cljs_ts.edn.FormPool.new()
+        let forms = cljs_ts.reader.read_all(src, next_file_id, features, mut pool) catch {
+            cljs_ts.reader.ReadError { message, span } => fail GraphError {
+                message: "read error in $ns ($rel_path:${span.line}:${span.col}): $message"
+            }
+        }
+        next_file_id += 1
+        let decl = parse_ns_decl(pool, forms, ns)
+        pool.resolve_auto_keywords(decl.ns, decl.aliases)
+        for ri in 0..decl.req_ns.len() {
+            let req = decl.req_ns[ri].clone()
+            if !visited.contains(req) {
+                queue.push(req)
+            }
+        }
+        let unit = ParsedUnit {
+            ns: ns.clone()
+            rel_path
+            source_path
+            source_text: move src
+            source_hash
+            decl
+            pool
+            forms
+        }
+        units_by_ns.insert(ns, move unit)
+    }
+
+    // Topological sort (DFS post-order, deterministic sorted roots)
+    let all_keys = units_by_ns.keys_view()
+    let sorted_ns: Vec<str> = []
+    for k in all_keys {
+        sorted_ns.push(k.clone())
+    }
+    sorted_ns.sort()
+
+    let state: Map<str, u8> = Map.new() // 1 = visiting, 2 = done
+    let order: Vec<str> = []
+    for i in 0..sorted_ns.len() {
+        topo_visit(sorted_ns[i], units_by_ns, mut state, mut order)
+    }
+
+    let ordered: Vec<ParsedUnit> = Vec.with_capacity<ParsedUnit>(order.len())
+    for i in 0..order.len() {
+        if units_by_ns.remove(order[i]) is .Some(u) {
+            ordered.push(move u)
+        }
+    }
+    ordered
+}
+
+priv fn topo_visit(
+    ns: str,
+    units: Map<str, ParsedUnit>,
+    mut state: Map<str, u8>,
+    mut order: Vec<str>,
+) {
+    let st: u8 = state.lookup(ns) ?? 0u8
+    if st != 0u8 { return }
+    state.insert(ns.clone(), 1u8)
+    if units.get_view(ns) is .Some(u) {
+        let reqs = u.decl.req_ns.clone()
+        reqs.sort()
+        for i in 0..reqs.len() {
+            if units.contains(reqs[i]) {
+                topo_visit(reqs[i], units, mut state, mut order)
+            }
+        }
+    }
+    state.insert(ns.clone(), 2u8)
+    order.push(ns.clone())
+}
+
+test "read shadow-cljs.edn entries/aliases and load reachable namespace graph" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("cljs-ts-ns-graph") { root =>
+            let shadow_txt = """
+            {:deps {:aliases [:cljs]}
+             :builds {:app {:entries [example.app example.util]}}}
+            """
+            let entries = read_shadow_entries(shadow_txt)?
+            assert entries.len() == 2
+            let aliases = read_shadow_aliases(shadow_txt)?
+            assert aliases.len() == 1 && aliases[0] == "cljs"
+
+            std.sys.Fs.make_dir_all(std.path.join(root, "src/example"))?
+            std.sys.Fs.write_atomic(std.path.join(root, "src/example/util.cljc"), "(ns example.util)\n(def k #?(:cljs 1 :clj 2))\n")?
+            std.sys.Fs.write_atomic(std.path.join(root, "src/example/app.cljs"), "(ns example.app (:require [example.util :as u]))\n(def ^:export v u/k)\n")?
+            let cp = cljs_ts.classpath.Classpath.from_entries(root, ["src"])
+            let units = load_reachable_graph(cp, entries, ["cljs", "cljs-release"])?
+            assert units.len() == 2
+            assert units[0].ns == "example.util"
+            assert units[1].ns == "example.app"
+            assert units[1].source_path == "src/example/app.cljs"
+        }?
+    }
+}

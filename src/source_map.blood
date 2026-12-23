@@ -1,0 +1,366 @@
+namespace cljs_ts.source_map
+
+priv const B64_CHARS: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+/// Encodes a signed 64-bit integer as Source Map v3 Base64 VLQ and appends it to `out`.
+pub fn encode_vlq(value: i64, mut out: std.bytes.Bytes) {
+    let alpha: [u8] = B64_CHARS
+    let neg = value < 0i64
+    let mag: u64 = if neg { (-value).to_u64() } else { value.to_u64() }
+    let vlq: u64 = (mag << 1u64) | (if neg { 1u64 } else { 0u64 })
+    while true {
+        let digit: u64 = vlq & 31u64
+        vlq = vlq >> 5u64
+        if vlq > 0u64 {
+            digit = digit | 32u64
+        }
+        out.push_byte(alpha[digit])
+        if vlq == 0u64 {
+            break
+        }
+    }
+}
+
+/// Appends an RFC 8259 JSON-escaped string (with surrounding double quotes) to `out`.
+pub fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    let b: [u8] = s
+    for i in 0..b.len() {
+        let c = b[i]
+        match c {
+            '"' => out.push_str("\\\"")
+            '\\' => out.push_str("\\\\")
+            '\n' => out.push_str("\\n")
+            '\r' => out.push_str("\\r")
+            '\t' => out.push_str("\\t")
+            8u8 => out.push_str("\\b")
+            12u8 => out.push_str("\\f")
+            _ => {
+                if c < 32u8 {
+                    out.push_str("\\u00")
+                    let hi = (c >> 4u8) & 15u8
+                    let lo = c & 15u8
+                    out.push_byte(if hi < 10u8 { '0' + hi } else { 'a' + (hi - 10u8) })
+                    out.push_byte(if lo < 10u8 { '0' + lo } else { 'a' + (lo - 10u8) })
+                } else {
+                    out.push_byte(c)
+                }
+            }
+        }
+    }
+    out.push_byte('"')
+}
+
+/// Streaming Source Map v3 builder synchronized incrementally against an append-only JS output buffer.
+pub struct SourceMapBuilder {
+    enabled: bool
+    synced_len: u64
+    gen_line: u64
+    gen_col: u64
+    emitted_line: u64
+    line_has_segment: bool
+    has_any_mark: bool
+    last_mark_line: u64
+    last_mark_col: u64
+    prev_gen_col: i64
+    prev_src_idx: i64
+    prev_orig_line: i64
+    prev_orig_col: i64
+    prev_name_idx: i64
+    names: Vec<str>
+    name_to_idx: Map<str, u64>
+    mappings: std.bytes.Bytes
+}
+
+pub fn SourceMapBuilder.new(enabled: bool) -> SourceMapBuilder {
+    let cap: u64 = if enabled { 2048 } else { 0 }
+    SourceMapBuilder {
+        enabled
+        synced_len: 0
+        gen_line: 0
+        gen_col: 0
+        emitted_line: 0
+        line_has_segment: false
+        has_any_mark: false
+        last_mark_line: 0
+        last_mark_col: 0
+        prev_gen_col: 0
+        prev_src_idx: 0
+        prev_orig_line: 0
+        prev_orig_col: 0
+        prev_name_idx: 0
+        names: []
+        name_to_idx: Map.new()
+        mappings: std.bytes.Bytes.with_capacity(cap)
+    }
+}
+
+/// Scans newly appended bytes of the JS output buffer to keep `(gen_line, gen_col)` exact.
+/// Columns count UTF-16 code units as required by the Source Map v3 specification.
+pub fn SourceMapBuilder.sync(mut sm: SourceMapBuilder, bytes: [u8]) {
+    if !sm.enabled { return }
+    let n = bytes.len()
+    let i = sm.synced_len
+    while i < n {
+        let c = bytes[i]
+        if c == '\n' {
+            sm.gen_line += 1
+            sm.gen_col = 0
+        } else if (c & 0xC0u8) != 0x80u8 {
+            sm.gen_col += if c >= 0xF0u8 { 2 } else { 1 }
+        }
+        i += 1
+    }
+    sm.synced_len = n
+}
+
+priv fn SourceMapBuilder.intern_name(mut sm: SourceMapBuilder, name: str) -> u64 {
+    if sm.name_to_idx.lookup(name) is .Some(idx) {
+        return idx
+    }
+    let idx = sm.names.len()
+    sm.names.push(name.clone())
+    sm.name_to_idx.insert(name.clone(), idx)
+    idx
+}
+
+/// Records a mapping from the current end of `out_bytes` to `span` (and optional original symbol `name`).
+pub fn SourceMapBuilder.mark(
+    mut sm: SourceMapBuilder,
+    out_bytes: [u8],
+    span: cljs_ts.span.Span,
+    name: str,
+) {
+    if !sm.enabled || span.line == 0 { return }
+    sm.sync(out_bytes)
+    if sm.has_any_mark && sm.gen_line == sm.last_mark_line && sm.gen_col == sm.last_mark_col {
+        return
+    }
+    while sm.emitted_line < sm.gen_line {
+        sm.mappings.push_byte(';')
+        sm.emitted_line += 1
+        sm.prev_gen_col = 0
+        sm.line_has_segment = false
+    }
+    if sm.line_has_segment {
+        sm.mappings.push_byte(',')
+    }
+
+    let gcol = sm.gen_col.to_i64()
+    let oline = (span.line - 1).to_i64()
+    let ocol = if span.col > 0 { (span.col - 1).to_i64() } else { 0i64 }
+
+    encode_vlq(gcol - sm.prev_gen_col, mut sm.mappings)
+    encode_vlq(0i64 - sm.prev_src_idx, mut sm.mappings)
+    encode_vlq(oline - sm.prev_orig_line, mut sm.mappings)
+    encode_vlq(ocol - sm.prev_orig_col, mut sm.mappings)
+
+    sm.prev_gen_col = gcol
+    sm.prev_src_idx = 0
+    sm.prev_orig_line = oline
+    sm.prev_orig_col = ocol
+
+    if !name.is_empty() {
+        let nidx = sm.intern_name(name).to_i64()
+        encode_vlq(nidx - sm.prev_name_idx, mut sm.mappings)
+        sm.prev_name_idx = nidx
+    }
+
+    sm.line_has_segment = true
+    sm.has_any_mark = true
+    sm.last_mark_line = sm.gen_line
+    sm.last_mark_col = sm.gen_col
+}
+
+/// Serializes the accumulated mappings into a valid Source Map v3 JSON document.
+pub fn SourceMapBuilder.finish_json(
+    sm: SourceMapBuilder,
+    js_filename: str,
+    source_path: str,
+    source_content: str,
+) -> str {
+    let cap = sm.mappings.len() + source_content.len() + 256
+    let out = std.bytes.Bytes.with_capacity(cap)
+    out.push_str("{\"version\":3,\"file\":")
+    push_json_str(mut out, js_filename)
+    out.push_str(",\"sources\":[")
+    push_json_str(mut out, source_path)
+    out.push_str("],\"sourcesContent\":[")
+    push_json_str(mut out, source_content)
+    out.push_str("],\"names\":[")
+    for i in 0..sm.names.len() {
+        if i > 0 { out.push_byte(',') }
+        push_json_str(mut out, sm.names[i])
+    }
+    out.push_str("],\"mappings\":")
+    let mappings_str = sm.mappings.to_str() ?? ""
+    push_json_str(mut out, mappings_str)
+    out.push_str("}\n")
+    out.to_str() ?? ""
+}
+
+priv fn decode_b64_digit(c: u8) -> u64 {
+    if c >= 'A' && c <= 'Z' { return (c - 'A').to_u64() }
+    if c >= 'a' && c <= 'z' { return (c - 'a').to_u64() + 26u64 }
+    if c >= '0' && c <= '9' { return (c - '0').to_u64() + 52u64 }
+    if c == '+' { return 62u64 }
+    if c == '/' { return 63u64 }
+    0u64
+}
+
+priv fn decode_vlq_seq(s: str) -> Vec<i64> {
+    let b: [u8] = s
+    let vals: Vec<i64> = []
+    let i: u64 = 0
+    while i < b.len() {
+        let acc: u64 = 0
+        let shift: u64 = 0
+        while i < b.len() {
+            let d = decode_b64_digit(b[i])
+            i += 1
+            acc = acc | ((d & 31u64) << shift)
+            shift += 5
+            if (d & 32u64) == 0u64 { break }
+        }
+        let mag = (acc >> 1u64).to_i64()
+        let v = if (acc & 1u64) == 1u64 { -mag } else { mag }
+        vals.push(v)
+    }
+    vals
+}
+
+test "encode_vlq matches Source Map v3 Base64 VLQ specification" {
+    let cases: Vec<(i64, str)> = [
+        (0, "A"),
+        (1, "C"),
+        (-1, "D"),
+        (15, "e"),
+        (-15, "f"),
+        (16, "gB"),
+        (-16, "hB"),
+        (1000, "w+B"),
+        (-1000, "x+B"),
+    ]
+    for i in 0..cases.len() {
+        let (v, want) = cases[i]
+        let buf = std.bytes.Bytes.new()
+        encode_vlq(v, mut buf)
+        let got = buf.to_str() ?? ""
+        assert got == want
+        let decoded = decode_vlq_seq(got)
+        assert decoded.len() == 1
+        assert decoded[0] == v
+    }
+}
+
+test "SourceMapBuilder produces valid v3 JSON and accurate multi-line VLQ deltas" {
+    let sm = SourceMapBuilder.new(true)
+    let js = std.bytes.Bytes.new()
+    js.push_str("// header\n")
+    // Line 1 (0-based), col 0 -> original line 5 (1-based) -> 4 (0-based), col 1 -> 0
+    sm.mark(js.view_of(), cljs_ts.span.Span { file_id: 1, start: 0, end: 10, line: 5, col: 1 }, "my-fn")
+    js.push_str("const x = ")
+    // Same line 1, col 10 -> original line 5, col 12 -> 11
+    sm.mark(js.view_of(), cljs_ts.span.Span { file_id: 1, start: 11, end: 15, line: 5, col: 12 }, "")
+    js.push_str("42;\n\n")
+    // Line 3 (0-based), col 0 -> original line 10 -> 9, col 3 -> 2, reusing name "my-fn"
+    sm.mark(js.view_of(), cljs_ts.span.Span { file_id: 1, start: 20, end: 25, line: 10, col: 3 }, "my-fn")
+    js.push_str("return x;\n")
+
+    let json = sm.finish_json("demo.js", "cljs/src/demo.cljs", "(ns demo)\n(def my-fn 42)\n")
+    let cur = std.json.Cursor.new(json)
+    assert cur.field("version")?.as_u64()? == 3
+    assert json.contains("\"file\":\"demo.js\"")
+    assert json.contains("\"sources\":[\"cljs/src/demo.cljs\"]")
+    assert json.contains("\"names\":[\"my-fn\"]")
+
+    // Verify exact decoded segments on line 1 (after first ';') and line 3 (after ';;')
+    let m_raw = sm.mappings.to_str() ?? ""
+    let lines = m_raw.split(";")
+    assert lines.len() == 4
+    assert lines[0] == ""
+    let line1_segs = lines[1].split(",")
+    assert line1_segs.len() == 2
+    let s0 = decode_vlq_seq(line1_segs[0])
+    assert s0.len() == 5
+    assert s0[0] == 0 && s0[1] == 0 && s0[2] == 4 && s0[3] == 0 && s0[4] == 0
+    let s1 = decode_vlq_seq(line1_segs[1])
+    assert s1.len() == 4
+    assert s1[0] == 10 && s1[1] == 0 && s1[2] == 0 && s1[3] == 11
+    assert lines[2] == ""
+    let s2 = decode_vlq_seq(lines[3])
+    assert s2.len() == 5
+    // gen_col=0, src=0, orig_line delta = 9-4=5, orig_col delta = 2-11=-9, name_idx delta = 0-0=0
+    assert s2[0] == 0 && s2[1] == 0 && s2[2] == 5 && s2[3] == -9 && s2[4] == 0
+}
+
+test "emit_module_js with source_map maps generated throw line back to exact original CLJS line" {
+    let src = "(ns demo.err)\n\n(defn ^:export explode [x]\n  (let [y (+ x 1)]\n    (throw (js/Error. (str \"boom:\" y)))))\n"
+    let pool = cljs_ts.edn.FormPool.new()
+    let forms = cljs_ts.reader.read_all(src, 1, ["cljs", "cljs-release"], mut pool)?
+    let decl = cljs_ts.ns_graph.parse_ns_decl(pool, forms, "demo.err")
+    let unit = cljs_ts.ns_graph.ParsedUnit {
+        ns: "demo.err"
+        rel_path: "demo/err.cljs"
+        source_path: "cljs/src/demo/err.cljs"
+        source_text: src.clone()
+        source_hash: 0
+        decl
+        pool
+        forms
+    }
+    let ir = cljs_ts.analyzer.analyze_unit(move unit)
+    let emitted = cljs_ts.js_codegen.emit_module_js(ir, Set.new(), "demo.err.js", true)
+    assert emitted.js.ends_with("//# sourceMappingURL=demo.err.js.map\n")
+    let .Some(map_json) = emitted.source_map else {
+        assert false
+        return
+    }
+    let cur = std.json.Cursor.new(map_json)
+    assert cur.field("version")?.as_u64()? == 3
+    assert map_json.contains("\"file\":\"demo.err.js\"")
+    assert map_json.contains("\"sources\":[\"cljs/src/demo/err.cljs\"]")
+    assert map_json.contains("\"sourcesContent\":[\"(ns demo.err)\\n")
+
+    // Locate the generated JS line containing `throw ` (0-based line index)
+    let js_lines = emitted.js.split("\n")
+    let throw_gen_line: u64 = 0
+    let found_throw = false
+    for li in 0..js_lines.len() {
+        if js_lines[li].contains("throw ") {
+            throw_gen_line = li
+            found_throw = true
+            break
+        }
+    }
+    assert found_throw
+
+    // Extract "mappings":"..." from JSON and decode up to throw_gen_line
+    let marker = "\"mappings\":\""
+    let start_idx = map_json.find(marker)? + marker.len()
+    let rest_v: view str = map_json[start_idx..map_json.len()]
+    let rest = rest_v.to_owned()
+    let end_rel = rest.find("\"")?
+    let mappings_v: view str = rest[0..end_rel]
+    let map_lines = mappings_v.to_owned().split(";")
+    assert throw_gen_line < map_lines.len()
+
+    let cur_orig_line: i64 = 0
+    let mapped_throw_orig_line: i64 = -1
+    for li in 0..=throw_gen_line {
+        let line_str = map_lines[li]
+        if line_str.is_empty() { continue }
+        let segs = line_str.split(",")
+        for si in 0..segs.len() {
+            let nums = decode_vlq_seq(segs[si])
+            if nums.len() >= 4 {
+                cur_orig_line += nums[2]
+                if li == throw_gen_line && si == 0 {
+                    mapped_throw_orig_line = cur_orig_line
+                }
+            }
+        }
+    }
+    // Line 5 (1-based) in `src` is `(throw (js/Error. ...))` -> 0-based line 4
+    assert mapped_throw_orig_line == 4
+}

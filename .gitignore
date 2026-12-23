@@ -1,0 +1,10 @@
+# Blood compiler store and build outputs
+.blood/
+cljs_ts
+out/
+
+# Local caches and OS files
+.swc/
+.DS_Store
+*.tmp
+node_modules/

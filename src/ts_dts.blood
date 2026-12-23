@@ -1,0 +1,877 @@
+namespace cljs_ts.ts_dts
+
+pub struct EmittedDts {
+    /// Filename (e.g. `"example.app.d.ts"` or `"cljs.shared.d.ts"`).
+    filename: str
+    content: str
+}
+
+pub struct DtsBuildOutput {
+    files: Vec<EmittedDts>
+    manifest_txt: str
+    module_names: Vec<str>
+    diagnostics: Vec<cljs_ts.ts_schema.SchemaDiag>
+}
+
+priv struct CompiledDefDecl {
+    js_name: str
+    decl_text: str
+    registry_refs: Set<str>
+    input_registry_refs: Set<str>
+    local_defs: Map<str, u32>
+    opaque_brands: Set<str>
+    diagnostics: Vec<cljs_ts.ts_schema.SchemaDiag>
+}
+
+/// Determines whether an exported `DefIr` evaluates to a JavaScript function at runtime
+/// (matching `typeof module.exports[name] === "function"`).
+priv fn def_is_runtime_fn(
+    d: cljs_ts.ir.DefIr,
+    ir: cljs_ts.ir.NsIr,
+    fn_vars: Set<str>,
+) -> bool {
+    if d.is_fn || d.arglists.len() > 0 { return true }
+    if d.init_form == cljs_ts.edn.NO_FORM { return false }
+    let idx = d.init_form.to_u64()
+    if idx >= ir.pool.nodes.len() { return false }
+    match ir.pool.nodes[idx].kind {
+        .Symbol { ns, name } => {
+            let rns = if ns.is_empty() {
+                if ir.decl.refers.lookup(name) is .Some(p) { p.0 } else { ir.ns.clone() }
+            } else {
+                ir.decl.aliases.lookup(ns) ?? ns.clone()
+            }
+            let rnm = if ns.is_empty() {
+                if ir.decl.refers.lookup(name) is .Some(p) { p.1 } else { name.clone() }
+            } else { name.clone() }
+            fn_vars.contains("$rns/$rnm")
+        }
+        .List { items } => {
+            if items.len() == 0 { return false }
+            let h = ir.pool.sym_full_name(items[0]) ?? ""
+            let short = strip_ns(h)
+            match short {
+                "fn" | "fn*" | "comp" | "partial" | "complement" | "juxt" | "every-pred" |
+                "some-fn" | "memoize" | "fnil" | "constantly" | "bounded" | "memoize-bounded" |
+                "memoize-weak" | "memoize-lru" => true
+                _ => false
+            }
+        }
+        _ => false
+    }
+}
+
+priv fn strip_ns(s: str) -> str {
+    let pos = s.find("/") catch { NotFound { .. } => return s.clone() }
+    let v: view str = s[(pos + 1)..s.len()]
+    v.to_owned()
+}
+
+priv fn build_fn_var_set(irs: Vec<cljs_ts.ir.NsIr>) -> Set<str> {
+    let fns: Set<str> = Set.new()
+    for i in 0..irs.len() {
+        let ir = irs[i]
+        for j in 0..ir.defs.len() {
+            let d = ir.defs[j]
+            if d.is_fn || d.arglists.len() > 0 {
+                let _ = fns.insert("${ir.ns}/${d.name}")
+            }
+        }
+    }
+    // Second pass for 1-hop aliases `(def foo other-ns/bar)`
+    for i in 0..irs.len() {
+        let ir = irs[i]
+        for j in 0..ir.defs.len() {
+            let d = ir.defs[j]
+            if def_is_runtime_fn(d, ir, fns) {
+                let _ = fns.insert("${ir.ns}/${d.name}")
+            }
+        }
+    }
+    fns
+}
+
+/// Checks if a schema form is `[:=> ...]` or `[:function ...]`.
+priv fn schema_arities(pool: cljs_ts.edn.FormPool, form_id: u32) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    if form_id == cljs_ts.edn.NO_FORM { return out }
+    let nidx = form_id.to_u64()
+    if nidx >= pool.nodes.len() { return out }
+    if !(pool.nodes[nidx].kind is .Vector { .. }) { return out }
+    let (head, _, children) = cljs_ts.ts_schema.schema_parts(pool, form_id)
+    let hfq = pool.kw_full_name(head) ?? ""
+    if hfq == "=>" && children.len() >= 2 {
+        out.push((children[0], children[1]))
+    } else if hfq == "function" {
+        for i in 0..children.len() {
+            let sub = schema_arities(pool, children[i])
+            for j in 0..sub.len() { out.push(sub[j]) }
+        }
+    }
+    out
+}
+
+priv fn extract_same_as(pool: cljs_ts.edn.FormPool, ret_s: u32) -> Option<(i32, u32, u32)> {
+    if ret_s == cljs_ts.edn.NO_FORM { return .None }
+    let nidx = ret_s.to_u64()
+    if nidx >= pool.nodes.len() { return .None }
+    if !(pool.nodes[nidx].kind is .Vector { .. }) { return .None }
+    let (head, props, children) = cljs_ts.ts_schema.schema_parts(pool, ret_s)
+    if (pool.kw_full_name(head) ?? "") != "schema" || props == cljs_ts.edn.NO_FORM { return .None }
+    let .Some(sa_v) = pool.map_get_kw(props, "ts", "same-as") else { return .None }
+    let arg_idx: i32 = match pool.nodes[sa_v.to_u64()].kind {
+        .Int { raw } => (std.num.parse_i64(raw) catch {
+            Malformed { .. } => -1i64
+            std.Overflow { .. } => -1i64
+        }).to_i32()
+        _ => -1i32
+    }
+    if arg_idx < 0 || children.len() == 0 { return .None }
+    let base_s = children[0]
+    let bound_s = pool.map_get_kw(props, "ts", "generic-bound") ?? base_s
+    .Some((arg_idx, base_s, bound_s))
+}
+
+priv fn extract_overloads(pool: cljs_ts.edn.FormPool, ret_s: u32, def_overloads: u32) -> Vec<u32> {
+    if def_overloads != cljs_ts.edn.NO_FORM {
+        match pool.nodes[def_overloads.to_u64()].kind {
+            .Vector { items } | .List { items } => return items.clone()
+            _ => ()
+        }
+    }
+    if ret_s != cljs_ts.edn.NO_FORM && ret_s.to_u64() < pool.nodes.len() {
+        if pool.nodes[ret_s.to_u64()].kind is .Vector { .. } {
+            let (_, props, _) = cljs_ts.ts_schema.schema_parts(pool, ret_s)
+            if props != cljs_ts.edn.NO_FORM {
+                if pool.map_get_kw(props, "ts", "overloads") is .Some(ov) {
+                    match pool.nodes[ov.to_u64()].kind {
+                        .Vector { items } | .List { items } => return items.clone()
+                        _ => ()
+                    }
+                }
+            }
+        }
+    }
+    []
+}
+
+priv fn extract_predicate_of(pool: cljs_ts.edn.FormPool, ret_s: u32) -> Option<(i32, u32)> {
+    if ret_s == cljs_ts.edn.NO_FORM || ret_s.to_u64() >= pool.nodes.len() { return .None }
+    if !(pool.nodes[ret_s.to_u64()].kind is .Vector { .. }) { return .None }
+    let (_, props, _) = cljs_ts.ts_schema.schema_parts(pool, ret_s)
+    if props == cljs_ts.edn.NO_FORM { return .None }
+    if pool.map_get_kw(props, "ts", "predicate-of") is .Some(pv) {
+        let (pi, ts) = cljs_ts.ts_schema.parse_predicate_of(pool, pv)
+        if ts != cljs_ts.edn.NO_FORM { return .Some((pi, ts)) }
+    }
+    .None
+}
+
+priv fn munge_param_name(raw: str, idx: u64, mut used: Set<str>) -> str {
+    let base = if raw == "&" || raw == "_AMPERSAND_" {
+        "rest"
+    } else {
+        let m = cljs_ts.munge.munge_ident(raw)
+        if cljs_ts.ts_type.is_valid_ts_ident(m) { m } else { "arg$idx" }
+    }
+    if !used.contains(base) {
+        let _ = used.insert(base.clone())
+        return base
+    }
+    let n: u64 = 2
+    while true {
+        let cand = "${base}_$n"
+        if !used.contains(cand) {
+            let _ = used.insert(cand.clone())
+            return cand
+        }
+        n += 1
+    }
+    "arg$idx"
+}
+
+priv fn split_arglist(arglist: Vec<str>) -> (Vec<str>, str) {
+    let fixed: Vec<str> = []
+    let rest_nm = ""
+    let i: u64 = 0
+    while i < arglist.len() {
+        let a = arglist[i]
+        if a == "&" {
+            if i + 1 < arglist.len() { rest_nm = arglist[i + 1].clone() } else { rest_nm = "rest" }
+            break
+        }
+        if a == "_AMPERSAND_" {
+            rest_nm = "rest"
+            break
+        }
+        fixed.push(a.clone())
+        i += 1
+    }
+    (fixed, rest_nm)
+}
+
+/// Infers a precise constant TypeScript type for a `def` without explicit `:schema` when its
+/// initializer is a literal (`RegExp`, `string`, `number`, `boolean`, `null`, JS object/array of literals).
+priv fn infer_const_type_from_init(
+    ir: cljs_ts.ir.NsIr,
+    init_form: u32,
+    mut tp: cljs_ts.ts_type.TsPool,
+) -> u32 {
+    if init_form == cljs_ts.edn.NO_FORM || init_form.to_u64() >= ir.pool.nodes.len() {
+        return tp.unknown()
+    }
+    match ir.pool.nodes[init_form.to_u64()].kind {
+        .Regex { .. } => tp.primitive("RegExp")
+        .Str { .. } => tp.primitive("string")
+        .Int { .. } | .Float { .. } => tp.primitive("number")
+        .Bool { .. } => tp.primitive("boolean")
+        .Nil => tp.primitive("null")
+        .List { items } => {
+            if items.len() >= 2 {
+                let h = ir.pool.sym_full_name(items[0]) ?? ""
+                let short = strip_ns(h)
+                if short == "re-pattern" { return tp.primitive("RegExp") }
+                if short == "clj->js" {
+                    return infer_clj_to_js_type(ir, items[1], mut tp)
+                }
+            }
+            tp.unknown()
+        }
+        .Tagged { tag, val } => {
+            if tag == "js" { return infer_clj_to_js_type(ir, val, mut tp) }
+            tp.unknown()
+        }
+        _ => tp.unknown()
+    }
+}
+
+priv fn infer_clj_to_js_type(
+    ir: cljs_ts.ir.NsIr,
+    form_id: u32,
+    mut tp: cljs_ts.ts_type.TsPool,
+) -> u32 {
+    if form_id == cljs_ts.edn.NO_FORM || form_id.to_u64() >= ir.pool.nodes.len() {
+        return tp.unknown()
+    }
+    match ir.pool.nodes[form_id.to_u64()].kind {
+        .Str { .. } | .Keyword { .. } => tp.primitive("string")
+        .Int { .. } | .Float { .. } => tp.primitive("number")
+        .Bool { .. } => tp.primitive("boolean")
+        .Nil => tp.primitive("null")
+        .Vector { items } => {
+            if items.len() == 0 {
+                let u = tp.unknown()
+                return tp.array(u, false)
+            }
+            let ms: Vec<u32> = []
+            for i in 0..items.len() { ms.push(infer_clj_to_js_type(ir, items[i], mut tp)) }
+            let elem = tp.union(ms)
+            tp.array(elem, false)
+        }
+        .Map { entries } => {
+            let props: Vec<cljs_ts.ts_type.ObjProp> = []
+            let i: u64 = 0
+            while i + 1 < entries.len() {
+                let kstr = cljs_ts.ts_schema.transform_map_key(ir.pool, entries[i], "")
+                let vty = infer_clj_to_js_type(ir, entries[i + 1], mut tp)
+                props.push(cljs_ts.ts_type.ObjProp {
+                    name: cljs_ts.ts_type.format_prop_name(kstr)
+                    ty: vty
+                    optional: false
+                })
+                i += 2
+            }
+            tp.object(move props, cljs_ts.ts_type.NO_TYPE, cljs_ts.ts_type.NO_TYPE, false)
+        }
+        _ => tp.unknown()
+    }
+}
+
+/// Detects whether a function's body converts its return value via plain 1-arg `(clj->js ...)`
+/// (no `:keyword-fn`), meaning runtime JS keys drop keyword namespaces unless colliding.
+priv fn form_uses_plain_clj_to_js(pool: cljs_ts.edn.FormPool, form_id: u32) -> bool {
+    if form_id == cljs_ts.edn.NO_FORM || form_id.to_u64() >= pool.nodes.len() { return false }
+    match pool.nodes[form_id.to_u64()].kind {
+        .List { items } => {
+            if items.len() == 0 { return false }
+            let h = pool.sym_full_name(items[0]) ?? ""
+            let short = strip_ns(h)
+            if short == "clj->js" && items.len() == 2 { return true }
+            if short == "->" && items.len() >= 2 {
+                let last = items[items.len() - 1]
+                let lh = pool.sym_full_name(last) ?? ""
+                if strip_ns(lh) == "clj->js" { return true }
+            }
+            for i in 0..items.len() {
+                if form_uses_plain_clj_to_js(pool, items[i]) { return true }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn emit_single_fn_overload(
+    mut idx: cljs_ts.ts_schema.SchemaIndex,
+    mut tp: cljs_ts.ts_type.TsPool,
+    js_name: str,
+    arglist: Vec<str>,
+    args_s: u32,
+    ret_s: u32,
+    preserves_kind: bool,
+    clj_to_js_ret: bool,
+    rctx: cljs_ts.ts_type.RenderCtx,
+    readonly: bool,
+    mut agg_refs: Set<str>,
+    mut agg_in_refs: Set<str>,
+    mut agg_local: Map<str, u32>,
+    mut agg_brands: Set<str>,
+    mut agg_diags: Vec<cljs_ts.ts_schema.SchemaDiag>,
+) -> Vec<str> {
+    let arg_opts = cljs_ts.ts_schema.CompileOpts.default()
+    arg_opts.argument_context = true
+    arg_opts.readonly = readonly
+    let sr = cljs_ts.ts_schema.compile_seqex(mut idx, mut tp, args_s, arg_opts)
+    merge_sets(mut agg_refs, sr.meta.registry_refs)
+    merge_sets(mut agg_in_refs, sr.meta.input_registry_refs)
+    merge_maps(mut agg_local, sr.meta.local_defs)
+    for k in 0..sr.meta.diagnostics.len() { agg_diags.push(sr.meta.diagnostics[k].clone()) }
+
+    let ret_opts = cljs_ts.ts_schema.CompileOpts.default()
+    ret_opts.argument_context = false
+    ret_opts.readonly = readonly
+    ret_opts.clj_to_js_keys = clj_to_js_ret
+
+    let same_as = extract_same_as(idx.pool, ret_s)
+    let generic_arg_idx: i32 = if same_as is .Some(sa) { sa.0 } else if preserves_kind { 0i32 } else { -1i32 }
+    let generic_bound_str = ""
+    let ret_type_str = ""
+    let is_bool_ret = false
+
+    if same_as is .Some(sa) {
+        let br = cljs_ts.ts_schema.compile_schema(mut idx, mut tp, sa.2, ret_opts)
+        merge_sets(mut agg_refs, br.registry_refs)
+        merge_sets(mut agg_in_refs, br.input_registry_refs)
+        merge_maps(mut agg_local, br.local_defs)
+        cljs_ts.ts_refs.collect_opaque_brands(tp, br.ty, mut agg_brands)
+        generic_bound_str = cljs_ts.ts_type.render(tp, br.ty, rctx)
+        ret_type_str = "T"
+    } else if preserves_kind {
+        let rr = cljs_ts.ts_schema.compile_schema(mut idx, mut tp, ret_s, ret_opts)
+        merge_sets(mut agg_refs, rr.registry_refs)
+        merge_sets(mut agg_in_refs, rr.input_registry_refs)
+        merge_maps(mut agg_local, rr.local_defs)
+        cljs_ts.ts_refs.collect_opaque_brands(tp, rr.ty, mut agg_brands)
+        generic_bound_str = cljs_ts.ts_type.render(tp, rr.ty, rctx)
+        ret_type_str = "T"
+    } else {
+        let rr = cljs_ts.ts_schema.compile_schema(mut idx, mut tp, ret_s, ret_opts)
+        merge_sets(mut agg_refs, rr.registry_refs)
+        merge_sets(mut agg_in_refs, rr.input_registry_refs)
+        merge_maps(mut agg_local, rr.local_defs)
+        for k in 0..rr.diagnostics.len() { agg_diags.push(rr.diagnostics[k].clone()) }
+        cljs_ts.ts_refs.collect_opaque_brands(tp, rr.ty, mut agg_brands)
+        is_bool_ret = match tp.nodes[rr.ty.to_u64()] {
+            .Primitive { name } => name == "boolean"
+            _ => false
+        }
+        ret_type_str = cljs_ts.ts_type.render(tp, rr.ty, rctx)
+    }
+
+    let pred_info: Option<(i32, u32)> = if generic_arg_idx < 0 && is_bool_ret {
+        extract_predicate_of(idx.pool, ret_s)
+    } else { .None }
+    let pred_target_str = ""
+    let pred_param_idx: i32 = -1i32
+    if pred_info is .Some(pi) {
+        let pr = cljs_ts.ts_schema.compile_schema(mut idx, mut tp, pi.1, ret_opts)
+        merge_sets(mut agg_refs, pr.registry_refs)
+        merge_sets(mut agg_in_refs, pr.input_registry_refs)
+        merge_maps(mut agg_local, pr.local_defs)
+        cljs_ts.ts_refs.collect_opaque_brands(tp, pr.ty, mut agg_brands)
+        pred_param_idx = pi.0
+        pred_target_str = cljs_ts.ts_type.render(tp, pr.ty, rctx)
+    }
+
+    let (fixed_names, rest_name) = split_arglist(arglist)
+    let sigs: Vec<str> = []
+    let seen_sigs: Set<str> = Set.new()
+
+    for a in 0..sr.alts.len() {
+        let frag = sr.alts[a]
+        let pparts: Vec<str> = []
+        let used: Set<str> = Set.new()
+        let param_names: Vec<str> = []
+        let param_is_rest: Vec<bool> = []
+
+        if frag.widened != cljs_ts.ts_type.NO_TYPE {
+            cljs_ts.ts_refs.collect_opaque_brands(tp, frag.widened, mut agg_brands)
+            let w_arr = tp.array(frag.widened, false)
+            let ts = cljs_ts.ts_type.render(tp, w_arr, rctx)
+            pparts.push("...args: $ts")
+            param_names.push("args")
+            param_is_rest.push(true)
+        } else {
+            // Fixed items from fragment
+            let fixed_count = if !rest_name.is_empty() && fixed_names.len() < frag.items.len() {
+                fixed_names.len()
+            } else {
+                frag.items.len()
+            }
+            for j in 0..fixed_count {
+                let raw_nm = if j < fixed_names.len() {
+                    fixed_names[j].clone()
+                } else if !frag.items[j].name.is_empty() {
+                    frag.items[j].name.clone()
+                } else { "arg$j" }
+                let pnm = munge_param_name(raw_nm, j, mut used)
+                let opt = if frag.items[j].optional { "?" } else { "" }
+                let pty_str = if generic_arg_idx >= 0 && j == generic_arg_idx.to_u64() {
+                    "T"
+                } else {
+                    cljs_ts.ts_refs.collect_opaque_brands(tp, frag.items[j].ty, mut agg_brands)
+                    cljs_ts.ts_type.render(tp, frag.items[j].ty, rctx)
+                }
+                pparts.push("$pnm$opt: $pty_str")
+                param_names.push(pnm)
+                param_is_rest.push(false)
+            }
+            if frag.rest != cljs_ts.ts_type.NO_TYPE || fixed_count < frag.items.len() {
+                let rnm = if !rest_name.is_empty() {
+                    munge_param_name(rest_name, fixed_count, mut used)
+                } else {
+                    munge_param_name("args", fixed_count, mut used)
+                }
+                if fixed_count < frag.items.len() {
+                    let rem: Vec<cljs_ts.ts_type.TupleItem> = []
+                    for j in fixed_count..frag.items.len() {
+                        cljs_ts.ts_refs.collect_opaque_brands(tp, frag.items[j].ty, mut agg_brands)
+                        rem.push(cljs_ts.ts_type.TupleItem { name: "", ty: frag.items[j].ty, optional: frag.items[j].optional })
+                    }
+                    if frag.rest != cljs_ts.ts_type.NO_TYPE {
+                        cljs_ts.ts_refs.collect_opaque_brands(tp, frag.rest, mut agg_brands)
+                    }
+                    let tup = tp.tuple(move rem, frag.rest, false)
+                    let ts = cljs_ts.ts_type.render(tp, tup, rctx)
+                    pparts.push("...$rnm: $ts")
+                } else {
+                    let elem_ty = if frag.rest != cljs_ts.ts_type.NO_TYPE { frag.rest } else { tp.unknown() }
+                    cljs_ts.ts_refs.collect_opaque_brands(tp, elem_ty, mut agg_brands)
+                    let arr_ty = tp.array(elem_ty, false)
+                    let ts = if generic_arg_idx >= 0 && fixed_count == generic_arg_idx.to_u64() {
+                        "T[]"
+                    } else {
+                        cljs_ts.ts_type.render(tp, arr_ty, rctx)
+                    }
+                    pparts.push("...$rnm: $ts")
+                }
+                param_names.push(rnm)
+                param_is_rest.push(true)
+            }
+        }
+
+        let gen_decl = if generic_arg_idx >= 0 && !generic_bound_str.is_empty() {
+            "<T extends $generic_bound_str>"
+        } else { "" }
+        let params_joined = std.text.join(pparts, ", ")
+        let sig = if pred_param_idx >= 0 && pred_param_idx.to_u64() < param_names.len() && !param_is_rest[pred_param_idx.to_u64()] {
+            "export function $js_name$gen_decl($params_joined): ${param_names[pred_param_idx.to_u64()]} is $pred_target_str;"
+        } else {
+            "export function $js_name$gen_decl($params_joined): $ret_type_str;"
+        }
+        if !seen_sigs.contains(sig) {
+            let _ = seen_sigs.insert(sig.clone())
+            sigs.push(sig)
+        }
+    }
+    sigs
+}
+
+priv fn merge_sets(mut dst: Set<str>, src: Set<str>) {
+    let v = src.items_view()
+    for i in 0..v.len() { let _ = dst.insert(v[i].clone()) }
+}
+
+priv fn merge_maps(mut dst: Map<str, u32>, src: Map<str, u32>) {
+    let ks = src.keys_view()
+    for i in 0..ks.len() {
+        let k = ks[i].clone()
+        if src.lookup(k) is .Some(v) { dst.insert(k, v) }
+    }
+}
+
+priv fn merge_local_defs_checked(
+    mut pool: cljs_ts.edn.FormPool,
+    mut dst: Map<str, u32>,
+    src: Map<str, u32>,
+    mut diags: Vec<cljs_ts.ts_schema.SchemaDiag>,
+) {
+    let ks = src.keys_view()
+    for i in 0..ks.len() {
+        let k = ks[i].clone()
+        let .Some(v) = src.lookup(k) else { continue }
+        if dst.lookup(k) is .Some(prev) {
+            if pool.pr_str(prev) != pool.pr_str(v) {
+                let any_kw = pool.kw("", "any", cljs_ts.span.Span.empty())
+                dst.insert(k.clone(), any_kw)
+                diags.push(cljs_ts.ts_schema.SchemaDiag {
+                    kind: "conflicting-inline-registry-definition"
+                    message: "conflicting inline registry definitions for $k"
+                    schema_kw: k
+                })
+            }
+        } else {
+            dst.insert(k, v)
+        }
+    }
+}
+
+priv fn compile_exported_def(
+    mut idx: cljs_ts.ts_schema.SchemaIndex,
+    mut tp: cljs_ts.ts_type.TsPool,
+    ir: cljs_ts.ir.NsIr,
+    d: cljs_ts.ir.DefIr,
+    is_rt_fn: bool,
+    rctx: cljs_ts.ts_type.RenderCtx,
+    readonly: bool,
+) -> CompiledDefDecl {
+    let js_name = cljs_ts.munge.munge_ident(d.name)
+    let agg_refs: Set<str> = Set.new()
+    let agg_in_refs: Set<str> = Set.new()
+    let agg_local: Map<str, u32> = Map.new()
+    let agg_brands: Set<str> = Set.new()
+    let agg_diags: Vec<cljs_ts.ts_schema.SchemaDiag> = []
+
+    let imported_schema = if d.schema_form != cljs_ts.edn.NO_FORM {
+        cljs_ts.ts_schema.import_form(ir.pool, d.schema_form, ir.decl, ir.ns, ir.defined_vars, mut idx.pool)
+    } else { cljs_ts.edn.NO_FORM }
+    let imported_overloads = if d.overloads_form != cljs_ts.edn.NO_FORM {
+        cljs_ts.ts_schema.import_form(ir.pool, d.overloads_form, ir.decl, ir.ns, ir.defined_vars, mut idx.pool)
+    } else { cljs_ts.edn.NO_FORM }
+    let preserves_kind = d.preserves_kind_form != cljs_ts.edn.NO_FORM
+    let clj_to_js_ret = form_uses_plain_clj_to_js(ir.pool, d.init_form)
+
+    let jsdoc = cljs_ts.ts_type.format_prose_jsdoc(d.doc)
+
+    if is_rt_fn {
+        let arities = schema_arities(idx.pool, imported_schema)
+        let lines: Vec<str> = []
+        if arities.len() > 0 {
+            for ai in 0..arities.len() {
+                let (args_s, ret_s) = arities[ai]
+                let arglist: Vec<str> = if ai < d.arglists.len() { d.arglists[ai].clone() } else { [] }
+                let ovs = extract_overloads(idx.pool, ret_s, imported_overloads)
+                if ovs.len() > 0 {
+                    for oi in 0..ovs.len() {
+                        let o_arities = schema_arities(idx.pool, ovs[oi])
+                        for oai in 0..o_arities.len() {
+                            let sigs = emit_single_fn_overload(
+                                mut idx, mut tp, js_name, arglist,
+                                o_arities[oai].0, o_arities[oai].1, preserves_kind, clj_to_js_ret, rctx, readonly,
+                                mut agg_refs, mut agg_in_refs, mut agg_local, mut agg_brands, mut agg_diags,
+                            )
+                            for s in 0..sigs.len() { lines.push(sigs[s].clone()) }
+                        }
+                    }
+                } else {
+                    let sigs = emit_single_fn_overload(
+                        mut idx, mut tp, js_name, arglist,
+                        args_s, ret_s, preserves_kind, clj_to_js_ret, rctx, readonly,
+                        mut agg_refs, mut agg_in_refs, mut agg_local, mut agg_brands, mut agg_diags,
+                    )
+                    for s in 0..sigs.len() { lines.push(sigs[s].clone()) }
+                }
+            }
+        } else if d.arglists.len() > 0 {
+            // Fallback from arglists (no `:schema` metadata)
+            for ai in 0..d.arglists.len() {
+                let (fixed, rest_nm) = split_arglist(d.arglists[ai])
+                let used: Set<str> = Set.new()
+                let pparts: Vec<str> = []
+                for j in 0..fixed.len() {
+                    let pnm = munge_param_name(fixed[j], j, mut used)
+                    pparts.push("$pnm: unknown")
+                }
+                if !rest_nm.is_empty() {
+                    let rnm = munge_param_name(rest_nm, fixed.len(), mut used)
+                    pparts.push("...$rnm: unknown[]")
+                }
+                let joined = std.text.join(pparts, ", ")
+                lines.push("export function $js_name($joined): unknown;")
+            }
+        } else {
+            // Exported fn with no arglist and no schema (e.g. `(def ^:export f (comp ...))`)
+            lines.push("export function $js_name(...args: unknown[]): unknown;")
+        }
+        let body = std.text.join(lines, "\n")
+        return CompiledDefDecl {
+            js_name
+            decl_text: "$jsdoc$body"
+            registry_refs: move agg_refs
+            input_registry_refs: move agg_in_refs
+            local_defs: move agg_local
+            opaque_brands: move agg_brands
+            diagnostics: move agg_diags
+        }
+    }
+
+    // Exported constant (non-function at runtime)
+    let ty = if imported_schema != cljs_ts.edn.NO_FORM {
+        let opts = cljs_ts.ts_schema.CompileOpts.default()
+        opts.readonly = readonly
+        let cr = cljs_ts.ts_schema.compile_schema(mut idx, mut tp, imported_schema, opts)
+        merge_sets(mut agg_refs, cr.registry_refs)
+        merge_sets(mut agg_in_refs, cr.input_registry_refs)
+        merge_maps(mut agg_local, cr.local_defs)
+        for k in 0..cr.diagnostics.len() { agg_diags.push(cr.diagnostics[k].clone()) }
+        cr.ty
+    } else {
+        infer_const_type_from_init(ir, d.init_form, mut tp)
+    }
+    cljs_ts.ts_refs.collect_opaque_brands(tp, ty, mut agg_brands)
+    let ty_str = cljs_ts.ts_type.render(tp, ty, rctx)
+    CompiledDefDecl {
+        js_name: js_name.clone()
+        decl_text: "${jsdoc}export const $js_name: $ty_str;"
+        registry_refs: move agg_refs
+        input_registry_refs: move agg_in_refs
+        local_defs: move agg_local
+        opaque_brands: move agg_brands
+        diagnostics: move agg_diags
+    }
+}
+
+pub struct DtsOptions {
+    readonly: bool = false
+    shared_dts_name: str = "cljs.shared.d.ts"
+    extra_opaque: Vec<str> = []
+}
+
+/// Generates all entry `.d.ts` files, the shared `.d.ts` module, and `cljs-dts-modules.txt`
+/// directly from the shared Semantic IR `irs: Vec<NsIr>`.
+pub fn emit_all_dts(
+    irs: Vec<cljs_ts.ir.NsIr>,
+    entries: Vec<str>,
+    opts: DtsOptions,
+) -> DtsBuildOutput {
+    let readonly = opts.readonly
+    let shared_file = if opts.shared_dts_name.is_empty() { "cljs.shared.d.ts" } else { opts.shared_dts_name.clone() }
+    let shared_stem = if shared_file.ends_with(".d.ts") {
+        let v: view str = shared_file[0..(shared_file.len() - 5)]
+        v.to_owned()
+    } else {
+        shared_file.clone()
+    }
+    let idx = cljs_ts.ts_schema.SchemaIndex.from_irs(irs)
+    for oi in 0..opts.extra_opaque.len() {
+        let _ = idx.opaque_schemas.insert(opts.extra_opaque[oi].clone())
+    }
+    let tp = cljs_ts.ts_type.TsPool.new()
+    let fn_vars = build_fn_var_set(irs)
+
+    let ns_to_idx: Map<str, u64> = Map.new()
+    for i in 0..irs.len() {
+        ns_to_idx.insert(irs[i].ns.clone(), i)
+    }
+
+    let sorted_entries = entries.clone()
+    sorted_entries.sort()
+
+    // Pass 1: Collect all direct value & input registry refs across all entry modules
+    let all_val_refs: Set<str> = Set.new()
+    let all_in_refs: Set<str> = Set.new()
+    let all_local_defs: Map<str, u32> = Map.new()
+    let empty_rctx = cljs_ts.ts_type.RenderCtx.default()
+
+    for ei in 0..sorted_entries.len() {
+        let ens = sorted_entries[ei]
+        let .Some(i) = ns_to_idx.lookup(ens) else { continue }
+        let ir = irs[i]
+        for j in 0..ir.defs.len() {
+            let d = ir.defs[j]
+            if !d.is_export { continue }
+            let is_fn = def_is_runtime_fn(d, ir, fn_vars)
+            let cd = compile_exported_def(mut idx, mut tp, ir, d, is_fn, empty_rctx, readonly)
+            merge_sets(mut all_val_refs, cd.registry_refs)
+            merge_sets(mut all_in_refs, cd.input_registry_refs)
+            merge_maps(mut all_local_defs, cd.local_defs)
+        }
+    }
+
+    // Build shared types closure (all global registry refs reachable from entry declarations,
+    // INCLUDING global refs nested inside inline local registries!)
+    let local_closure = if all_local_defs.len() > 0 {
+        let loc_keys: Set<str> = Set.new()
+        let lkv = all_local_defs.keys_view()
+        for k in 0..lkv.len() { let _ = loc_keys.insert(lkv[k].clone()) }
+        let lc = cljs_ts.ts_refs.build_alias_closure(
+            mut idx, mut tp,
+            loc_keys, all_in_refs,
+            all_local_defs, Set.new(), Set.new(), readonly,
+        )
+        merge_sets(mut all_val_refs, lc.refs_used)
+        true
+    } else { false }
+    let _ = local_closure
+
+    let global_val_refs: Set<str> = Set.new()
+    let av = all_val_refs.items_view()
+    for k in 0..av.len() {
+        if !all_local_defs.contains(av[k]) { let _ = global_val_refs.insert(av[k].clone()) }
+    }
+    let global_in_refs: Set<str> = Set.new()
+    let ai = all_in_refs.items_view()
+    for k in 0..ai.len() {
+        if !all_local_defs.contains(ai[k]) { let _ = global_in_refs.insert(ai[k].clone()) }
+    }
+
+    let shared_closure = cljs_ts.ts_refs.build_alias_closure(
+        mut idx, mut tp,
+        global_val_refs, global_in_refs,
+        Map.new(), Set.new(), Set.new(), readonly,
+    )
+    let shared_types = shared_closure.refs_used.clone()
+    let shared_exists = shared_closure.declarations.len() > 0
+
+    let files: Vec<EmittedDts> = []
+    let all_diags: Vec<cljs_ts.ts_schema.SchemaDiag> = []
+    for k in 0..shared_closure.diagnostics.len() {
+        all_diags.push(shared_closure.diagnostics[k].clone())
+    }
+
+    if shared_exists {
+        let sb = std.bytes.Bytes.with_capacity(65536)
+        sb.push_str("// Shared type aliases for registry schemas reachable from generated declarations\n")
+        sb.push_str("// Auto-generated by cljs_ts (Blood) - do not edit\n\n")
+        sb.push_str(std.text.join(shared_closure.declarations, "\n\n"))
+        sb.push_byte('\n')
+        files.push(EmittedDts {
+            filename: shared_file
+            content: sb.to_str() ?? ""
+        })
+    }
+
+    // Pass 2: Render every entry module deterministically with sorted exports and `Shared.` prefix!
+    let rctx = cljs_ts.ts_type.RenderCtx {
+        shared_types: shared_types.clone()
+        input_dedup_to_value: shared_closure.input_dedup_to_value.clone()
+    }
+    let module_names: Vec<str> = Vec.with_capacity<str>(sorted_entries.len())
+
+    for ei in 0..sorted_entries.len() {
+        let ens = sorted_entries[ei]
+        let mname = cljs_ts.munge.munge_ns(ens)
+        module_names.push(mname.clone())
+
+        let .Some(i) = ns_to_idx.lookup(ens) else {
+            files.push(EmittedDts { filename: "$mname.d.ts", content: "export {};\n" })
+            continue
+        }
+        let ir = irs[i]
+
+        // Collect exported defs and deduplicate by js_name (last def wins, matching JS module.exports)
+        let by_name: Map<str, CompiledDefDecl> = Map.new()
+        let mod_refs: Set<str> = Set.new()
+        let mod_in_refs: Set<str> = Set.new()
+        let mod_local: Map<str, u32> = Map.new()
+        let mod_brands: Set<str> = Set.new()
+
+        for j in 0..ir.defs.len() {
+            let d = ir.defs[j]
+            if !d.is_export { continue }
+            let is_fn = def_is_runtime_fn(d, ir, fn_vars)
+            let cd = compile_exported_def(mut idx, mut tp, ir, d, is_fn, rctx, readonly)
+            merge_sets(mut mod_refs, cd.registry_refs)
+            merge_sets(mut mod_in_refs, cd.input_registry_refs)
+            merge_local_defs_checked(mut idx.pool, mut mod_local, cd.local_defs, mut all_diags)
+            merge_sets(mut mod_brands, cd.opaque_brands)
+            for k in 0..cd.diagnostics.len() { all_diags.push(cd.diagnostics[k].clone()) }
+            by_name.insert(cd.js_name.clone(), move cd)
+        }
+
+        // Local inline-registry aliases (non-shared)
+        let local_val_refs: Set<str> = Set.new()
+        let mrv = mod_refs.items_view()
+        for k in 0..mrv.len() {
+            if !shared_types.contains(mrv[k]) { let _ = local_val_refs.insert(mrv[k].clone()) }
+        }
+        let local_in_refs: Set<str> = Set.new()
+        let miv = mod_in_refs.items_view()
+        for k in 0..miv.len() {
+            if !shared_types.contains(miv[k]) { let _ = local_in_refs.insert(miv[k].clone()) }
+        }
+        let local_decls: Vec<str> = if local_val_refs.len() > 0 || local_in_refs.len() > 0 {
+            let lc = cljs_ts.ts_refs.build_alias_closure(
+                mut idx, mut tp,
+                local_val_refs, local_in_refs,
+                mod_local, shared_types, shared_types, readonly,
+            )
+            merge_sets(mut mod_refs, lc.refs_used)
+            lc.declarations
+        } else { [] }
+
+        let uses_shared = false
+        let all_mrv = mod_refs.items_view()
+        for k in 0..all_mrv.len() {
+            if shared_types.contains(all_mrv[k]) { uses_shared = true }
+        }
+
+        // Deterministic sorted export names!
+        let names: Vec<str> = []
+        let nkv = by_name.keys_view()
+        for k in 0..nkv.len() { names.push(nkv[k].clone()) }
+        names.sort()
+
+        if names.len() == 0 && local_decls.len() == 0 {
+            files.push(EmittedDts { filename: "$mname.d.ts", content: "export {};\n" })
+            continue
+        }
+
+        let b = std.bytes.Bytes.with_capacity(4096)
+        if shared_exists && uses_shared {
+            b.push_str("import type * as Shared from './")
+            b.push_str(shared_stem)
+            b.push_str("';\n\n")
+        }
+        let brand_list: Vec<str> = []
+        let bv = mod_brands.items_view()
+        for k in 0..bv.len() { brand_list.push(bv[k].clone()) }
+        brand_list.sort()
+        for k in 0..brand_list.len() {
+            b.push_str("declare const ${brand_list[k]}: unique symbol;\n")
+        }
+        if brand_list.len() > 0 { b.push_byte('\n') }
+
+        if local_decls.len() > 0 {
+            b.push_str("// Local type aliases\n")
+            b.push_str(std.text.join(local_decls, "\n\n"))
+            b.push_str("\n\n")
+        }
+
+        for k in 0..names.len() {
+            if k > 0 { b.push_str("\n\n") }
+            if by_name.lookup(names[k]) is .Some(cd) {
+                b.push_str(cd.decl_text)
+            }
+        }
+        b.push_byte('\n')
+        files.push(EmittedDts {
+            filename: "$mname.d.ts"
+            content: b.to_str() ?? "export {};\n"
+        })
+    }
+
+    module_names.sort()
+    let mb = std.bytes.Bytes.with_capacity(512)
+    for i in 0..module_names.len() {
+        mb.push_str(module_names[i])
+        mb.push_byte('\n')
+    }
+
+    DtsBuildOutput {
+        files: move files
+        manifest_txt: mb.to_str() ?? ""
+        module_names: move module_names
+        diagnostics: move all_diags
+    }
+}

@@ -1,0 +1,297 @@
+namespace cljs_ts.munge
+
+/// Returns true if `word` is a JavaScript/CLJS reserved identifier that must receive a `$` suffix.
+pub fn is_js_reserved(word: str) -> bool {
+    match word {
+        "abstract" | "arguments" | "await" | "boolean" | "break" | "byte" | "case" | "catch" |
+        "char" | "class" | "const" | "continue" | "debugger" | "default" | "delete" | "do" |
+        "double" | "else" | "enum" | "eval" | "export" | "extends" | "false" | "final" |
+        "finally" | "float" | "for" | "function" | "goto" | "if" | "implements" | "import" |
+        "in" | "instanceof" | "int" | "interface" | "let" | "long" | "native" | "new" |
+        "null" | "package" | "private" | "protected" | "public" | "return" | "short" |
+        "static" | "super" | "switch" | "synchronized" | "this" | "throw" | "throws" |
+        "transient" | "true" | "try" | "typeof" | "var" | "void" | "volatile" | "while" |
+        "with" | "yield" => true
+        _ => false
+    }
+}
+
+priv fn push_munged_char(mut out: std.bytes.Bytes, c: u8, keep_dot: bool) {
+    match c {
+        '-' => out.push_byte('_')
+        ':' => out.push_str("_COLON_")
+        '+' => out.push_str("_PLUS_")
+        '>' => out.push_str("_GT_")
+        '<' => out.push_str("_LT_")
+        '=' => out.push_str("_EQ_")
+        '~' => out.push_str("_TILDE_")
+        '!' => out.push_str("_BANG_")
+        '@' => out.push_str("_CIRCA_")
+        '#' => out.push_str("_SHARP_")
+        '\'' => out.push_str("_SINGLEQUOTE_")
+        '"' => out.push_str("_DOUBLEQUOTE_")
+        '%' => out.push_str("_PERCENT_")
+        '^' => out.push_str("_CARET_")
+        '&' => out.push_str("_AMPERSAND_")
+        '*' => out.push_str("_STAR_")
+        '|' => out.push_str("_BAR_")
+        '{' => out.push_str("_LBRACE_")
+        '}' => out.push_str("_RBRACE_")
+        '[' => out.push_str("_LBRACK_")
+        ']' => out.push_str("_RBRACK_")
+        '/' => out.push_str("_SLASH_")
+        '\\' => out.push_str("_BSLASH_")
+        '?' => out.push_str("_QMARK_")
+        '.' => {
+            if keep_dot {
+                out.push_byte('.')
+            } else {
+                out.push_str("_DOT_")
+            }
+        }
+        '$' => out.push_byte('$')
+        _ => out.push_byte(c)
+    }
+}
+
+/// Munges a single CLJS identifier (var, fn, param name) to a valid JS identifier.
+pub fn munge_ident(name: str) -> str {
+    let raw: [u8] = name
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 8)
+    for i in 0..raw.len() {
+        push_munged_char(mut out, raw[i], false)
+    }
+    let s = out.to_str() ?? ""
+    if is_js_reserved(s) {
+        let mut_s = s
+        mut_s.push("$")
+        mut_s
+    } else {
+        s
+    }
+}
+
+/// Munges a dotted CLJS namespace name (e.g. `example.my-lib.js` -> `example.my_lib.js`).
+pub fn munge_ns(ns: str) -> str {
+    let parts = ns.split(".")
+    let out = std.bytes.Bytes.with_capacity(ns.len() + 8)
+    for i in 0..parts.len() {
+        if i > 0 {
+            out.push_byte('.')
+        }
+        let seg = parts[i]
+        let raw: [u8] = seg
+        let seg_buf = std.bytes.Bytes.with_capacity(raw.len() + 4)
+        for j in 0..raw.len() {
+            push_munged_char(mut seg_buf, raw[j], false)
+        }
+        let m = seg_buf.to_str() ?? ""
+        out.push_str(m)
+        if is_js_reserved(m) {
+            out.push_byte('$')
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Converts a CLJS namespace name to its relative file stem (`example.my-lib.js` -> `example/my_lib/js`).
+pub fn ns_to_path_stem(ns: str) -> str {
+    let raw: [u8] = ns
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let c = raw[i]
+        if c == '.' {
+            out.push_byte('/')
+        } else if c == '-' {
+            out.push_byte('_')
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn is_ascii_upper(c: u8) -> bool { c >= 'A' && c <= 'Z' }
+priv fn is_ascii_lower(c: u8) -> bool { c >= 'a' && c <= 'z' }
+priv fn is_ascii_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+priv fn is_ascii_alnum(c: u8) -> bool { is_ascii_upper(c) || is_ascii_lower(c) || is_ascii_digit(c) }
+priv fn to_upper(c: u8) -> u8 { if is_ascii_lower(c) { c - 32 } else { c } }
+priv fn to_lower(c: u8) -> u8 { if is_ascii_upper(c) { c + 32 } else { c } }
+
+/// Returns true if `s` is a valid unquoted TypeScript/JS identifier.
+pub fn is_ts_ident(s: str) -> bool {
+    let raw: [u8] = s
+    if raw.len() == 0 {
+        return false
+    }
+    let c0 = raw[0]
+    if !(is_ascii_upper(c0) || is_ascii_lower(c0) || c0 == '_' || c0 == '$') {
+        return false
+    }
+    for i in 1..raw.len() {
+        let c = raw[i]
+        if !(is_ascii_alnum(c) || c == '_' || c == '$') {
+            return false
+        }
+    }
+    true
+}
+
+/// Converts a map key string to camelCase, turning trailing `?` predicates into an `is` prefix.
+/// Handles mixed `-`, `_`, ` `, `/` separators and avoids double-prefixing `is-foo?` -> `isFoo`.
+pub fn to_camel_case(key: str) -> str {
+    let raw_key = if key.ends_with("?") {
+        let trimmed: view str = key[0..(key.len() - 1)]
+        if trimmed.starts_with("is-") || trimmed.starts_with("is_") || trimmed.starts_with("is ") {
+            trimmed.to_owned()
+        } else {
+            let b = std.bytes.Bytes.with_capacity(trimmed.len() + 3)
+            b.push_str("is-")
+            b.push_str(trimmed)
+            b.to_str() ?? ""
+        }
+    } else {
+        key.clone()
+    }
+    let raw: [u8] = raw_key
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let cap_next = false
+    let started = false
+    for i in 0..raw.len() {
+        let c = raw[i]
+        if c == '-' || c == '_' || c == ' ' || c == '/' {
+            if started {
+                cap_next = true
+            }
+        } else {
+            if !started {
+                out.push_byte(to_lower(c))
+                started = true
+                cap_next = false
+            } else if cap_next {
+                out.push_byte(to_upper(c))
+                cap_next = false
+            } else {
+                out.push_byte(c)
+            }
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Converts a map key string to snake_case.
+pub fn to_snake_case(key: str) -> str {
+    let raw: [u8] = key
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 4)
+    for i in 0..raw.len() {
+        let c = raw[i]
+        if c == '-' || c == ' ' || c == '/' {
+            out.push_byte('_')
+        } else if is_ascii_upper(c) {
+            if i > 0 && is_ascii_lower(raw[i - 1]) {
+                out.push_byte('_')
+            }
+            out.push_byte(to_lower(c))
+        } else if c == '?' {
+            // drop trailing ?
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn push_special_cap_char(mut out: std.bytes.Bytes, c: u8) -> bool {
+    match c {
+        '!' => { out.push_str("Bang"); true }
+        '=' => { out.push_str("Eq"); true }
+        '+' => { out.push_str("Plus"); true }
+        '-' => { out.push_str("Minus"); true }
+        '*' => { out.push_str("Star"); true }
+        '/' => { out.push_str("Slash"); true }
+        '<' => { out.push_str("Lt"); true }
+        '>' => { out.push_str("Gt"); true }
+        '?' => { out.push_str("Q"); true }
+        _ => false
+    }
+}
+
+/// Matches `declaration.clj`'s `to-capital-case` for TypeScript alias segments.
+pub fn to_capital_case(s: str) -> str {
+    let raw: [u8] = s
+    if raw.len() == 1 {
+        let single = std.bytes.Bytes.new()
+        if push_special_cap_char(mut single, raw[0]) {
+            return single.to_str() ?? ""
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 8)
+    let at_start = true
+    for i in 0..raw.len() {
+        let c = raw[i]
+        if c == '-' || c == '.' || c == '_' || c == '/' {
+            at_start = true
+        } else if push_special_cap_char(mut out, c) {
+            at_start = true
+        } else if at_start {
+            out.push_byte(to_upper(c))
+            at_start = false
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Generates a TypeScript registry alias name from a qualified keyword `(ns, name)`.
+/// Appends `Upper` if raw `name` starts with an uppercase ASCII letter (preventing case collisions).
+pub fn registry_type_name(ns: str, name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(ns.len() + name.len() + 16)
+    if !ns.is_empty() {
+        let parts = ns.split(".")
+        let wrote = false
+        for i in 0..parts.len() {
+            let p = parts[i]
+            if !p.is_empty() {
+                if wrote {
+                    out.push_byte('_')
+                }
+                out.push_str(to_capital_case(p))
+                wrote = true
+            }
+        }
+        if wrote {
+            out.push_byte('_')
+        }
+    }
+    out.push_str(to_capital_case(name))
+    let nraw: [u8] = name
+    if nraw.len() > 0 && is_ascii_upper(nraw[0]) {
+        out.push_str("Upper")
+    }
+    out.to_str() ?? ""
+}
+
+test "munge identifiers and namespaces" {
+    assert munge_ident("normalize-name") == "normalize_name"
+    assert munge_ident("is-date?") == "is_date_QMARK_"
+    assert munge_ident("clj->js") == "clj__GT_js"
+    assert munge_ident("default") == "default$"
+    assert munge_ident("in") == "in$"
+    assert munge_ns("example.my-lib.js") == "example.my_lib.js"
+    assert munge_ns("example.types.core") == "example.types.core"
+    assert ns_to_path_stem("example.my-lib.js") == "example/my_lib/js"
+}
+
+test "camelCase, snake_case, and registry type names" {
+    assert to_camel_case("display-name") == "displayName"
+    assert to_camel_case("many-pks?") == "isManyPks"
+    assert to_camel_case("is-admin?") == "isAdmin"
+    assert to_camel_case("foo_bar-baz") == "fooBarBaz"
+    assert to_snake_case("displayName") == "display_name"
+    assert to_snake_case("display-name") == "display_name"
+    assert registry_type_name("example.schema.metadata", "column") == "Example_Schema_Metadata_Column"
+    assert registry_type_name("example.schema", "Aggregation") == "Example_Schema_AggregationUpper"
+    assert registry_type_name("app.clause", "+") == "App_Clause_Plus"
+    assert registry_type_name("app.clause", "=") == "App_Clause_Eq"
+}

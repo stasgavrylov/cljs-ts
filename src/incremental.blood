@@ -1,0 +1,156 @@
+namespace cljs_ts.incremental
+
+/// Manifest tracking previously emitted `.js`, `.d.ts`, and `.js.map` artifacts for deterministic
+/// stale-file cleanup and incremental rebuild verification.
+pub struct BuildManifest {
+    js_files: Vec<str>
+    dts_files: Vec<str>
+    map_files: Vec<str> = []
+}
+
+priv const MANIFEST_FILE: str = ".cljs-ts-manifest.txt"
+
+pub fn load_manifest(out_dir: str) -> BuildManifest needs { std.sys.Fs } {
+    let path = std.path.join(out_dir, MANIFEST_FILE)
+    let txt_opt: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .None
+        Malformed { .. } => .None
+    }
+    let .Some(txt) = txt_opt else {
+        return BuildManifest { js_files: [], dts_files: [], map_files: [] }
+    }
+    let js_files: Vec<str> = []
+    let dts_files: Vec<str> = []
+    let map_files: Vec<str> = []
+    let lines = txt.split("\n")
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.starts_with("js:") {
+            let v: view str = line[3..line.len()]
+            js_files.push(v.to_owned())
+        } else if line.starts_with("dts:") {
+            let v: view str = line[4..line.len()]
+            dts_files.push(v.to_owned())
+        } else if line.starts_with("map:") {
+            let v: view str = line[4..line.len()]
+            map_files.push(v.to_owned())
+        }
+    }
+    BuildManifest { js_files, dts_files, map_files }
+}
+
+pub fn save_manifest(
+    out_dir: str,
+    js_files: Vec<str>,
+    dts_files: Vec<str>,
+    map_files: Vec<str>,
+) needs { std.sys.Fs } {
+    let b = std.bytes.Bytes.with_capacity(2048)
+    let sj = js_files.clone()
+    sj.sort()
+    for i in 0..sj.len() {
+        b.push_str("js:")
+        b.push_str(sj[i])
+        b.push_byte('\n')
+    }
+    let sd = dts_files.clone()
+    sd.sort()
+    for i in 0..sd.len() {
+        b.push_str("dts:")
+        b.push_str(sd[i])
+        b.push_byte('\n')
+    }
+    let sm = map_files.clone()
+    sm.sort()
+    for i in 0..sm.len() {
+        b.push_str("map:")
+        b.push_str(sm[i])
+        b.push_byte('\n')
+    }
+    let content = b.to_str() ?? ""
+    let path = std.path.join(out_dir, MANIFEST_FILE)
+    let existing_opt: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .None
+        Malformed { .. } => .None
+    }
+    let unchanged = match existing_opt {
+        .Some(existing) => existing == content
+        .None => false
+    }
+    if !unchanged {
+        let wrote = try {
+            std.sys.Fs.write_atomic(path, content)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        let _ = wrote
+    }
+}
+
+priv fn remove_stale_list(out_dir: str, prev_files: Vec<str>, current: Set<str>) -> u64 needs { std.sys.Fs } {
+    let removed: u64 = 0
+    for i in 0..prev_files.len() {
+        let f = prev_files[i]
+        if !current.contains(f) {
+            let p = std.path.join(out_dir, f)
+            if std.sys.Fs.exists(p) ?? false {
+                let ok = try {
+                    std.sys.Fs.remove(p)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false
+                }
+                if ok { removed += 1 }
+            }
+        }
+    }
+    removed
+}
+
+/// Removes any previously emitted `.js`, `.d.ts`, or `.js.map` files no longer in the current build.
+pub fn cleanup_stale(
+    out_dir: str,
+    prev: BuildManifest,
+    current_js: Set<str>,
+    current_dts: Set<str>,
+    current_maps: Set<str>,
+) -> u64 needs { std.sys.Fs } {
+    let removed: u64 = 0
+    removed += remove_stale_list(out_dir, prev.js_files, current_js)
+    removed += remove_stale_list(out_dir, prev.dts_files, current_dts)
+    removed += remove_stale_list(out_dir, prev.map_files, current_maps)
+    removed
+}
+
+test "manifest tracks and removes stale .js.map files when disabled or pruned" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("cljs-ts-map-manifest") { dir =>
+            std.sys.Fs.write_atomic(std.path.join(dir, "a.js"), "// a\n")?
+            std.sys.Fs.write_atomic(std.path.join(dir, "a.js.map"), "{}\n")?
+            std.sys.Fs.write_atomic(std.path.join(dir, "b.js"), "// b\n")?
+            std.sys.Fs.write_atomic(std.path.join(dir, "b.js.map"), "{}\n")?
+            save_manifest(dir, ["a.js", "b.js"], [], ["a.js.map", "b.js.map"])
+
+            let loaded = load_manifest(dir)
+            assert loaded.map_files.len() == 2
+
+            // Removing b.js + b.js.map keeps a.js.map and deletes b.js + b.js.map
+            let cur_js: Set<str> = Set.new()
+            let _ = cur_js.insert("a.js")
+            let cur_maps: Set<str> = Set.new()
+            let _ = cur_maps.insert("a.js.map")
+            let r1 = cleanup_stale(dir, loaded, cur_js, Set.new(), cur_maps)
+            assert r1 == 2
+            assert std.sys.Fs.exists(std.path.join(dir, "a.js.map"))?
+            assert !(std.sys.Fs.exists(std.path.join(dir, "b.js.map"))?)
+            save_manifest(dir, ["a.js"], [], ["a.js.map"])
+
+            // Rebuilding with --no-source-map (empty current_maps) deletes remaining a.js.map
+            let loaded2 = load_manifest(dir)
+            let r2 = cleanup_stale(dir, loaded2, cur_js, Set.new(), Set.new())
+            assert r2 == 1
+            assert !(std.sys.Fs.exists(std.path.join(dir, "a.js.map"))?)
+        }?
+    }
+}

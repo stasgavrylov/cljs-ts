@@ -1,0 +1,877 @@
+namespace cljs_ts.reader
+
+pub struct ReadError {
+    message: str
+    span: cljs_ts.span.Span
+}
+
+priv enum ReadItem {
+    One { id: u32 }
+    Splice { items: Vec<u32> }
+    Skip
+    Discard
+}
+
+priv struct ReaderState {
+    src: str
+    file_id: u32
+    pos: u64
+    line: u32
+    col: u32
+    features: Vec<str>
+    anon_fn_depth: u32
+    max_arg_num: u32
+    has_rest_arg: bool
+    has_bare_pct: bool
+}
+
+priv fn is_ws(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == ','
+}
+
+priv fn is_delim(c: u8) -> bool {
+    is_ws(c) || c == '(' || c == ')' || c == '[' || c == ']' || c == '{' || c == '}' ||
+        c == '"' || c == ';' || c == '`' || c == '~' || c == '@'
+}
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn ReaderState.eof(r: ReaderState) -> bool {
+    r.pos >= r.src.len()
+}
+
+priv fn ReaderState.peek(r: ReaderState) -> u8 {
+    let b: [u8] = r.src
+    if r.pos < b.len() { b[r.pos] } else { 0u8 }
+}
+
+priv fn ReaderState.peek_at(r: ReaderState, offset: u64) -> u8 {
+    let b: [u8] = r.src
+    let idx = r.pos + offset
+    if idx < b.len() { b[idx] } else { 0u8 }
+}
+
+priv fn ReaderState.advance(mut r: ReaderState) -> u8 {
+    let b: [u8] = r.src
+    if r.pos >= b.len() { return 0u8 }
+    let c = b[r.pos]
+    r.pos += 1
+    if c == '\n' {
+        r.line += 1
+        r.col = 1
+    } else {
+        r.col += 1
+    }
+    c
+}
+
+priv fn ReaderState.span_from(r: ReaderState, start_pos: u64, start_line: u32, start_col: u32) -> cljs_ts.span.Span {
+    cljs_ts.span.Span {
+        file_id: r.file_id
+        start: start_pos.to_u32()
+        end: r.pos.to_u32()
+        line: start_line
+        col: start_col
+    }
+}
+
+priv fn ReaderState.skip_ws_and_comments(mut r: ReaderState) {
+    let b: [u8] = r.src
+    let n = b.len()
+    while r.pos < n {
+        let c = b[r.pos]
+        if is_ws(c) {
+            let _ = r.advance()
+        } else if c == ';' {
+            while r.pos < n && b[r.pos] != '\n' {
+                let _ = r.advance()
+            }
+        } else if c == '#' && r.pos + 1 < n && b[r.pos + 1] == '!' {
+            while r.pos < n && b[r.pos] != '\n' {
+                let _ = r.advance()
+            }
+        } else {
+            break
+        }
+    }
+}
+
+priv fn hex_val(c: u8) -> Option<u32> {
+    if c >= '0' && c <= '9' { .Some((c - '0').to_u32()) }
+    else if c >= 'a' && c <= 'f' { .Some((c - 'a' + 10).to_u32()) }
+    else if c >= 'A' && c <= 'F' { .Some((c - 'A' + 10).to_u32()) }
+    else { .None }
+}
+
+priv fn push_utf8_codepoint(mut out: std.bytes.Bytes, cp: u32) {
+    if cp <= 0x7Fu32 {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7FFu32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0xFFFFu32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+priv fn read_string(mut r: ReaderState, is_regex: bool) -> str fails { ReadError } {
+    let start_pos = r.pos
+    let start_line = r.line
+    let start_col = r.col
+    let _ = r.advance() // skip opening "
+    let out = std.bytes.Bytes.with_capacity(32)
+    while !r.eof() {
+        let c = r.advance()
+        if c == '"' {
+            return out.to_str() ?? ""
+        }
+        if c == '\\' {
+            if r.eof() {
+                fail ReadError { message: "unterminated escape in string", span: r.span_from(start_pos, start_line, start_col) }
+            }
+            let esc = r.advance()
+            if is_regex {
+                if esc == '"' {
+                    out.push_byte('"')
+                } else {
+                    out.push_byte('\\')
+                    out.push_byte(esc)
+                }
+            } else {
+                match esc {
+                    'n' => out.push_byte('\n')
+                    'r' => out.push_byte('\r')
+                    't' => out.push_byte('\t')
+                    'b' => out.push_byte(8u8)
+                    'f' => out.push_byte(12u8)
+                    '"' => out.push_byte('"')
+                    '\\' => out.push_byte('\\')
+                    'u' => {
+                        let cp: u32 = 0
+                        for _ in 0..4 {
+                            let hc = r.advance()
+                            let .Some(hv) = hex_val(hc) else {
+                                fail ReadError { message: "invalid \\u escape", span: r.span_from(start_pos, start_line, start_col) }
+                            }
+                            cp = (cp << 4u32) | hv
+                        }
+                        push_utf8_codepoint(mut out, cp)
+                    }
+                    _ => {
+                        // Octal or passthrough
+                        if esc >= '0' && esc <= '7' {
+                            let val: u32 = (esc - '0').to_u32()
+                            let count: u32 = 1
+                            while count < 3 && !r.eof() && r.peek() >= '0' && r.peek() <= '7' {
+                                let d = r.advance()
+                                val = val * 8 + (d - '0').to_u32()
+                                count += 1
+                            }
+                            push_utf8_codepoint(mut out, val)
+                        } else {
+                            out.push_byte(esc)
+                        }
+                    }
+                }
+            }
+        } else {
+            out.push_byte(c)
+        }
+    }
+    fail ReadError { message: "unterminated string literal", span: r.span_from(start_pos, start_line, start_col) }
+}
+
+priv fn read_token(mut r: ReaderState) -> str {
+    let start = r.pos
+    while !r.eof() {
+        let c = r.peek()
+        if is_delim(c) {
+            break
+        }
+        let _ = r.advance()
+    }
+    let slice: view str = r.src[start..r.pos]
+    slice.to_owned()
+}
+
+priv fn split_ns_name(tok: str) -> (str, str) {
+    if tok == "/" {
+        return ("", "/")
+    }
+    let b: [u8] = tok
+    // Find first '/' (note: clojure allows foo/bar or foo// for division symbol)
+    let slash_pos: u64 = b.len()
+    for i in 0..b.len() {
+        if b[i] == '/' {
+            slash_pos = i
+            break
+        }
+    }
+    if slash_pos == b.len() || slash_pos == 0 || slash_pos + 1 == b.len() {
+        ("", tok.clone())
+    } else {
+        let ns_v: view str = tok[0..slash_pos]
+        let nm_v: view str = tok[(slash_pos + 1)..b.len()]
+        (ns_v.to_owned(), nm_v.to_owned())
+    }
+}
+
+priv fn parse_number_or_sym(mut pool: cljs_ts.edn.FormPool, tok: str, span: cljs_ts.span.Span) -> u32 {
+    if tok == "nil" {
+        return pool.add(cljs_ts.edn.FormKind.Nil, span)
+    }
+    if tok == "true" {
+        return pool.add(cljs_ts.edn.FormKind.Bool { val: true }, span)
+    }
+    if tok == "false" {
+        return pool.add(cljs_ts.edn.FormKind.Bool { val: false }, span)
+    }
+    let b: [u8] = tok
+    let n = b.len()
+    if n > 0 {
+        let num_start: u64 = if (b[0] == '-' || b[0] == '+') && n > 1 { 1 } else { 0 }
+        if is_digit(b[num_start]) {
+            // Check ratio: digits/digits
+            let slash: u64 = n
+            let has_dot = false
+            let has_exp = false
+            let is_hex = num_start + 1 < n && b[num_start] == '0' && (b[num_start + 1] == 'x' || b[num_start + 1] == 'X')
+            let is_radix = false
+            for i in num_start..n {
+                let c = b[i]
+                if c == '/' { slash = i }
+                else if c == '.' { has_dot = true }
+                else if !is_hex && !is_radix && (c == 'e' || c == 'E') { has_exp = true }
+                else if !is_hex && (c == 'r' || c == 'R') { is_radix = true }
+            }
+            if slash < n && slash > num_start && slash + 1 < n {
+                let num_v: view str = tok[0..slash]
+                let den_v: view str = tok[(slash + 1)..n]
+                return pool.add(cljs_ts.edn.FormKind.Ratio { num: num_v.to_owned(), den: den_v.to_owned() }, span)
+            }
+            if has_dot || has_exp || (n > 1 && b[n - 1] == 'M') {
+                return pool.add(cljs_ts.edn.FormKind.Float { raw: tok.clone() }, span)
+            }
+            return pool.add(cljs_ts.edn.FormKind.Int { raw: tok.clone() }, span)
+        }
+    }
+    let (ns, name) = split_ns_name(tok)
+    pool.add(cljs_ts.edn.FormKind.Symbol { ns, name }, span)
+}
+
+priv fn has_feature(features: Vec<str>, feat: str) -> bool {
+    if feat == "default" { return true }
+    for i in 0..features.len() {
+        if features[i] == feat { return true }
+    }
+    false
+}
+
+priv fn read_char_literal(mut r: ReaderState, start_pos: u64, start_line: u32, start_col: u32) -> str fails { ReadError } {
+    let _ = r.advance() // skip \
+    if r.eof() {
+        fail ReadError { message: "EOF after character backslash", span: r.span_from(start_pos, start_line, start_col) }
+    }
+    let c0 = r.advance()
+    // If next is not a delimiter, read remaining name (e.g., newline, space, u0041)
+    let out = std.bytes.Bytes.new()
+    out.push_byte(c0)
+    while !r.eof() && !is_delim(r.peek()) {
+        out.push_byte(r.advance())
+    }
+    let name = out.to_str() ?? ""
+    if name.len() == 1 {
+        return name
+    }
+    match name {
+        "newline" => "\n"
+        "space" => " "
+        "tab" => "\t"
+        "return" => "\r"
+        "backspace" => {
+            let b = std.bytes.Bytes.new()
+            b.push_byte(8u8)
+            b.to_str() ?? ""
+        }
+        "formfeed" => {
+            let b = std.bytes.Bytes.new()
+            b.push_byte(12u8)
+            b.to_str() ?? ""
+        }
+        _ => {
+            if name.starts_with("u") && name.len() == 5 {
+                let nb: [u8] = name
+                let cp: u32 = 0
+                for i in 1..5 {
+                    let .Some(hv) = hex_val(nb[i]) else { return name }
+                    cp = (cp << 4u32) | hv
+                }
+                let ub = std.bytes.Bytes.new()
+                push_utf8_codepoint(mut ub, cp)
+                ub.to_str() ?? name
+            } else {
+                name
+            }
+        }
+    }
+}
+
+priv fn read_seq(
+    mut r: ReaderState,
+    mut pool: cljs_ts.edn.FormPool,
+    close_char: u8,
+    skip_mode: bool,
+) -> Vec<u32> fails { ReadError } {
+    let start_pos = r.pos
+    let start_line = r.line
+    let start_col = r.col
+    let _ = r.advance() // skip opener
+    let items: Vec<u32> = []
+    while true {
+        r.skip_ws_and_comments()
+        if r.eof() {
+            fail ReadError { message: "unclosed collection delimiter", span: r.span_from(start_pos, start_line, start_col) }
+        }
+        if r.peek() == close_char {
+            let _ = r.advance()
+            return items
+        }
+        let it = read_item(mut r, mut pool, skip_mode)?
+        if !skip_mode {
+            match it {
+                .One { id } => items.push(id)
+                .Splice { items: sp } => {
+                    for j in 0..sp.len() {
+                        items.push(sp[j])
+                    }
+                }
+                .Skip | .Discard => ()
+            }
+        }
+    }
+    items
+}
+
+priv fn read_one_required(
+    mut r: ReaderState,
+    mut pool: cljs_ts.edn.FormPool,
+    skip_mode: bool,
+    err_ctx: str,
+) -> u32 fails { ReadError } {
+    let start_pos = r.pos
+    let start_line = r.line
+    let start_col = r.col
+    while true {
+        r.skip_ws_and_comments()
+        if r.eof() {
+            fail ReadError { message: "unexpected EOF while reading $err_ctx", span: r.span_from(start_pos, start_line, start_col) }
+        }
+        let it = read_item(mut r, mut pool, skip_mode)?
+        match it {
+            .One { id } => return id
+            .Splice { items } => {
+                if items.len() > 0 { return items[0] }
+            }
+            .Skip => {
+                if skip_mode { return cljs_ts.edn.NO_FORM }
+            }
+            .Discard => ()
+        }
+    }
+    cljs_ts.edn.NO_FORM
+}
+
+/// Applies a namespaced map prefix (`#:foo{:a 1}` or `#::alias{:a 1}`) to keys of a map form.
+priv fn apply_ns_map_prefix(
+    mut pool: cljs_ts.edn.FormPool,
+    map_id: u32,
+    prefix: str,
+    auto_resolve: bool,
+) {
+    let idx = map_id.to_u64()
+    if idx >= pool.nodes.len() { return }
+    let key_ids: Vec<u32> = match pool.nodes[idx].kind {
+        .Map { entries } => {
+            let ks: Vec<u32> = []
+            let i: u64 = 0
+            while i < entries.len() {
+                ks.push(entries[i])
+                i += 2
+            }
+            ks
+        }
+        _ => return
+    }
+    for i in 0..key_ids.len() {
+        let kid = key_ids[i].to_u64()
+        let update_kw = match pool.nodes[kid].kind {
+            .Keyword { ns, .. } => ns.is_empty() || ns == "_"
+            _ => false
+        }
+        if update_kw {
+            let (kns, kname) = match pool.nodes[kid].kind {
+                .Keyword { ns, name, .. } => (ns.clone(), name.clone())
+                _ => ("", "")
+            }
+            if kns == "_" {
+                pool.nodes[kid].kind = cljs_ts.edn.FormKind.Keyword { ns: "", name: kname, auto_resolve: false }
+            } else {
+                pool.nodes[kid].kind = cljs_ts.edn.FormKind.Keyword { ns: prefix.clone(), name: kname, auto_resolve }
+            }
+        }
+        let update_sym = match pool.nodes[kid].kind {
+            .Symbol { ns, .. } => ns.is_empty() || ns == "_"
+            _ => false
+        }
+        if update_sym {
+            let (sns, sname) = match pool.nodes[kid].kind {
+                .Symbol { ns, name } => (ns.clone(), name.clone())
+                _ => ("", "")
+            }
+            if sns == "_" {
+                pool.nodes[kid].kind = cljs_ts.edn.FormKind.Symbol { ns: "", name: sname }
+            } else if !auto_resolve {
+                pool.nodes[kid].kind = cljs_ts.edn.FormKind.Symbol { ns: prefix.clone(), name: sname }
+            }
+        }
+    }
+}
+
+priv fn rewrite_anon_pct(mut pool: cljs_ts.edn.FormPool, id: u32, mut max_arg: u32, mut has_rest: bool, mut has_bare: bool) {
+    let idx = id.to_u64()
+    if idx >= pool.nodes.len() { return }
+    let is_pct = match pool.nodes[idx].kind {
+        .Symbol { ns, name } => ns.is_empty() && name.starts_with("%")
+        _ => false
+    }
+    if is_pct {
+        let nm = match pool.nodes[idx].kind {
+            .Symbol { name, .. } => name.clone()
+            _ => ""
+        }
+        if nm == "%" {
+            has_bare = true
+            if max_arg < 1 { max_arg = 1 }
+            pool.nodes[idx].kind = cljs_ts.edn.FormKind.Symbol { ns: "", name: "p1__anon#" }
+            return
+        } else if nm == "%&" {
+            has_rest = true
+            pool.nodes[idx].kind = cljs_ts.edn.FormKind.Symbol { ns: "", name: "rest__anon#" }
+            return
+        } else {
+            let num_v: view str = nm[1..nm.len()]
+            let parsed = try { std.num.parse_u64(num_v.to_owned())? } catch {
+                Malformed { .. } => 0u64
+                std.Overflow { .. } => 0u64
+            }
+            if parsed > 0 && parsed <= 20 {
+                let p32 = parsed.to_u32()
+                if p32 > max_arg { max_arg = p32 }
+                pool.nodes[idx].kind = cljs_ts.edn.FormKind.Symbol { ns: "", name: "p${parsed}__anon#" }
+                return
+            }
+        }
+    }
+    let children: Vec<u32> = match pool.nodes[idx].kind {
+        .List { items } => items.clone()
+        .Vector { items } => items.clone()
+        .Map { entries } => entries.clone()
+        .Set { items } => items.clone()
+        .Tagged { val, .. } => [val]
+        _ => []
+    }
+    for i in 0..children.len() {
+        rewrite_anon_pct(mut pool, children[i], mut max_arg, mut has_rest, mut has_bare)
+    }
+}
+
+priv fn read_meta_form(
+    mut r: ReaderState,
+    mut pool: cljs_ts.edn.FormPool,
+    skip_mode: bool,
+    start_pos: u64,
+    start_line: u32,
+    start_col: u32,
+) -> ReadItem fails { ReadError } {
+    let m_id = read_one_required(mut r, mut pool, skip_mode, "metadata")?
+    let target_id = read_one_required(mut r, mut pool, skip_mode, "metadata target")?
+    if skip_mode {
+        return .Skip
+    }
+    let sp = r.span_from(start_pos, start_line, start_col)
+    let midx = m_id.to_u64()
+    let map_meta_id = match pool.nodes[midx].kind {
+        .Map { .. } => m_id
+        .Keyword { .. } => {
+            let t_id = pool.add(cljs_ts.edn.FormKind.Bool { val: true }, sp)
+            pool.map([m_id, t_id], sp)
+        }
+        .Symbol { .. } | .Str { .. } => {
+            let tag_kw = pool.kw("", "tag", sp)
+            pool.map([tag_kw, m_id], sp)
+        }
+        _ => {
+            let tag_kw = pool.kw("", "tag", sp)
+            pool.map([tag_kw, m_id], sp)
+        }
+    }
+    pool.attach_meta(target_id, map_meta_id, sp)
+    .One { id: target_id }
+}
+
+priv fn read_reader_cond(
+    mut r: ReaderState,
+    mut pool: cljs_ts.edn.FormPool,
+    skip_mode: bool,
+    start_pos: u64,
+    start_line: u32,
+    start_col: u32,
+) -> ReadItem fails { ReadError } {
+    let splicing = false
+    if !r.eof() && r.peek() == '@' {
+        let _ = r.advance()
+        splicing = true
+    }
+    r.skip_ws_and_comments()
+    if r.eof() || r.peek() != '(' {
+        fail ReadError { message: "expected '(' after #?", span: r.span_from(start_pos, start_line, start_col) }
+    }
+    let _ = r.advance() // skip '('
+    let chosen: u32 = cljs_ts.edn.NO_FORM
+    let found = false
+    while true {
+        r.skip_ws_and_comments()
+        if r.eof() {
+            fail ReadError { message: "unclosed reader conditional", span: r.span_from(start_pos, start_line, start_col) }
+        }
+        if r.peek() == ')' {
+            let _ = r.advance()
+            break
+        }
+        // Read feature keyword (skipping any #_ discards)
+        let feat_item = read_item(mut r, mut pool, skip_mode)?
+        if feat_item is .Discard {
+            continue
+        }
+        r.skip_ws_and_comments()
+        if r.eof() || r.peek() == ')' {
+            fail ReadError { message: "odd number of forms in reader conditional", span: r.span_from(start_pos, start_line, start_col) }
+        }
+        let is_match = if skip_mode || found {
+            false
+        } else {
+            match feat_item {
+                .One { id } => {
+                    match pool.kw_full_name(id) {
+                        .Some(fname) => has_feature(r.features, fname)
+                        .None => false
+                    }
+                }
+                _ => false
+            }
+        }
+        let branch_skip = skip_mode || !is_match
+        let val_item = ReadItem.Discard
+        while val_item is .Discard {
+            r.skip_ws_and_comments()
+            if r.eof() || r.peek() == ')' {
+                fail ReadError { message: "odd number of forms in reader conditional", span: r.span_from(start_pos, start_line, start_col) }
+            }
+            val_item = read_item(mut r, mut pool, branch_skip)?
+        }
+        if is_match {
+            match val_item {
+                .One { id } => {
+                    chosen = id
+                    found = true
+                }
+                .Skip | .Discard => {
+                    found = true
+                }
+                .Splice { .. } => {
+                    found = true
+                }
+            }
+        }
+    }
+    if skip_mode || !found || chosen == cljs_ts.edn.NO_FORM {
+        return .Skip
+    }
+    if splicing {
+        let cidx = chosen.to_u64()
+        match pool.nodes[cidx].kind {
+            .List { items } => return .Splice { items: items.clone() }
+            .Vector { items } => return .Splice { items: items.clone() }
+            _ => return .One { id: chosen }
+        }
+    }
+    .One { id: chosen }
+}
+
+priv fn read_item(
+    mut r: ReaderState,
+    mut pool: cljs_ts.edn.FormPool,
+    skip_mode: bool,
+) -> ReadItem fails { ReadError } {
+    r.skip_ws_and_comments()
+    if r.eof() {
+        return .Skip
+    }
+    let start_pos = r.pos
+    let start_line = r.line
+    let start_col = r.col
+    let c = r.peek()
+
+    if c == '(' {
+        let items = read_seq(mut r, mut pool, ')', skip_mode)?
+        if skip_mode { return .Skip }
+        return .One { id: pool.list(move items, r.span_from(start_pos, start_line, start_col)) }
+    }
+    if c == '[' {
+        let items = read_seq(mut r, mut pool, ']', skip_mode)?
+        if skip_mode { return .Skip }
+        return .One { id: pool.vec(move items, r.span_from(start_pos, start_line, start_col)) }
+    }
+    if c == '{' {
+        let items = read_seq(mut r, mut pool, '}', skip_mode)?
+        if skip_mode { return .Skip }
+        return .One { id: pool.map(move items, r.span_from(start_pos, start_line, start_col)) }
+    }
+    if c == '"' {
+        let s = read_string(mut r, false)?
+        if skip_mode { return .Skip }
+        return .One { id: pool.add(cljs_ts.edn.FormKind.Str { val: move s }, r.span_from(start_pos, start_line, start_col)) }
+    }
+    if c == '\'' {
+        let _ = r.advance()
+        let inner = read_one_required(mut r, mut pool, skip_mode, "quote")?
+        if skip_mode { return .Skip }
+        let sp = r.span_from(start_pos, start_line, start_col)
+        let qsym = pool.sym("", "quote", sp)
+        return .One { id: pool.list([qsym, inner], sp) }
+    }
+    if c == '`' {
+        let _ = r.advance()
+        let inner = read_one_required(mut r, mut pool, skip_mode, "syntax-quote")?
+        if skip_mode { return .Skip }
+        let sp = r.span_from(start_pos, start_line, start_col)
+        let sqsym = pool.sym("", "syntax-quote", sp)
+        return .One { id: pool.list([sqsym, inner], sp) }
+    }
+    if c == '~' {
+        let _ = r.advance()
+        let is_splice = !r.eof() && r.peek() == '@'
+        if is_splice { let _ = r.advance() }
+        let inner = read_one_required(mut r, mut pool, skip_mode, "unquote")?
+        if skip_mode { return .Skip }
+        let sp = r.span_from(start_pos, start_line, start_col)
+        let uqsym = pool.sym("", if is_splice { "unquote-splicing" } else { "unquote" }, sp)
+        return .One { id: pool.list([uqsym, inner], sp) }
+    }
+    if c == '@' {
+        let _ = r.advance()
+        let inner = read_one_required(mut r, mut pool, skip_mode, "deref")?
+        if skip_mode { return .Skip }
+        let sp = r.span_from(start_pos, start_line, start_col)
+        let dsym = pool.sym("cljs.core", "deref", sp)
+        return .One { id: pool.list([dsym, inner], sp) }
+    }
+    if c == '^' {
+        let _ = r.advance()
+        return read_meta_form(mut r, mut pool, skip_mode, start_pos, start_line, start_col)?
+    }
+    if c == '\\' {
+        let ch = read_char_literal(mut r, start_pos, start_line, start_col)?
+        if skip_mode { return .Skip }
+        return .One { id: pool.add(cljs_ts.edn.FormKind.Char { val: move ch }, r.span_from(start_pos, start_line, start_col)) }
+    }
+    if c == ':' {
+        let _ = r.advance()
+        let auto = false
+        if !r.eof() && r.peek() == ':' {
+            let _ = r.advance()
+            auto = true
+        }
+        let tok = read_token(mut r)
+        if skip_mode { return .Skip }
+        let (ns, name) = split_ns_name(tok)
+        return .One {
+            id: pool.add(
+                cljs_ts.edn.FormKind.Keyword { ns, name, auto_resolve: auto },
+                r.span_from(start_pos, start_line, start_col),
+            )
+        }
+    }
+    if c == '#' {
+        let _ = r.advance()
+        if r.eof() {
+            fail ReadError { message: "unexpected EOF after #", span: r.span_from(start_pos, start_line, start_col) }
+        }
+        let nc = r.peek()
+        if nc == '"' {
+            let pat = read_string(mut r, true)?
+            if skip_mode { return .Skip }
+            return .One { id: pool.add(cljs_ts.edn.FormKind.Regex { pattern: move pat }, r.span_from(start_pos, start_line, start_col)) }
+        }
+        if nc == '{' {
+            let items = read_seq(mut r, mut pool, '}', skip_mode)?
+            if skip_mode { return .Skip }
+            return .One { id: pool.add(cljs_ts.edn.FormKind.Set { items: move items }, r.span_from(start_pos, start_line, start_col)) }
+        }
+        if nc == '(' {
+            let items = read_seq(mut r, mut pool, ')', skip_mode)?
+            if skip_mode { return .Skip }
+            let sp = r.span_from(start_pos, start_line, start_col)
+            let body_id = pool.list(move items, sp)
+            let max_arg: u32 = 0
+            let has_rest = false
+            let has_bare = false
+            rewrite_anon_pct(mut pool, body_id, mut max_arg, mut has_rest, mut has_bare)
+            let params: Vec<u32> = []
+            for p in 1..=max_arg {
+                params.push(pool.sym("", "p${p}__anon#", sp))
+            }
+            if has_rest {
+                params.push(pool.sym("", "&", sp))
+                params.push(pool.sym("", "rest__anon#", sp))
+            }
+            let pvec = pool.vec(move params, sp)
+            let fn_sym = pool.sym("", "fn*", sp)
+            return .One { id: pool.list([fn_sym, pvec, body_id], sp) }
+        }
+        if nc == '_' {
+            let _ = r.advance()
+            let _ = read_one_required(mut r, mut pool, true, "discard #_")?
+            return .Discard
+        }
+        if nc == '\'' {
+            let _ = r.advance()
+            let inner = read_one_required(mut r, mut pool, skip_mode, "var #\'")?
+            if skip_mode { return .Skip }
+            let sp = r.span_from(start_pos, start_line, start_col)
+            let vsym = pool.sym("", "var", sp)
+            return .One { id: pool.list([vsym, inner], sp) }
+        }
+        if nc == '?' {
+            let _ = r.advance()
+            return read_reader_cond(mut r, mut pool, skip_mode, start_pos, start_line, start_col)?
+        }
+        if nc == '^' {
+            let _ = r.advance()
+            return read_meta_form(mut r, mut pool, skip_mode, start_pos, start_line, start_col)?
+        }
+        if nc == '#' {
+            let _ = r.advance()
+            let sym_val = read_token(mut r)
+            if skip_mode { return .Skip }
+            let sp = r.span_from(start_pos, start_line, start_col)
+            if sym_val == "Inf" {
+                return .One { id: pool.add(cljs_ts.edn.FormKind.Float { raw: "Infinity" }, sp) }
+            } else if sym_val == "-Inf" {
+                return .One { id: pool.add(cljs_ts.edn.FormKind.Float { raw: "-Infinity" }, sp) }
+            } else if sym_val == "NaN" {
+                return .One { id: pool.add(cljs_ts.edn.FormKind.Float { raw: "NaN" }, sp) }
+            }
+            return .One { id: pool.sym("", sym_val, sp) }
+        }
+        if nc == ':' {
+            let _ = r.advance()
+            let auto = false
+            if !r.eof() && r.peek() == ':' {
+                let _ = r.advance()
+                auto = true
+            }
+            let prefix = read_token(mut r)
+            let map_id = read_one_required(mut r, mut pool, skip_mode, "namespaced map")?
+            if skip_mode { return .Skip }
+            apply_ns_map_prefix(mut pool, map_id, prefix, auto)
+            return .One { id: map_id }
+        }
+        // Tagged literal (#js, #inst, #uuid, #queue, etc.)
+        let tag = read_token(mut r)
+        let val_id = read_one_required(mut r, mut pool, skip_mode, "tagged literal #$tag")?
+        if skip_mode { return .Skip }
+        return .One { id: pool.add(cljs_ts.edn.FormKind.Tagged { tag, val: val_id }, r.span_from(start_pos, start_line, start_col)) }
+    }
+
+    if c == ')' || c == ']' || c == '}' {
+        fail ReadError { message: "unexpected closing delimiter", span: r.span_from(start_pos, start_line, start_col) }
+    }
+
+    let tok = read_token(mut r)
+    if skip_mode { return .Skip }
+    .One { id: parse_number_or_sym(mut pool, tok, r.span_from(start_pos, start_line, start_col)) }
+}
+
+/// Reads all top-level forms from Clojure/ClojureScript source `src` using `features` for `#?` / `#?@`.
+pub fn read_all(
+    src: str,
+    file_id: u32,
+    features: Vec<str>,
+    mut pool: cljs_ts.edn.FormPool,
+) -> Vec<u32> fails { ReadError } {
+    let r = ReaderState {
+        src: src.clone()
+        file_id
+        pos: 0
+        line: 1
+        col: 1
+        features: features.clone()
+        anon_fn_depth: 0
+        max_arg_num: 0
+        has_rest_arg: false
+        has_bare_pct: false
+    }
+    let forms: Vec<u32> = []
+    while true {
+        r.skip_ws_and_comments()
+        if r.eof() {
+            break
+        }
+        let it = read_item(mut r, mut pool, false)?
+        match it {
+            .One { id } => forms.push(id)
+            .Splice { items } => {
+                for i in 0..items.len() {
+                    forms.push(items[i])
+                }
+            }
+            .Skip | .Discard => ()
+        }
+    }
+    forms
+}
+
+test "read core cljs forms, reader conditionals, metadata, and anon fns" {
+    let pool = cljs_ts.edn.FormPool.new()
+    let src = """
+    (ns demo.core
+      (:require #?@(:cljs [[clojure.string :as str]] :clj [[java.io]])))
+    (def ^:export ^{:schema :string} greeting #?(:cljs "hello" :clj "jvm"))
+    (def f #(+ %1 %2))
+    (def m #:user{:name "Alice" :_/raw 1})
+    (def re #"^data:image/")
+    (def arr #js [1 2 3])
+    #_ (ignored form)
+    """
+    let forms = read_all(src, 1, ["cljs", "cljs-release"], mut pool)?
+    assert forms.len() == 6
+    assert pool.has_meta_flag(forms[1], "export") == false
+    // ^:export is on the var name symbol (element 1 of def list)
+    let def_name = match pool.nodes[forms[1].to_u64()].kind {
+        .List { items } => items[1]
+        _ => 0u32
+    }
+    assert pool.has_meta_flag(def_name, "export")
+    let f_str = pool.pr_str(forms[2])
+    assert f_str.contains("fn*") && f_str.contains("p1__anon#") && f_str.contains("p2__anon#")
+    let m_str = pool.pr_str(forms[3])
+    assert m_str.contains(":user/name") && m_str.contains(":raw")
+}

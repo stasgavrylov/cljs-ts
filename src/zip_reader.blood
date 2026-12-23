@@ -1,0 +1,203 @@
+namespace cljs_ts.zip_reader
+
+pub struct ZipError {
+    message: str
+}
+
+pub struct ZipEntry {
+    name: str
+    method: u16
+    compressed_size: u32
+    uncompressed_size: u32
+    local_header_offset: u32
+}
+
+pub struct ZipArchive {
+    data: Vec<u8>
+    entries: Map<str, ZipEntry>
+}
+
+priv fn read_u16_le(b: [u8], at: u64) -> u16 {
+    b[at].to_u16() | (b[at + 1].to_u16() << 8u16)
+}
+
+priv fn read_u32_le(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() |
+        (b[at + 1].to_u32() << 8u32) |
+        (b[at + 2].to_u32() << 16u32) |
+        (b[at + 3].to_u32() << 24u32)
+}
+
+/// Parses a ZIP/JAR buffer's central directory without decompressing any entries.
+pub fn ZipArchive.from_bytes(move data: Vec<u8>) -> ZipArchive fails { ZipError } {
+    let b: [u8] = data
+    let n = b.len()
+    if n < 22 {
+        fail ZipError { message: "file too small to be a ZIP archive" }
+    }
+    // Search backwards up to 65557 bytes for EOCD signature 0x06054b50
+    let max_back: u64 = if n > 65557 { 65557 } else { n }
+    let min_pos = n - max_back
+    let eocd_pos: u64 = n
+    let pos = n - 22
+    loop {
+        if read_u32_le(b, pos) == 0x06054b50u32 {
+            eocd_pos = pos
+            break
+        }
+        if pos == min_pos {
+            break
+        }
+        pos -= 1
+    }
+    if eocd_pos == n {
+        fail ZipError { message: "ZIP end-of-central-directory signature not found" }
+    }
+    let cd_count = read_u16_le(b, eocd_pos + 10).to_u64()
+    let cd_offset = read_u32_le(b, eocd_pos + 16).to_u64()
+    if cd_offset > n {
+        fail ZipError { message: "ZIP central directory offset out of bounds" }
+    }
+
+    let entries: Map<str, ZipEntry> = Map.new()
+    let cur = cd_offset
+    for _ in 0..cd_count {
+        if cur + 46 > n {
+            break
+        }
+        if read_u32_le(b, cur) != 0x02014b50u32 {
+            break
+        }
+        let method = read_u16_le(b, cur + 10)
+        let comp_size = read_u32_le(b, cur + 20)
+        let uncomp_size = read_u32_le(b, cur + 24)
+        let name_len = read_u16_le(b, cur + 28).to_u64()
+        let extra_len = read_u16_le(b, cur + 30).to_u64()
+        let comment_len = read_u16_le(b, cur + 32).to_u64()
+        let local_off = read_u32_le(b, cur + 42)
+        let name_start = cur + 46
+        let name_end = name_start + name_len
+        if name_end > n {
+            break
+        }
+        let name = std.text.from_utf8_slice(b[name_start..name_end]) ?? ""
+        if name.ends_with(".cljs") || name.ends_with(".cljc") || name.ends_with(".clj") || name.ends_with(".js") {
+            let entry = ZipEntry {
+                name: name.clone()
+                method
+                compressed_size: comp_size
+                uncompressed_size: uncomp_size
+                local_header_offset: local_off
+            }
+            entries.insert(move name, move entry)
+        }
+        cur = name_end + extra_len + comment_len
+    }
+    ZipArchive { data: move data, entries: move entries }
+}
+
+/// Extracts a single entry as UTF-8 text from an opened ZIP/JAR archive.
+pub fn ZipArchive.read_entry_text(archive: ZipArchive, entry_name: str) -> str fails { ZipError } {
+    let .Some(entry) = archive.entries.get_view(entry_name) else {
+        fail ZipError { message: "entry not found: $entry_name" }
+    }
+    let b: [u8] = archive.data
+    let n = b.len()
+    let lho = entry.local_header_offset.to_u64()
+    if lho + 30 > n || read_u32_le(b, lho) != 0x04034b50u32 {
+        fail ZipError { message: "invalid local file header for $entry_name" }
+    }
+    let l_name_len = read_u16_le(b, lho + 26).to_u64()
+    let l_extra_len = read_u16_le(b, lho + 28).to_u64()
+    let data_start = lho + 30 + l_name_len + l_extra_len
+    let comp_len = entry.compressed_size.to_u64()
+    let data_end = data_start + comp_len
+    if data_end > n {
+        fail ZipError { message: "compressed payload out of bounds for $entry_name" }
+    }
+    let payload = b[data_start..data_end]
+    if entry.method == 0u16 {
+        std.text.from_utf8_slice(payload) catch {
+            Malformed { .. } => fail ZipError { message: "invalid UTF-8 in $entry_name" }
+        }
+    } else if entry.method == 8u16 {
+        let max_out: u64 = entry.uncompressed_size.to_u64() + 1024
+        let raw_bytes = std.compress.deflate.inflate_raw(payload, max_out) catch {
+            _ => fail ZipError { message: "deflate inflate failed for $entry_name" }
+        }
+        std.text.from_utf8(raw_bytes) catch {
+            Malformed { .. } => fail ZipError { message: "invalid UTF-8 after inflate in $entry_name" }
+        }
+    } else {
+        fail ZipError { message: "unsupported ZIP compression method for $entry_name" }
+    }
+}
+
+priv fn ZipArchive.has_entry(archive: ZipArchive, entry_name: str) -> bool {
+    archive.entries.contains(entry_name)
+}
+
+priv fn ZipArchive.entry_count(archive: ZipArchive) -> u64 {
+    archive.entries.len()
+}
+
+priv fn build_stored_zip(name: str, payload: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    let name_len = name.len().to_u16()
+    let data_len = payload.len().to_u32()
+    // Local file header
+    b.push_u32_le(0x04034b50u32)
+    b.push_u16_le(20u16)
+    b.push_u16_le(0u16)
+    b.push_u16_le(0u16) // stored
+    b.push_u16_le(0u16)
+    b.push_u16_le(0u16)
+    b.push_u32_le(0u32)
+    b.push_u32_le(data_len)
+    b.push_u32_le(data_len)
+    b.push_u16_le(name_len)
+    b.push_u16_le(0u16)
+    b.push_str(name)
+    b.push_str(payload)
+    let cd_offset = b.len().to_u32()
+    // Central directory header
+    b.push_u32_le(0x02014b50u32)
+    b.push_u16_le(20u16)
+    b.push_u16_le(20u16)
+    b.push_u16_le(0u16)
+    b.push_u16_le(0u16) // stored
+    b.push_u16_le(0u16)
+    b.push_u16_le(0u16)
+    b.push_u32_le(0u32)
+    b.push_u32_le(data_len)
+    b.push_u32_le(data_len)
+    b.push_u16_le(name_len)
+    b.push_u16_le(0u16)
+    b.push_u16_le(0u16)
+    b.push_u16_le(0u16)
+    b.push_u16_le(0u16)
+    b.push_u32_le(0u32)
+    b.push_u32_le(0u32)
+    b.push_str(name)
+    let cd_size = b.len().to_u32() - cd_offset
+    // End of central directory record
+    b.push_u32_le(0x06054b50u32)
+    b.push_u16_le(0u16)
+    b.push_u16_le(0u16)
+    b.push_u16_le(1u16)
+    b.push_u16_le(1u16)
+    b.push_u32_le(cd_size)
+    b.push_u32_le(cd_offset)
+    b.push_u16_le(0u16)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "read stored zip archive entry" {
+    let bytes = build_stored_zip("example/core.cljc", "(ns example.core)\n(def answer 42)\n")
+    let arch = ZipArchive.from_bytes(move bytes)?
+    assert arch.entry_count() == 1
+    assert arch.has_entry("example/core.cljc")
+    let text = arch.read_entry_text("example/core.cljc")?
+    assert text.contains("(ns example.core)")
+    assert text.contains("42")
+}

@@ -1,0 +1,525 @@
+namespace cljs_ts.compiler_tests
+
+// ============================================================================
+// Helpers
+// ============================================================================
+
+priv fn read_forms(src: str, features: Vec<str>) -> (cljs_ts.edn.FormPool, Vec<u32>) {
+    let pool = cljs_ts.edn.FormPool.new()
+    let forms = cljs_ts.reader.read_all(src, 1u32, features, mut pool) catch {
+        cljs_ts.reader.ReadError { .. } => []
+    }
+    (pool, forms)
+}
+
+priv fn expand_form(ns_src: str, idx: u64) -> (cljs_ts.edn.FormPool, u32) {
+    let (pool, forms) = read_forms(ns_src, ["cljs", "cljs-release"])
+    let decl = cljs_ts.ns_graph.parse_ns_decl(pool, forms, "test.ns")
+    pool.resolve_auto_keywords(decl.ns, decl.aliases)
+    let ctx = cljs_ts.macro_expand.ExpandCtx.new(decl.ns.clone(), move decl)
+    let out = cljs_ts.macro_expand.macroexpand(mut ctx, mut pool, forms[idx])
+    (pool, out)
+}
+
+priv fn analyze_src(ns_name: str, src: str) -> cljs_ts.ir.NsIr {
+    let (pool, forms) = read_forms(src, ["cljs", "cljs-release"])
+    let decl = cljs_ts.ns_graph.parse_ns_decl(pool, forms, ns_name)
+    pool.resolve_auto_keywords(decl.ns, decl.aliases)
+    let unit = cljs_ts.ns_graph.ParsedUnit {
+        ns: decl.ns.clone()
+        rel_path: "${ns_name}.cljs"
+        source_hash: 0u64
+        decl
+        pool
+        forms
+    }
+    cljs_ts.analyzer.analyze_unit(move unit)
+}
+
+priv fn compile_js(ns_name: str, src: str, avail: Vec<str>) -> str {
+    let ir = analyze_src(ns_name, src)
+    let avail_set: Set<str> = Set.new()
+    for i in 0..avail.len() { let _ = avail_set.insert(avail[i].clone()) }
+    cljs_ts.js_codegen.emit_module_js(ir, avail_set, "", false).js
+}
+
+// ============================================================================
+// 1. READER TESTS
+// ============================================================================
+
+test "reader: reader conditionals #? and splicing #?@" {
+    let src = """
+    #?(:cljs :browser :clj :jvm :default :other)
+    [1 #?@(:cljs [2 3] :clj [9]) 4]
+    #?@(:cljs [(def a 1) (def b 2)] :clj [(def c 3)])
+    #?(:clj :only-clj :default :fallback)
+    #?(:clj :skipped-without-default)
+    """
+    let (pool, forms) = read_forms(src, ["cljs"])
+    assert forms.len() == 5
+    assert pool.pr_str(forms[0]) == ":browser"
+    assert pool.pr_str(forms[1]) == "[1 2 3 4]"
+    assert pool.pr_str(forms[2]) == "(def a 1)"
+    assert pool.pr_str(forms[3]) == "(def b 2)"
+    assert pool.pr_str(forms[4]) == ":fallback"
+
+    // Same source with :clj feature picks :clj branch
+    let (pool_clj, forms_clj) = read_forms(src, ["clj"])
+    assert forms_clj.len() == 5
+    assert pool_clj.pr_str(forms_clj[0]) == ":jvm"
+    assert pool_clj.pr_str(forms_clj[1]) == "[1 9 4]"
+    assert pool_clj.pr_str(forms_clj[2]) == "(def c 3)"
+    assert pool_clj.pr_str(forms_clj[3]) == ":only-clj"
+    assert pool_clj.pr_str(forms_clj[4]) == ":skipped-without-default"
+}
+
+test "reader: tagged #js, regex #\"\", anon fn #(), set #{}, var #', discard #_" {
+    let src = """
+    #js [1 2 3]
+    #js {:a 1 :b "x"}
+    #"^foo\\d+bar$"
+    #(+ %1 %2)
+    #(apply list % %&)
+    #{:a :b :c}
+    #'demo.ns/my-var
+    #_ (discarded form) :kept
+    #_ #_ :drop1 :drop2 :kept2
+    """
+    let (pool, forms) = read_forms(src, ["cljs"])
+    assert forms.len() == 9
+
+    assert pool.nodes[forms[0].to_u64()].kind is .Tagged { .. }
+    assert pool.nodes[forms[1].to_u64()].kind is .Tagged { .. }
+    assert pool.nodes[forms[2].to_u64()].kind is .Regex { .. }
+
+    let f1 = pool.pr_str(forms[3])
+    assert f1.contains("fn*") && f1.contains("p1__anon#") && f1.contains("p2__anon#")
+    let f2 = pool.pr_str(forms[4])
+    assert f2.contains("fn*") && f2.contains("&") && f2.contains("rest__anon#")
+
+    assert pool.nodes[forms[5].to_u64()].kind is .Set { .. }
+    assert pool.pr_str(forms[6]) == "(var demo.ns/my-var)"
+    assert pool.pr_str(forms[7]) == ":kept"
+    assert pool.pr_str(forms[8]) == ":kept2"
+}
+
+test "reader: namespaced maps #:ns{}, metadata stacking, ratios, chars, special floats, and @deref" {
+    let src = """
+    #:user{:name "Alice" :age 30 :_/global true :other/k 1}
+    ^:export ^:private ^{:schema :string :doc "hi"} my-sym
+    1/2
+    \\a
+    \\newline
+    \\space
+    \\tab
+    \\u0041
+    ##Inf
+    ##-Inf
+    ##NaN
+    @my-atom
+    """
+    let (pool, forms) = read_forms(src, ["cljs"])
+    assert forms.len() == 12
+
+    let ns_map = pool.pr_str(forms[0])
+    assert ns_map.contains(":user/name")
+    assert ns_map.contains(":user/age")
+    assert ns_map.contains(":global")
+    assert ns_map.contains(":other/k")
+
+    assert pool.has_meta_flag(forms[1], "export")
+    assert pool.has_meta_flag(forms[1], "private")
+    let m1 = pool.meta_of(forms[1])
+    assert pool.map_get_kw(m1, "", "schema") is .Some(_)
+    assert pool.map_get_kw(m1, "", "doc") is .Some(_)
+
+    assert pool.nodes[forms[2].to_u64()].kind is .Ratio { .. }
+    assert pool.nodes[forms[3].to_u64()].kind is .Char { .. }
+    assert pool.nodes[forms[4].to_u64()].kind is .Char { .. }
+    assert pool.nodes[forms[5].to_u64()].kind is .Char { .. }
+    assert pool.nodes[forms[6].to_u64()].kind is .Char { .. }
+    assert pool.nodes[forms[7].to_u64()].kind is .Char { .. }
+
+    assert pool.pr_str(forms[8]) == "Infinity"
+    assert pool.pr_str(forms[9]) == "-Infinity"
+    assert pool.pr_str(forms[10]) == "NaN"
+    assert pool.pr_str(forms[11]) == "(cljs.core/deref my-atom)"
+}
+
+// ============================================================================
+// 2. NAMESPACE GRAPH & TOPOLOGICAL SORT TESTS
+// ============================================================================
+
+test "ns_graph: parse_ns_decl handles aliases, refers, renames, macros, and npm requires" {
+    let src = """
+    (ns demo.app
+      (:require
+        [clojure.string :as str :refer [join split] :rename {split str-split}]
+        [demo.helper :as h :include-macros true]
+        [demo.alias-only :as-alias ao]
+        ["dayjs" :default dayjs]
+        ["lodash" :as _])
+      (:require-macros
+        [demo.macros :as dm :refer [with-ctx]]))
+    (def k1 ::local)
+    (def k2 ::str/trimmed)
+    (def k3 ::ao/ghost)
+    """
+    let (pool, forms) = read_forms(src, ["cljs"])
+    let decl = cljs_ts.ns_graph.parse_ns_decl(pool, forms, "fallback")
+    pool.resolve_auto_keywords(decl.ns, decl.aliases)
+
+    assert decl.ns == "demo.app"
+    assert decl.aliases.lookup("str") == .Some("clojure.string")
+    assert decl.aliases.lookup("h") == .Some("demo.helper")
+    assert decl.aliases.lookup("ao") == .Some("demo.alias-only")
+    assert decl.macro_aliases.lookup("dm") == .Some("demo.macros")
+    assert decl.refers.lookup("join") == .Some(("clojure.string", "join"))
+    assert decl.refers.lookup("str-split") == .Some(("clojure.string", "split"))
+    assert decl.req_ns.contains("clojure.string")
+    assert decl.req_ns.contains("demo.helper")
+    assert !decl.req_ns.contains("demo.alias-only")
+    assert decl.npm_requires.len() == 2
+
+    assert pool.pr_str(forms[1]).contains(":demo.app/local")
+    assert pool.pr_str(forms[2]).contains(":clojure.string/trimmed")
+    assert pool.pr_str(forms[3]).contains(":demo.alias-only/ghost")
+}
+
+test "ns_graph: read_shadow_entries parses release module entries" {
+    let shadow = """
+    {:builds
+     {:app
+      {:target :npm-module
+       :entries [example.lib.js example.my-feature.js example.pivot.js]}}}
+    """
+    let entries = cljs_ts.ns_graph.read_shadow_entries(shadow)?
+    assert entries.len() == 3
+    assert entries.contains("example.lib.js")
+    assert entries.contains("example.my-feature.js")
+    assert entries.contains("example.pivot.js")
+}
+
+test "ns_graph: load_reachable_graph performs deterministic topological sort" {
+    provide { std.sys.MemFs } {
+        let root = "/tmp/cljs_ts_graph_test"
+        let src_dir = "$root/src"
+        std.sys.Fs.make_dir_all("$src_dir/demo")?
+        // Diamond graph: app -> (left, right), both -> base
+        std.sys.Fs.write_atomic("$src_dir/demo/base.cljs", "(ns demo.base) (def x 1)\n")?
+        std.sys.Fs.write_atomic("$src_dir/demo/left.cljs", "(ns demo.left (:require [demo.base :as b])) (def l b/x)\n")?
+        std.sys.Fs.write_atomic("$src_dir/demo/right.cljs", "(ns demo.right (:require [demo.base :as b])) (def r b/x)\n")?
+        std.sys.Fs.write_atomic("$src_dir/demo/app.cljs", "(ns demo.app (:require [demo.right :as r] [demo.left :as l])) (def a (+ l/l r/r))\n")?
+
+        std.sys.Fs.write_atomic("$root/test.cp", "src\n")?
+        let cp = cljs_ts.classpath.Classpath.from_cp_file(root, "$root/test.cp")?
+        let units: Vec<cljs_ts.ns_graph.ParsedUnit> = cljs_ts.ns_graph.load_reachable_graph(cp, ["demo.app"], ["cljs"]) catch {
+            _ => {
+                assert false
+                []
+            }
+        }
+        assert units.len() == 4
+        // base MUST appear before left and right; both MUST appear before app!
+        assert units[0].ns == "demo.base"
+        assert units[1].ns == "demo.left"
+        assert units[2].ns == "demo.right"
+        assert units[3].ns == "demo.app"
+    }
+}
+
+// ============================================================================
+// 3. MACRO EXPANSION TESTS
+// ============================================================================
+
+test "macro_expand: malli.experimental/defn single-arity, multi-arity, variadic, and malli.registry/def" {
+    let src = """
+    (ns test.m
+      (:require [malli.experimental :as mx]
+                [malli.registry :as mr]))
+    (mx/defn ^:export greet :- :string "Say hi." [name :- :string] (str "hi " name))
+    (mx/defn ^:export add :- :int
+      ([a :- :int] a)
+      ([a :- :int b :- :int] (+ a b)))
+    (mx/defn ^:export join-all :- :string [sep :- :string & parts :- [:* :string]] sep)
+    (mr/def ::my-id "ID schema" pos-int?)
+    """
+    let ir = analyze_src("test.m", src)
+    assert ir.defs.len() >= 3
+    assert ir.schema_defs.len() == 1
+    assert ir.schema_defs[0].key_ns == "test.m"
+    assert ir.schema_defs[0].key_name == "my-id"
+    assert ir.schema_defs[0].schema_form != cljs_ts.edn.NO_FORM
+
+    // Check greet def IR
+    assert ir.defs[0].name == "greet"
+    assert ir.defs[0].is_export
+    assert ir.defs[0].doc == "Say hi."
+    assert ir.defs[0].schema_form != cljs_ts.edn.NO_FORM
+    assert ir.defs[0].arglists.len() == 1
+
+    // Check multi-arity add
+    assert ir.defs[1].name == "add"
+    assert ir.defs[1].arglists.len() == 2
+
+    // Check variadic join-all
+    assert ir.defs[2].name == "join-all"
+    assert ir.defs[2].arglists.len() == 1
+    assert ir.defs[2].arglists[0].contains("&")
+}
+
+test "macro_expand: better-cond and for" {
+    let src = """
+    (ns test.m
+      (:require [better-cond.core :as b]))
+    (b/cond
+      :let [a 1]
+      :when (> a 0)
+      :when-let [b (+ a 1)]
+      (= b 2) :ok
+      :else :fail)
+    (for [x [1 2 3]
+          :let [y (* x 2)]
+          :when (> y 2)]
+      y)
+    """
+    let (p1, e1) = expand_form(src, 1)
+    let s1 = p1.pr_str(e1)
+    assert s1.starts_with("(let* [a 1]")
+    assert s1.contains("(if (> a 0)")
+    assert s1.contains(":ok")
+    assert s1.contains(":fail")
+
+    let (p2, e2) = expand_form(src, 2)
+    let s2 = p2.pr_str(e2)
+    assert s2.contains("cljs.core/volatile!")
+    assert s2.contains("cljs.core/vswap!")
+}
+
+test "macro_expand: delay with shadowed local fn does not capture local fn" {
+    let src = """
+    (ns test.delay)
+    (defn ^:export make-delayed [fn]
+      (delay (+ (fn 1) 2)))
+    """
+    let js = compile_js("test.delay", src, [])
+    // delay expands to (cljs.core/Delay (fn* [] ...)) so local parameter `fn` does not shadow fn*!
+    assert js.contains("Delay")
+    assert js.contains("Object.defineProperty(module.exports, \"make_delayed\"")
+}
+
+test "macro_expand: standard threading and control macros" {
+    let src = """
+    (ns test.std)
+    (-> x (f 1) (g 2))
+    (->> x (f 1) (g 2))
+    (some-> x :a :b)
+    (cond-> x true (inc) false (dec))
+    (as-> 1 v (+ v 2) (* v 3))
+    (when-let [a (get m :k)] a)
+    (if-some [a nil] :yes :no)
+    (doto (js-obj) (aset "a" 1))
+    """
+    let (p1, e1) = expand_form(src, 1)
+    assert p1.pr_str(e1) == "(g (f x 1) 2)"
+
+    let (p2, e2) = expand_form(src, 2)
+    assert p2.pr_str(e2) == "(g 2 (f 1 x))"
+
+    let (p3, e3) = expand_form(src, 3)
+    assert p3.pr_str(e3).contains("cljs.core/nil?")
+
+    let (p4, e4) = expand_form(src, 4)
+    assert p4.pr_str(e4).contains("(if true")
+
+    let (p5, e5) = expand_form(src, 5)
+    assert p5.pr_str(e5).contains("(* v 3)")
+
+    let (p6, e6) = expand_form(src, 6)
+    assert p6.pr_str(e6).contains("(if")
+
+    let (p7, e7) = expand_form(src, 7)
+    assert p7.pr_str(e7).contains("cljs.core/nil?")
+
+    let (p8, e8) = expand_form(src, 8)
+    assert p8.pr_str(e8).contains("aset")
+}
+
+// ============================================================================
+// 4. ANALYZER & 5. JS CODEGEN TESTS
+// ============================================================================
+
+test "analyzer + js_codegen: alpha-conversion and lexical shadowing" {
+    let src = """
+    (ns demo.shadow)
+    (defn ^:export shadowed [x]
+      (let [x (+ x 1)
+            y (let [x (* x 2)] (+ x 10))]
+        (+ x y)))
+    """
+    let js = compile_js("demo.shadow", src, [])
+    assert js.contains("Object.defineProperty(module.exports, \"shadowed\"")
+    // Inner shadowed `x` must be alpha-renamed (e.g. x__1 / x__2) so JS `let x` never collides in same scope
+    assert js.contains("x__")
+}
+
+test "analyzer + js_codegen: sequential and associative destructuring" {
+    let src = """
+    (ns demo.destr)
+    (defn ^:export seq-destr [[a b & more :as all]]
+      [a b more all])
+    (defn ^:export map-destr [{:keys [foo bar] :strs [baz] :or {foo 10} :as m}]
+      [foo bar baz m])
+    """
+    let js = compile_js("demo.destr", src, [])
+    assert js.contains("Object.defineProperty(module.exports, \"seq_destr\"")
+    assert js.contains("Object.defineProperty(module.exports, \"map_destr\"")
+    assert js.contains("$$C.nth") || js.contains("$$C.nthnext")
+    assert js.contains("$$C.get")
+    assert js.contains("$$RT.kw(null, \"foo\")")
+    assert js.contains("\"baz\"")
+}
+
+test "analyzer + js_codegen: loop/recur compiles to while(true) loop" {
+    let src = """
+    (ns demo.loop)
+    (defn ^:export fact [n]
+      (loop [i n acc 1]
+        (if (<= i 1)
+          acc
+          (recur (dec i) (* acc i)))))
+    """
+    let ir = analyze_src("demo.loop", src)
+    assert ir.defs.len() == 1
+    let js = compile_js("demo.loop", src, [])
+    assert js.contains("while (true)")
+    assert js.contains("continue;")
+    assert js.contains("Object.defineProperty(module.exports, \"fact\"")
+}
+
+test "analyzer + js_codegen: multi-arity and variadic fn dispatch" {
+    let src = """
+    (ns demo.arity)
+    (defn ^:export multi
+      ([a] a)
+      ([a b] (+ a b))
+      ([a b & more] (+ a b (count more))))
+    """
+    let ir = analyze_src("demo.arity", src)
+    assert ir.defs[0].arglists.len() == 3
+    let js = compile_js("demo.arity", src, [])
+    assert js.contains("arguments.length")
+    assert js.contains("Object.defineProperty(module.exports, \"multi\"")
+}
+
+test "analyzer + js_codegen: defprotocol, extend-type, deftype mutable set!, defrecord, reify" {
+    let src = """
+    (ns demo.proto)
+    (defprotocol Greeter
+      (greet [this who]))
+
+    (deftype MutableCounter [^:mutable n]
+      Greeter
+      (greet [this who]
+        (set! n (inc n))
+        (str who ":" n)))
+
+    (defrecord Person [name age]
+      Greeter
+      (greet [this who] (str name " -> " who)))
+
+    (extend-type string
+      Greeter
+      (greet [this who] (str this " " who)))
+
+    (defn ^:export make-reified []
+      (reify Greeter
+        (greet [this who] (str "anon:" who))))
+    """
+    let js = compile_js("demo.proto", src, [])
+    assert js.contains("$$RT.defProtocol(")
+    assert js.contains("MutableCounter")
+    assert js.contains("this.n = ")
+    assert js.contains("Person")
+    assert js.contains("__GT_Person")
+    assert js.contains("map__GT_Person")
+    assert js.contains("makeReify")
+    assert js.contains("Object.defineProperty(module.exports, \"make_reified\"")
+}
+
+test "analyzer + js_codegen: defmulti/defmethod, exists?, try/catch/finally, case, and ^:export" {
+    let src = """
+    (ns demo.multi
+      (:require [demo.dep :as dep]))
+    (defmulti ^:export area :shape)
+    (defmethod area :square [{:keys [side]}] (* side side))
+    (defmethod area :default [_] 0)
+
+    (defn ^:export has-window? []
+      (exists? js/window))
+
+    (defn ^:export classify [k]
+      (case k
+        (:a :b) 1
+        :c 2
+        3))
+
+    (defn ^:export safe-call [f]
+      (try
+        (f)
+        (catch :default e
+          e)
+        (finally
+          nil)))
+    """
+    let js = compile_js("demo.multi", src, ["demo.dep"])
+    assert js.contains("\"use strict\";")
+    assert js.contains("require(\"./demo.dep.js\");")
+    assert js.contains("$$RT.makeMultiFn(")
+    assert js.contains("addMethod")
+    assert js.contains("Object.defineProperty(module.exports, \"area\"")
+    assert js.contains("typeof") && js.contains("window")
+    assert js.contains("Object.defineProperty(module.exports, \"has_window_QMARK_\"")
+    assert js.contains("Object.defineProperty(module.exports, \"classify\"")
+    assert js.contains("try {") && js.contains("catch (") && js.contains("finally {")
+}
+
+// ============================================================================
+// 6. INCREMENTAL MANIFEST & STALE CLEANUP TESTS
+// ============================================================================
+
+test "incremental: manifest save/load round-trip, sorting, and stale cleanup" {
+    provide { std.sys.MemFs } {
+        let dir = "/tmp/cljs_ts_inc_unit_test"
+        std.sys.Fs.make_dir_all(dir)?
+
+        // Initial build writes 2 js and 2 dts + 1 unrelated file
+        std.sys.Fs.write_atomic(std.path.join(dir, "a.js"), "// a\n")?
+        std.sys.Fs.write_atomic(std.path.join(dir, "b.js"), "// b\n")?
+        std.sys.Fs.write_atomic(std.path.join(dir, "a.d.ts"), "export {};\n")?
+        std.sys.Fs.write_atomic(std.path.join(dir, "b.d.ts"), "export {};\n")?
+        std.sys.Fs.write_atomic(std.path.join(dir, "keep.txt"), "user file\n")?
+        cljs_ts.incremental.save_manifest(dir, ["b.js", "a.js"], ["b.d.ts", "a.d.ts"], [])
+
+        let m = cljs_ts.incremental.load_manifest(dir)
+        assert m.js_files.len() == 2
+        assert m.js_files[0] == "a.js"
+        assert m.js_files[1] == "b.js"
+        assert m.dts_files.len() == 2
+        assert m.dts_files[0] == "a.d.ts"
+        assert m.dts_files[1] == "b.d.ts"
+
+        // Second build drops b.js and b.d.ts
+        let cur_js: Set<str> = Set.new()
+        let _ = cur_js.insert("a.js")
+        let cur_dts: Set<str> = Set.new()
+        let _ = cur_dts.insert("a.d.ts")
+        let removed = cljs_ts.incremental.cleanup_stale(dir, m, cur_js, cur_dts, Set.new())
+        assert removed == 2
+        assert std.sys.Fs.exists(std.path.join(dir, "a.js")) ?? false
+        assert std.sys.Fs.exists(std.path.join(dir, "a.d.ts")) ?? false
+        assert !(std.sys.Fs.exists(std.path.join(dir, "b.js")) ?? true)
+        assert !(std.sys.Fs.exists(std.path.join(dir, "b.d.ts")) ?? true)
+        assert std.sys.Fs.exists(std.path.join(dir, "keep.txt")) ?? false
+    }
+}

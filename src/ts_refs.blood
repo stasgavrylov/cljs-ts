@@ -1,0 +1,478 @@
+namespace cljs_ts.ts_refs
+
+pub struct AliasClosure {
+    /// Emitted top-level declarations (opaque brand symbols + `export type ...;` + `Extract<>` aliases).
+    declarations: Vec<str>
+    /// All registry keywords used anywhere in the closure.
+    refs_used: Set<str>
+    /// Input refs whose rendered body matched their value alias (so callers should reference the value alias instead!).
+    input_dedup_to_value: Set<str>
+    diagnostics: Vec<cljs_ts.ts_schema.SchemaDiag>
+}
+
+priv fn is_transparent_generic(name: str) -> bool {
+    name == "Partial" || name == "Record"
+}
+
+priv fn collect_unguarded_refs(tp: cljs_ts.ts_type.TsPool, ty: u32, mut out: Set<str>) {
+    let idx = ty.to_u64()
+    if idx >= tp.nodes.len() { return }
+    match tp.nodes[idx] {
+        .Ref { schema_kw, .. } => {
+            let _ = out.insert(schema_kw.clone())
+        }
+        .Union { members } | .Intersection { members } => {
+            for i in 0..members.len() {
+                collect_unguarded_refs(tp, members[i], mut out)
+            }
+        }
+        .Generic { name, args, .. } => {
+            if is_transparent_generic(name) {
+                for i in 0..args.len() {
+                    collect_unguarded_refs(tp, args[i], mut out)
+                }
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn graph_reachable(graph: Map<str, Set<str>>, start: str, target: str) -> bool {
+    let pending: Vec<str> = [start.clone()]
+    let seen: Set<str> = Set.new()
+    while pending.len() > 0 {
+        let cur = pending.pop() catch { NotFound { .. } => break }
+        if cur == target { return true }
+        if seen.contains(cur) { continue }
+        let _ = seen.insert(cur.clone())
+        if graph.lookup(cur) is .Some(nexts) {
+            let nv = nexts.items_view()
+            for i in 0..nv.len() {
+                pending.push(nv[i].clone())
+            }
+        }
+    }
+    false
+}
+
+priv fn is_cyclic_edge(graph: Map<str, Set<str>>, owner: str, target: str) -> bool {
+    owner == target || graph_reachable(graph, target, owner)
+}
+
+/// Rewrites unguarded recursive self/mutual references to `unknown` (with diagnostic)
+/// so emitted TypeScript type aliases never trigger TS2456 circularity errors.
+priv fn make_recursion_safe(
+    mut tp: cljs_ts.ts_type.TsPool,
+    owner: str,
+    graph: Map<str, Set<str>>,
+    guarded: bool,
+    ty: u32,
+    mut diags: Vec<cljs_ts.ts_schema.SchemaDiag>,
+) -> u32 {
+    let idx = ty.to_u64()
+    if idx >= tp.nodes.len() { return ty }
+    match tp.nodes[idx] {
+        .Ref { schema_kw, .. } => {
+            if !guarded && is_cyclic_edge(graph, owner, schema_kw) {
+                diags.push(cljs_ts.ts_schema.SchemaDiag {
+                    kind: "unsafe-recursive-ref"
+                    message: "unguarded recursive ref from $owner to $schema_kw"
+                    schema_kw: owner.clone()
+                })
+                return tp.unknown()
+            }
+            ty
+        }
+        .Union { members } => {
+            let ms = members.clone()
+            let next: Vec<u32> = Vec.with_capacity<u32>(ms.len())
+            for i in 0..ms.len() {
+                next.push(make_recursion_safe(mut tp, owner, graph, guarded, ms[i], mut diags))
+            }
+            tp.union(next)
+        }
+        .Intersection { members } => {
+            let ms = members.clone()
+            let next: Vec<u32> = Vec.with_capacity<u32>(ms.len())
+            for i in 0..ms.len() {
+                next.push(make_recursion_safe(mut tp, owner, graph, guarded, ms[i], mut diags))
+            }
+            tp.intersection(next)
+        }
+        .Array { elem, readonly } => {
+            let e = make_recursion_safe(mut tp, owner, graph, true, elem, mut diags)
+            tp.array(e, readonly)
+        }
+        .Generic { name, args, readonly } => {
+            let nm = name.clone()
+            let as_v = args.clone()
+            let child_guarded = guarded || !is_transparent_generic(nm)
+            let next: Vec<u32> = Vec.with_capacity<u32>(as_v.len())
+            for i in 0..as_v.len() {
+                next.push(make_recursion_safe(mut tp, owner, graph, child_guarded, as_v[i], mut diags))
+            }
+            tp.generic(nm, move next, readonly)
+        }
+        .Tuple { items, rest, readonly } => {
+            let its = items.clone()
+            let next: Vec<cljs_ts.ts_type.TupleItem> = Vec.with_capacity<cljs_ts.ts_type.TupleItem>(its.len())
+            for i in 0..its.len() {
+                let it = its[i]
+                let nty = make_recursion_safe(mut tp, owner, graph, true, it.ty, mut diags)
+                next.push(cljs_ts.ts_type.TupleItem { name: it.name.clone(), ty: nty, optional: it.optional })
+            }
+            let nrest = if rest != cljs_ts.ts_type.NO_TYPE {
+                make_recursion_safe(mut tp, owner, graph, true, rest, mut diags)
+            } else { cljs_ts.ts_type.NO_TYPE }
+            tp.tuple(move next, nrest, readonly)
+        }
+        .Object { props, index_key, index_val, readonly } => {
+            let prs = props.clone()
+            let next: Vec<cljs_ts.ts_type.ObjProp> = Vec.with_capacity<cljs_ts.ts_type.ObjProp>(prs.len())
+            for i in 0..prs.len() {
+                let pr = prs[i]
+                let nty = make_recursion_safe(mut tp, owner, graph, true, pr.ty, mut diags)
+                next.push(cljs_ts.ts_type.ObjProp { name: pr.name.clone(), ty: nty, optional: pr.optional })
+            }
+            let niv = if index_val != cljs_ts.ts_type.NO_TYPE {
+                make_recursion_safe(mut tp, owner, graph, true, index_val, mut diags)
+            } else { cljs_ts.ts_type.NO_TYPE }
+            tp.object(move next, index_key, niv, readonly)
+        }
+        .Function { params, ret, pred_param, pred_ty } => {
+            let pms = params.clone()
+            let next: Vec<cljs_ts.ts_type.FnParam> = Vec.with_capacity<cljs_ts.ts_type.FnParam>(pms.len())
+            for i in 0..pms.len() {
+                let pm = pms[i]
+                let nty = make_recursion_safe(mut tp, owner, graph, true, pm.ty, mut diags)
+                next.push(cljs_ts.ts_type.FnParam {
+                    name: pm.name.clone()
+                    ty: nty
+                    optional: pm.optional
+                    rest: pm.rest
+                    tuple_rest: pm.tuple_rest
+                })
+            }
+            let nret = make_recursion_safe(mut tp, owner, graph, true, ret, mut diags)
+            let npt = if pred_ty != cljs_ts.ts_type.NO_TYPE {
+                make_recursion_safe(mut tp, owner, graph, true, pred_ty, mut diags)
+            } else { cljs_ts.ts_type.NO_TYPE }
+            tp.func(move next, nret, pred_param, npt)
+        }
+        _ => ty
+    }
+}
+
+/// Collects inline opaque symbol names needed inside a type node so we declare
+/// `declare const __cljs_X: unique symbol;` once before referencing them.
+pub fn collect_opaque_brands(tp: cljs_ts.ts_type.TsPool, ty: u32, mut brands: Set<str>) {
+    let idx = ty.to_u64()
+    if idx >= tp.nodes.len() { return }
+    match tp.nodes[idx] {
+        .Opaque { brand_sym, .. } => {
+            let _ = brands.insert(brand_sym.clone())
+        }
+        .Union { members } | .Intersection { members } => {
+            for i in 0..members.len() { collect_opaque_brands(tp, members[i], mut brands) }
+        }
+        .Array { elem, .. } => collect_opaque_brands(tp, elem, mut brands)
+        .Generic { args, .. } => {
+            for i in 0..args.len() { collect_opaque_brands(tp, args[i], mut brands) }
+        }
+        .Tuple { items, rest, .. } => {
+            for i in 0..items.len() { collect_opaque_brands(tp, items[i].ty, mut brands) }
+            if rest != cljs_ts.ts_type.NO_TYPE { collect_opaque_brands(tp, rest, mut brands) }
+        }
+        .Object { props, index_key, index_val, .. } => {
+            for i in 0..props.len() { collect_opaque_brands(tp, props[i].ty, mut brands) }
+            if index_key != cljs_ts.ts_type.NO_TYPE { collect_opaque_brands(tp, index_key, mut brands) }
+            if index_val != cljs_ts.ts_type.NO_TYPE { collect_opaque_brands(tp, index_val, mut brands) }
+        }
+        .Function { params, ret, pred_ty, .. } => {
+            for i in 0..params.len() { collect_opaque_brands(tp, params[i].ty, mut brands) }
+            collect_opaque_brands(tp, ret, mut brands)
+            if pred_ty != cljs_ts.ts_type.NO_TYPE { collect_opaque_brands(tp, pred_ty, mut brands) }
+        }
+        _ => ()
+    }
+}
+
+/// Computes the complete transitive type-alias closure for `initial_value_refs` and `initial_input_refs`.
+///
+/// Enforces:
+/// - Opaque branded handles for schemas in `idx.opaque_schemas`
+/// - Unguarded recursion safety (`Partial`/`Record` transparent)
+/// - Deduplication of `Input_*` aliases when identical to value alias (D-1.3e)
+/// - Deterministic sorted alias order
+/// - `Extract<>` branch aliases for discriminated `:multi` unions
+pub fn build_alias_closure(
+    mut idx: cljs_ts.ts_schema.SchemaIndex,
+    mut tp: cljs_ts.ts_type.TsPool,
+    initial_value_refs: Set<str>,
+    initial_input_refs: Set<str>,
+    local_defs: Map<str, u32>,
+    skip_expand: Set<str>,
+    shared_types_for_render: Set<str>,
+    readonly: bool,
+) -> AliasClosure {
+    let value_compiled: Map<str, cljs_ts.ts_schema.CompileResult> = Map.new()
+    let refs_used: Set<str> = Set.new()
+    let pending: Vec<str> = []
+    let processed: Set<str> = Set.new()
+    let all_local = local_defs.clone()
+    let diagnostics: Vec<cljs_ts.ts_schema.SchemaDiag> = []
+    let input_refs: Set<str> = initial_input_refs.clone()
+
+    let iv = initial_value_refs.items_view()
+    for i in 0..iv.len() {
+        let _ = refs_used.insert(iv[i].clone())
+        pending.push(iv[i].clone())
+    }
+    let ii = initial_input_refs.items_view()
+    for i in 0..ii.len() {
+        let _ = refs_used.insert(ii[i].clone())
+        pending.push(ii[i].clone())
+    }
+
+    // Pass 1: Value alias transitive closure
+    while pending.len() > 0 {
+        pending.sort()
+        let cur = pending[0].clone()
+        let rest: Vec<str> = Vec.with_capacity<str>(pending.len() - 1)
+        for k in 1..pending.len() { rest.push(pending[k].clone()) }
+        pending = move rest
+
+        if processed.contains(cur) { continue }
+        let _ = processed.insert(cur.clone())
+        if skip_expand.contains(cur) { continue }
+
+        // Opaque boundary handle!
+        if idx.opaque_schemas.contains(cur) {
+            let base = cljs_ts.ts_type.ref_base_name(cur)
+            let op_ty = tp.opaque("__cljs_$base", cur)
+            value_compiled.insert(cur.clone(), cljs_ts.ts_schema.CompileResult.simple(op_ty))
+            continue
+        }
+
+        let def_opt: Option<u32> = if all_local.lookup(cur) is .Some(lf) {
+            .Some(lf)
+        } else {
+            idx.schemas.lookup(cur)
+        }
+        let .Some(def_form) = def_opt else {
+            value_compiled.insert(cur.clone(), cljs_ts.ts_schema.CompileResult.simple(tp.unknown()))
+            diagnostics.push(cljs_ts.ts_schema.SchemaDiag {
+                kind: "unresolved-schema-ref"
+                message: "unresolved schema ref: $cur"
+                schema_kw: cur.clone()
+            })
+            continue
+        }
+
+        let opts = cljs_ts.ts_schema.CompileOpts.default()
+        opts.readonly = readonly
+        opts.local_registry = all_local.clone()
+        let cr = cljs_ts.ts_schema.compile_schema(mut idx, mut tp, def_form, opts)
+
+        // Merge discovered local defs and refs
+        let lks = cr.local_defs.keys_view()
+        for k in 0..lks.len() {
+            let lk = lks[k].clone()
+            if cr.local_defs.lookup(lk) is .Some(lv) { all_local.insert(lk, lv) }
+        }
+        let rks = cr.registry_refs.items_view()
+        for k in 0..rks.len() {
+            let rk = rks[k].clone()
+            let _ = refs_used.insert(rk.clone())
+            if !processed.contains(rk) { pending.push(rk) }
+        }
+        let iks = cr.input_registry_refs.items_view()
+        for k in 0..iks.len() {
+            let _ = input_refs.insert(iks[k].clone())
+        }
+        for k in 0..cr.diagnostics.len() {
+            diagnostics.push(cr.diagnostics[k].clone())
+        }
+        value_compiled.insert(cur.clone(), move cr)
+    }
+
+    // Pass 2: Contextual Input_* alias transitive closure
+    let input_compiled: Map<str, cljs_ts.ts_schema.CompileResult> = Map.new()
+    let in_pending: Vec<str> = []
+    let in_processed: Set<str> = Set.new()
+    let irv = input_refs.items_view()
+    for i in 0..irv.len() { in_pending.push(irv[i].clone()) }
+
+    while in_pending.len() > 0 {
+        in_pending.sort()
+        let cur = in_pending[0].clone()
+        let rest: Vec<str> = Vec.with_capacity<str>(in_pending.len() - 1)
+        for k in 1..in_pending.len() { rest.push(in_pending[k].clone()) }
+        in_pending = move rest
+
+        if in_processed.contains(cur) { continue }
+        let _ = in_processed.insert(cur.clone())
+        if skip_expand.contains(cur) || idx.opaque_schemas.contains(cur) { continue }
+
+        let def_opt: Option<u32> = if all_local.lookup(cur) is .Some(lf) {
+            .Some(lf)
+        } else {
+            idx.schemas.lookup(cur)
+        }
+        let .Some(def_form) = def_opt else { continue }
+
+        let opts = cljs_ts.ts_schema.CompileOpts.default()
+        opts.argument_context = true
+        opts.readonly = readonly
+        opts.local_registry = all_local.clone()
+        let cr = cljs_ts.ts_schema.compile_schema(mut idx, mut tp, def_form, opts)
+
+        let iks = cr.input_registry_refs.items_view()
+        for k in 0..iks.len() {
+            let ik = iks[k].clone()
+            let _ = refs_used.insert(ik.clone())
+            if !in_processed.contains(ik) { in_pending.push(ik) }
+        }
+        input_compiled.insert(cur.clone(), move cr)
+    }
+
+    // Pass 3: Unguarded recursion safety on value aliases
+    let val_keys: Vec<str> = []
+    let vkv = value_compiled.keys_view()
+    for i in 0..vkv.len() { val_keys.push(vkv[i].clone()) }
+    val_keys.sort()
+
+    let unguarded_graph: Map<str, Set<str>> = Map.new()
+    for i in 0..val_keys.len() {
+        let k = val_keys[i]
+        if value_compiled.lookup(k) is .Some(cr) {
+            let uset: Set<str> = Set.new()
+            collect_unguarded_refs(tp, cr.ty, mut uset)
+            unguarded_graph.insert(k.clone(), move uset)
+        }
+    }
+
+    let safe_val_types: Map<str, u32> = Map.new()
+    for i in 0..val_keys.len() {
+        let k = val_keys[i]
+        if value_compiled.lookup(k) is .Some(cr) {
+            let safe_ty = make_recursion_safe(mut tp, k, unguarded_graph, false, cr.ty, mut diagnostics)
+            safe_val_types.insert(k.clone(), safe_ty)
+        }
+    }
+
+    // Pass 4: Unguarded recursion safety on input aliases & D-1.3e deduplication
+    let in_keys: Vec<str> = []
+    let ikv = input_compiled.keys_view()
+    for i in 0..ikv.len() { in_keys.push(ikv[i].clone()) }
+    in_keys.sort()
+
+    let in_graph: Map<str, Set<str>> = Map.new()
+    for i in 0..in_keys.len() {
+        let k = in_keys[i]
+        if input_compiled.lookup(k) is .Some(cr) {
+            let uset: Set<str> = Set.new()
+            collect_unguarded_refs(tp, cr.ty, mut uset)
+            in_graph.insert(k.clone(), move uset)
+        }
+    }
+
+    let safe_in_types: Map<str, u32> = Map.new()
+    let input_dedup: Set<str> = Set.new()
+    let prelim_rctx = cljs_ts.ts_type.RenderCtx {
+        shared_types: shared_types_for_render.clone()
+        input_dedup_to_value: Set.new()
+    }
+    for i in 0..in_keys.len() {
+        let k = in_keys[i]
+        if input_compiled.lookup(k) is .Some(cr) {
+            let safe_ty = make_recursion_safe(mut tp, k, in_graph, false, cr.ty, mut diagnostics)
+            safe_in_types.insert(k.clone(), safe_ty)
+            if safe_val_types.lookup(k) is .Some(vty) {
+                let vs = cljs_ts.ts_type.render(tp, vty, prelim_rctx)
+                let ins = cljs_ts.ts_type.render(tp, safe_ty, prelim_rctx)
+                if vs == ins {
+                    let _ = input_dedup.insert(k.clone())
+                }
+            }
+        }
+    }
+    // Opaque schemas also never need separate Input_* aliases
+    let op_v = idx.opaque_schemas.items_view()
+    for i in 0..op_v.len() {
+        let _ = input_dedup.insert(op_v[i].clone())
+    }
+
+    let rctx = cljs_ts.ts_type.RenderCtx {
+        shared_types: shared_types_for_render.clone()
+        input_dedup_to_value: input_dedup.clone()
+    }
+
+    // Collect all opaque brand symbols referenced by emitted aliases
+    let brands: Set<str> = Set.new()
+    for i in 0..val_keys.len() {
+        if safe_val_types.lookup(val_keys[i]) is .Some(ty) {
+            collect_opaque_brands(tp, ty, mut brands)
+        }
+    }
+    for i in 0..in_keys.len() {
+        if !input_dedup.contains(in_keys[i]) {
+            if safe_in_types.lookup(in_keys[i]) is .Some(ty) {
+                collect_opaque_brands(tp, ty, mut brands)
+            }
+        }
+    }
+
+    let declarations: Vec<str> = []
+    let brand_list: Vec<str> = []
+    let bv = brands.items_view()
+    for i in 0..bv.len() { brand_list.push(bv[i].clone()) }
+    brand_list.sort()
+    for i in 0..brand_list.len() {
+        let bs = brand_list[i]
+        declarations.push("declare const $bs: unique symbol;")
+    }
+
+    // Emit value aliases + Extract<> branch aliases
+    for i in 0..val_keys.len() {
+        let k = val_keys[i]
+        if safe_val_types.lookup(k) is .Some(ty) {
+            let alias_name = cljs_ts.ts_type.ref_base_name(k)
+            let rendered = cljs_ts.ts_type.render(tp, ty, rctx)
+            declarations.push("export type $alias_name = $rendered;")
+            if value_compiled.lookup(k) is .Some(cr) {
+                if cr.multi_info is .Some(mi) {
+                    let ref_s = cljs_ts.ts_type.render_ref_name(rctx, k, false)
+                    let key_q = cljs_ts.ts_type.quote_ts_string(mi.key_str)
+                    for b in 0..mi.branches.len() {
+                        let br = mi.branches[b]
+                        if br.is_literal && !br.value_lit.is_empty() {
+                            let tag_nm = cljs_ts.munge.to_capital_case(br.value_raw)
+                            if cljs_ts.ts_type.is_valid_ts_ident(tag_nm) {
+                                declarations.push("export type ${alias_name}_$tag_nm = Extract<$ref_s, { $key_q: ${br.value_lit} }>;")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Emit non-redundant Input_* aliases
+    for i in 0..in_keys.len() {
+        let k = in_keys[i]
+        if input_dedup.contains(k) { continue }
+        if safe_in_types.lookup(k) is .Some(ty) {
+            let base = cljs_ts.ts_type.ref_base_name(k)
+            let rendered = cljs_ts.ts_type.render(tp, ty, rctx)
+            declarations.push("export type Input_$base = $rendered;")
+        }
+    }
+
+    AliasClosure {
+        declarations: move declarations
+        refs_used: move refs_used
+        input_dedup_to_value: move input_dedup
+        diagnostics: move diagnostics
+    }
+}

@@ -1,0 +1,588 @@
+namespace cljs_ts.ts_type
+
+pub const NO_TYPE: u32 = 0xFFFF_FFFFu32
+
+pub struct TupleItem {
+    name: str
+    ty: u32
+    optional: bool
+}
+
+pub struct ObjProp {
+    name: str
+    ty: u32
+    optional: bool
+}
+
+pub struct FnParam {
+    name: str
+    ty: u32
+    optional: bool
+    rest: bool
+    tuple_rest: bool
+}
+
+pub enum TsKind {
+    Primitive { name: str }
+    /// `text` is already formatted as a valid TS literal (e.g. `"\"field\""`, `"42"`, `"true"`, `"null"`).
+    Literal { text: str }
+    Raw { typescript: str }
+    Unknown
+    Union { members: Vec<u32> }
+    Intersection { members: Vec<u32> }
+    Array { elem: u32, readonly: bool }
+    Generic { name: str, args: Vec<u32>, readonly: bool }
+    Tuple { items: Vec<TupleItem>, rest: u32, readonly: bool }
+    Object { props: Vec<ObjProp>, index_key: u32, index_val: u32, readonly: bool }
+    Function { params: Vec<FnParam>, ret: u32, pred_param: i32, pred_ty: u32 }
+    Ref { schema_kw: str, input: bool }
+    Opaque { brand_sym: str, tag_str: str }
+}
+
+pub struct TsPool {
+    nodes: Vec<TsKind>
+}
+
+pub fn TsPool.new() -> TsPool {
+    TsPool { nodes: Vec.with_capacity<TsKind>(1024) }
+}
+
+pub fn TsPool.add(mut p: TsPool, move k: TsKind) -> u32 {
+    let id = p.nodes.len().to_u32()
+    p.nodes.push(move k)
+    id
+}
+
+pub fn TsPool.primitive(mut p: TsPool, name: str) -> u32 {
+    p.add(TsKind.Primitive { name: name.clone() })
+}
+
+pub fn TsPool.unknown(mut p: TsPool) -> u32 {
+    p.add(TsKind.Unknown)
+}
+
+pub fn TsPool.never(mut p: TsPool) -> u32 {
+    p.add(TsKind.Primitive { name: "never" })
+}
+
+pub fn TsPool.lit_str(mut p: TsPool, s: str) -> u32 {
+    p.add(TsKind.Literal { text: quote_ts_string(s) })
+}
+
+pub fn TsPool.lit_raw(mut p: TsPool, text: str) -> u32 {
+    p.add(TsKind.Literal { text: text.clone() })
+}
+
+pub fn TsPool.raw(mut p: TsPool, ts: str) -> u32 {
+    let trimmed = ts.trim()
+    if trimmed == "unknown" {
+        return p.add(TsKind.Unknown)
+    }
+    if trimmed == "any" {
+        return p.add(TsKind.Unknown)
+    }
+    if trimmed == "never" {
+        return p.never()
+    }
+    p.add(TsKind.Raw { typescript: ts.clone() })
+}
+
+pub fn TsPool.ref_ty(mut p: TsPool, schema_kw: str, input: bool) -> u32 {
+    p.add(TsKind.Ref { schema_kw: schema_kw.clone(), input })
+}
+
+pub fn TsPool.opaque(mut p: TsPool, brand_sym: str, tag_str: str) -> u32 {
+    p.add(TsKind.Opaque { brand_sym: brand_sym.clone(), tag_str: tag_str.clone() })
+}
+
+pub fn TsPool.array(mut p: TsPool, elem: u32, readonly: bool) -> u32 {
+    p.add(TsKind.Array { elem, readonly })
+}
+
+pub fn TsPool.generic(mut p: TsPool, name: str, move args: Vec<u32>, readonly: bool) -> u32 {
+    p.add(TsKind.Generic { name: name.clone(), args: move args, readonly })
+}
+
+pub fn TsPool.tuple(mut p: TsPool, move items: Vec<TupleItem>, rest: u32, readonly: bool) -> u32 {
+    p.add(TsKind.Tuple { items: move items, rest, readonly })
+}
+
+pub fn TsPool.object(mut p: TsPool, move props: Vec<ObjProp>, index_key: u32, index_val: u32, readonly: bool) -> u32 {
+    p.add(TsKind.Object { props: move props, index_key, index_val, readonly })
+}
+
+pub fn TsPool.func(mut p: TsPool, move params: Vec<FnParam>, ret: u32, pred_param: i32, pred_ty: u32) -> u32 {
+    p.add(TsKind.Function { params: move params, ret, pred_param, pred_ty })
+}
+
+pub fn TsPool.is_unknown(p: TsPool, id: u32) -> bool {
+    let idx = id.to_u64()
+    if idx >= p.nodes.len() { return true }
+    p.nodes[idx] is .Unknown
+}
+
+pub fn TsPool.is_never(p: TsPool, id: u32) -> bool {
+    let idx = id.to_u64()
+    if idx >= p.nodes.len() { return false }
+    match p.nodes[idx] {
+        .Primitive { name } => name == "never"
+        .Raw { typescript } => typescript.trim() == "never"
+        _ => false
+    }
+}
+
+pub fn TsPool.is_unknown_array(p: TsPool, id: u32) -> bool {
+    let idx = id.to_u64()
+    if idx >= p.nodes.len() { return false }
+    match p.nodes[idx] {
+        .Array { elem, .. } => p.is_unknown(elem)
+        _ => false
+    }
+}
+
+/// Structural canonical key for deduplicating union / intersection members.
+pub fn type_key(p: TsPool, id: u32) -> str {
+    let idx = id.to_u64()
+    if idx >= p.nodes.len() { return "?" }
+    match p.nodes[idx] {
+        .Primitive { name } => "P:$name"
+        .Literal { text } => "L:$text"
+        .Raw { typescript } => "R:$typescript"
+        .Unknown => "U"
+        .Opaque { brand_sym, tag_str } => "Q:$brand_sym:$tag_str"
+        .Ref { schema_kw, input } => {
+            if input { "RI:$schema_kw" } else { "RV:$schema_kw" }
+        }
+        .Array { elem, readonly } => {
+            let ek = type_key(p, elem)
+            if readonly { "AR:$ek" } else { "A:$ek" }
+        }
+        .Generic { name, args, readonly } => {
+            let parts: Vec<str> = []
+            for i in 0..args.len() { parts.push(type_key(p, args[i])) }
+            let joined = std.text.join(parts, ",")
+            if readonly { "GR:$name<$joined>" } else { "G:$name<$joined>" }
+        }
+        .Union { members } => {
+            let parts: Vec<str> = []
+            for i in 0..members.len() { parts.push(type_key(p, members[i])) }
+            let joined = std.text.join(parts, "|")
+            "UN($joined)"
+        }
+        .Intersection { members } => {
+            let parts: Vec<str> = []
+            for i in 0..members.len() { parts.push(type_key(p, members[i])) }
+            let joined = std.text.join(parts, "&")
+            "IN($joined)"
+        }
+        .Tuple { items, rest, readonly } => {
+            let parts: Vec<str> = []
+            for i in 0..items.len() {
+                let it = items[i]
+                let opt = if it.optional { "?" } else { "" }
+                let tk = type_key(p, it.ty)
+                parts.push("${it.name}$opt:$tk")
+            }
+            if rest != NO_TYPE {
+                let rk = type_key(p, rest)
+                parts.push("...$rk")
+            }
+            let joined = std.text.join(parts, ",")
+            if readonly { "TR[$joined]" } else { "T[$joined]" }
+        }
+        .Object { props, index_key, index_val, readonly } => {
+            let parts: Vec<str> = []
+            for i in 0..props.len() {
+                let pr = props[i]
+                let opt = if pr.optional { "?" } else { "" }
+                let tk = type_key(p, pr.ty)
+                parts.push("${pr.name}$opt:$tk")
+            }
+            if index_key != NO_TYPE && index_val != NO_TYPE {
+                let ik = type_key(p, index_key)
+                let iv = type_key(p, index_val)
+                parts.push("[$ik]:$iv")
+            }
+            let joined = std.text.join(parts, ";")
+            if readonly { "OR{$joined}" } else { "O{$joined}" }
+        }
+        .Function { params, ret, pred_param, pred_ty } => {
+            let parts: Vec<str> = []
+            for i in 0..params.len() {
+                let pm = params[i]
+                let rst = if pm.rest { "..." } else { "" }
+                let opt = if pm.optional { "?" } else { "" }
+                let tk = type_key(p, pm.ty)
+                parts.push("$rst${pm.name}$opt:$tk")
+            }
+            let rk = type_key(p, ret)
+            let joined = std.text.join(parts, ",")
+            if pred_param >= 0 && pred_ty != NO_TYPE {
+                let pk = type_key(p, pred_ty)
+                "F($joined)=>is($pred_param,$pk)"
+            } else {
+                "F($joined)=>$rk"
+            }
+        }
+    }
+}
+
+/// Normalized union: flattens nested unions, deduplicates, `unknown` absorbs all, `never` is identity.
+pub fn TsPool.union(mut p: TsPool, members: Vec<u32>) -> u32 {
+    let flat: Vec<u32> = []
+    for i in 0..members.len() {
+        let m = members[i]
+        let idx = m.to_u64()
+        if idx < p.nodes.len() {
+            match p.nodes[idx] {
+                .Union { members: sub } => {
+                    let s = sub.clone()
+                    for j in 0..s.len() { flat.push(s[j]) }
+                }
+                _ => flat.push(m)
+            }
+        }
+    }
+    if flat.len() == 0 {
+        return p.unknown()
+    }
+    let seen: Set<str> = Set.new()
+    let non_never: Vec<u32> = []
+    let first_never: u32 = NO_TYPE
+    for i in 0..flat.len() {
+        let m = flat[i]
+        if p.is_unknown(m) {
+            return p.unknown()
+        }
+        if p.is_never(m) {
+            if first_never == NO_TYPE { first_never = m }
+            continue
+        }
+        let k = type_key(p, m)
+        if !seen.contains(k) {
+            let _ = seen.insert(k)
+            non_never.push(m)
+        }
+    }
+    if non_never.len() == 0 {
+        if first_never != NO_TYPE { return first_never }
+        return p.unknown()
+    }
+    if non_never.len() == 1 {
+        return non_never[0]
+    }
+    p.add(TsKind.Union { members: move non_never })
+}
+
+/// Normalized intersection: flattens nested intersections, deduplicates, `never` absorbs all, `unknown` is identity.
+pub fn TsPool.intersection(mut p: TsPool, members: Vec<u32>) -> u32 {
+    let flat: Vec<u32> = []
+    for i in 0..members.len() {
+        let m = members[i]
+        let idx = m.to_u64()
+        if idx < p.nodes.len() {
+            match p.nodes[idx] {
+                .Intersection { members: sub } => {
+                    let s = sub.clone()
+                    for j in 0..s.len() { flat.push(s[j]) }
+                }
+                _ => flat.push(m)
+            }
+        }
+    }
+    if flat.len() == 0 {
+        return p.unknown()
+    }
+    let seen: Set<str> = Set.new()
+    let kept: Vec<u32> = []
+    for i in 0..flat.len() {
+        let m = flat[i]
+        if p.is_never(m) {
+            return m
+        }
+        if p.is_unknown(m) {
+            continue
+        }
+        let k = type_key(p, m)
+        if !seen.contains(k) {
+            let _ = seen.insert(k)
+            kept.push(m)
+        }
+    }
+    if kept.len() == 0 {
+        return p.unknown()
+    }
+    if kept.len() == 1 {
+        return kept[0]
+    }
+    p.add(TsKind.Intersection { members: move kept })
+}
+
+pub fn TsPool.is_readonly_array_or_tuple(p: TsPool, id: u32) -> bool {
+    let idx = id.to_u64()
+    if idx >= p.nodes.len() { return false }
+    match p.nodes[idx] {
+        .Array { readonly, .. } => readonly
+        .Tuple { readonly, .. } => readonly
+        _ => false
+    }
+}
+
+pub fn quote_ts_string(s: str) -> str {
+    let raw: [u8] = s
+    let b = std.bytes.Bytes.with_capacity(raw.len() + 4)
+    b.push_byte('"')
+    for i in 0..raw.len() {
+        let c = raw[i]
+        match c {
+            '"' => b.push_str("\\\"")
+            '\\' => b.push_str("\\\\")
+            '\n' => b.push_str("\\n")
+            '\r' => b.push_str("\\r")
+            '\t' => b.push_str("\\t")
+            _ => b.push_byte(c)
+        }
+    }
+    b.push_byte('"')
+    b.to_str() ?? "\"\""
+}
+
+pub fn is_valid_ts_ident(s: str) -> bool {
+    let raw: [u8] = s
+    if raw.len() == 0 { return false }
+    let c0 = raw[0]
+    let ok0 = (c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z') || c0 == '_' || c0 == '$'
+    if !ok0 { return false }
+    for i in 1..raw.len() {
+        let c = raw[i]
+        let ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '$'
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn format_prop_name(s: str) -> str {
+    if is_valid_ts_ident(s) { s.clone() } else { quote_ts_string(s) }
+}
+
+priv fn is_compound_raw(ts: str) -> bool {
+    ts.contains("|") || ts.contains("&") || ts.contains("=>")
+}
+
+priv fn node_precedence(p: TsPool, id: u32) -> u32 {
+    let idx = id.to_u64()
+    if idx >= p.nodes.len() { return 100u32 }
+    match p.nodes[idx] {
+        .Function { .. } => 10u32
+        .Union { .. } => 20u32
+        .Intersection { .. } => 30u32
+        .Array { .. } => 40u32
+        .Raw { typescript } => if is_compound_raw(typescript) { 0u32 } else { 100u32 }
+        _ => 100u32
+    }
+}
+
+pub struct RenderCtx {
+    /// If non-empty, refs present in `shared_types` receive `Shared.` prefix.
+    shared_types: Set<str>
+    /// Map from `schema_kw` -> base TS alias name (e.g. `Example_Schema_User`).
+    /// When absent, computed via `cljs_ts.munge.registry_type_name`.
+    input_dedup_to_value: Set<str>
+}
+
+pub fn RenderCtx.default() -> RenderCtx {
+    RenderCtx {
+        shared_types: Set.new()
+        input_dedup_to_value: Set.new()
+    }
+}
+
+pub fn ref_base_name(schema_kw: str) -> str {
+    let slash_pos = schema_kw.find("/") catch { NotFound { .. } => 0u64 }
+    if slash_pos > 0 && slash_pos + 1 < schema_kw.len() {
+        let ns_v: view str = schema_kw[0..slash_pos]
+        let nm_v: view str = schema_kw[(slash_pos + 1)..schema_kw.len()]
+        cljs_ts.munge.registry_type_name(ns_v.to_owned(), nm_v.to_owned())
+    } else {
+        cljs_ts.munge.to_capital_case(schema_kw)
+    }
+}
+
+pub fn render_ref_name(ctx: RenderCtx, schema_kw: str, input: bool) -> str {
+    let base = ref_base_name(schema_kw)
+    let use_input = input && !ctx.input_dedup_to_value.contains(schema_kw)
+    let is_shared = ctx.shared_types.contains(schema_kw)
+    if use_input {
+        if is_shared { "Shared.Input_$base" } else { "Input_$base" }
+    } else {
+        if is_shared { "Shared.$base" } else { base }
+    }
+}
+
+priv fn push_indent(mut out: std.bytes.Bytes, depth: u64) {
+    for _ in 0..depth {
+        out.push_str("  ")
+    }
+}
+
+priv fn render_child(p: TsPool, id: u32, parent_prec: u32, depth: u64, ctx: RenderCtx) -> str {
+    let prec = node_precedence(p, id)
+    let txt = render_at(p, id, depth, ctx)
+    if prec < parent_prec {
+        "($txt)"
+    } else {
+        txt
+    }
+}
+
+/// Renders a TypeScript type node cleanly with 2-space indentation, zero tabs,
+/// and exact precedence (including `(A | B)?` optional compound tuple members).
+pub fn render(p: TsPool, id: u32, ctx: RenderCtx) -> str {
+    render_at(p, id, 0, ctx)
+}
+
+priv fn render_at(p: TsPool, id: u32, depth: u64, ctx: RenderCtx) -> str {
+    let idx = id.to_u64()
+    if idx >= p.nodes.len() { return "unknown" }
+    match p.nodes[idx] {
+        .Primitive { name } => name.clone()
+        .Literal { text } => text.clone()
+        .Raw { typescript } => typescript.clone()
+        .Unknown => "unknown"
+        .Opaque { brand_sym, tag_str } => {
+            let qt = quote_ts_string(tag_str)
+            "{ readonly [$brand_sym]: $qt }"
+        }
+        .Ref { schema_kw, input } => render_ref_name(ctx, schema_kw, input)
+        .Union { members } => {
+            let parts: Vec<str> = Vec.with_capacity<str>(members.len())
+            for i in 0..members.len() {
+                parts.push(render_child(p, members[i], 20u32, depth, ctx))
+            }
+            std.text.join(parts, " | ")
+        }
+        .Intersection { members } => {
+            let parts: Vec<str> = Vec.with_capacity<str>(members.len())
+            for i in 0..members.len() {
+                parts.push(render_child(p, members[i], 30u32, depth, ctx))
+            }
+            std.text.join(parts, " & ")
+        }
+        .Array { elem, readonly } => {
+            let et = render_child(p, elem, 40u32, depth, ctx)
+            let wrapped = if p.is_readonly_array_or_tuple(elem) { "($et)" } else { et }
+            if readonly { "readonly $wrapped[]" } else { "$wrapped[]" }
+        }
+        .Generic { name, args, readonly } => {
+            let parts: Vec<str> = Vec.with_capacity<str>(args.len())
+            for i in 0..args.len() {
+                parts.push(render_at(p, args[i], depth, ctx))
+            }
+            let joined = std.text.join(parts, ", ")
+            let base = "$name<$joined>"
+            if readonly { "Readonly<$base>" } else { base }
+        }
+        .Tuple { items, rest, readonly } => {
+            let parts: Vec<str> = Vec.with_capacity<str>(items.len() + 1)
+            for i in 0..items.len() {
+                let it = items[i]
+                if !it.name.is_empty() {
+                    let opt = if it.optional { "?" } else { "" }
+                    let ts = render_at(p, it.ty, depth, ctx)
+                    parts.push("${it.name}$opt: $ts")
+                } else if it.optional {
+                    // D-1.3c: Optional compound tuple members preserve precedence: `(A | B)?`
+                    let ts = render_child(p, it.ty, 40u32, depth, ctx)
+                    parts.push("$ts?")
+                } else {
+                    parts.push(render_at(p, it.ty, depth, ctx))
+                }
+            }
+            if rest != NO_TYPE {
+                let elem_t = render_child(p, rest, 40u32, depth, ctx)
+                let wrapped = if p.is_readonly_array_or_tuple(rest) { "($elem_t)" } else { elem_t }
+                parts.push("...$wrapped[]")
+            }
+            let joined = std.text.join(parts, ", ")
+            if readonly { "readonly [$joined]" } else { "[$joined]" }
+        }
+        .Object { props, index_key, index_val, readonly } => {
+            if props.len() == 0 && (index_key == NO_TYPE || index_val == NO_TYPE) {
+                return if readonly { "Readonly<{}>" } else { "{}" }
+            }
+            let b = std.bytes.Bytes.with_capacity(128)
+            if readonly { b.push_str("Readonly<") }
+            b.push_str("{\n")
+            for i in 0..props.len() {
+                let pr = props[i]
+                push_indent(mut b, depth + 1)
+                b.push_str(pr.name)
+                if pr.optional { b.push_byte('?') }
+                b.push_str(": ")
+                b.push_str(render_at(p, pr.ty, depth + 1, ctx))
+                b.push_str(";\n")
+            }
+            if index_key != NO_TYPE && index_val != NO_TYPE {
+                push_indent(mut b, depth + 1)
+                b.push_str("[key: ")
+                b.push_str(render_at(p, index_key, depth + 1, ctx))
+                b.push_str("]: ")
+                b.push_str(render_at(p, index_val, depth + 1, ctx))
+                b.push_str(";\n")
+            }
+            push_indent(mut b, depth)
+            b.push_byte('}')
+            if readonly { b.push_byte('>') }
+            b.to_str() ?? "{}"
+        }
+        .Function { params, ret, pred_param, pred_ty } => {
+            let pparts: Vec<str> = Vec.with_capacity<str>(params.len())
+            for i in 0..params.len() {
+                let pm = params[i]
+                let rst = if pm.rest { "..." } else { "" }
+                let opt = if pm.optional { "?" } else { "" }
+                let ty_str = if pm.rest && !pm.tuple_rest {
+                    let elem_s = render_child(p, pm.ty, 40u32, depth, ctx)
+                    let wrapped = if p.is_readonly_array_or_tuple(pm.ty) { "($elem_s)" } else { elem_s }
+                    "$wrapped[]"
+                } else {
+                    render_at(p, pm.ty, depth, ctx)
+                }
+                pparts.push("$rst${pm.name}$opt: $ty_str")
+            }
+            let pjoined = std.text.join(pparts, ", ")
+            if pred_param >= 0 && pred_ty != NO_TYPE && pred_param.to_u64() < params.len() {
+                let pname = params[pred_param.to_u64()].name
+                let pt = render_child(p, pred_ty, 10u32, depth, ctx)
+                "($pjoined) => $pname is $pt"
+            } else {
+                let rt = render_child(p, ret, 10u32, depth, ctx)
+                "($pjoined) => $rt"
+            }
+        }
+    }
+}
+
+/// Formats prose-only JSDoc with escaped `*/`, returning empty string when `doc` is blank.
+pub fn format_prose_jsdoc(doc: str) -> str {
+    let trimmed = doc.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    let safe = trimmed.replace("*/", "*\\/")
+    let lines = safe.split("\n")
+    let b = std.bytes.Bytes.with_capacity(safe.len() + 32)
+    b.push_str("/**\n")
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if line.trim().is_empty() {
+            b.push_str(" *\n")
+        } else {
+            b.push_str(" * ")
+            b.push_str(line)
+            b.push_byte('\n')
+        }
+    }
+    b.push_str(" */\n")
+    b.to_str() ?? ""
+}

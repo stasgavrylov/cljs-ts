@@ -1,0 +1,4 @@
+Package {
+    name: "cljs_ts"
+    entry: "cljs_ts.main"
+}

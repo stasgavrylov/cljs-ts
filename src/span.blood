@@ -1,0 +1,113 @@
+namespace cljs_ts.span
+
+@derive(Copy, Eq)
+pub struct Span {
+    file_id: u32
+    start: u32
+    end: u32
+    line: u32
+    col: u32
+}
+
+pub fn Span.empty() -> Span {
+    Span { file_id: 0, start: 0, end: 0, line: 0, col: 0 }
+}
+
+@derive(Copy, Eq)
+pub enum Phase {
+    Read
+    Resolve
+    MacroExpand
+    Analyze
+    Codegen
+    Schema
+    Emit
+}
+
+pub fn Phase.label(p: Phase) -> str {
+    match p {
+        .Read => "read"
+        .Resolve => "resolve"
+        .MacroExpand => "macro-expand"
+        .Analyze => "analyze"
+        .Codegen => "codegen"
+        .Schema => "schema"
+        .Emit => "emit"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Severity {
+    Error
+    Warning
+}
+
+pub fn Severity.label(s: Severity) -> str {
+    match s {
+        .Error => "error"
+        .Warning => "warning"
+    }
+}
+
+pub struct DiagnosticDetail {
+    ns: str
+    construct: str
+    message: str
+    context: str
+}
+
+pub struct Diagnostic {
+    severity: Severity
+    phase: Phase
+    ns: str
+    construct: str
+    message: str
+    context: str
+    span: Span
+}
+
+pub fn Diagnostic.new(
+    severity: Severity,
+    phase: Phase,
+    detail: DiagnosticDetail,
+    span: Span,
+) -> Diagnostic {
+    Diagnostic {
+        severity
+        phase
+        ns: detail.ns.clone()
+        construct: detail.construct.clone()
+        message: detail.message.clone()
+        context: detail.context.clone()
+        span
+    }
+}
+
+pub fn Diagnostic.format(d: Diagnostic) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("[")
+    b.push_str(d.severity.label())
+    b.push_str("][")
+    b.push_str(d.phase.label())
+    b.push_str("] ")
+    b.push_str(d.ns)
+    if d.span.line > 0 {
+        b.push_str(":")
+        b.push_u64(d.span.line.to_u64())
+        b.push_str(":")
+        b.push_u64(d.span.col.to_u64())
+    }
+    if !d.construct.is_empty() {
+        b.push_str(" (")
+        b.push_str(d.construct)
+        b.push_str(")")
+    }
+    b.push_str(": ")
+    b.push_str(d.message)
+    if !d.context.is_empty() {
+        b.push_str(" [context: ")
+        b.push_str(d.context)
+        b.push_str("]")
+    }
+    b.to_str() ?? ""
+}

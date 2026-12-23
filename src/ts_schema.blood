@@ -1,0 +1,2407 @@
+namespace cljs_ts.ts_schema
+
+pub struct SchemaDiag {
+    kind: str
+    message: str
+    schema_kw: str
+}
+
+pub struct MultiBranch {
+    value_raw: str
+    value_lit: str
+    is_literal: bool
+}
+
+pub struct MultiInfo {
+    key_str: str
+    branches: Vec<MultiBranch>
+}
+
+pub struct CompileResult {
+    ty: u32
+    registry_refs: Set<str>
+    input_registry_refs: Set<str>
+    local_defs: Map<str, u32>
+    multi_info: Option<MultiInfo>
+    diagnostics: Vec<SchemaDiag>
+}
+
+pub fn CompileResult.simple(ty: u32) -> CompileResult {
+    CompileResult {
+        ty
+        registry_refs: Set.new()
+        input_registry_refs: Set.new()
+        local_defs: Map.new()
+        multi_info: .None
+        diagnostics: []
+    }
+}
+
+pub struct CompileOpts {
+    argument_context: bool
+    key_transform: str
+    readonly: bool
+    js_boundary: bool
+    clj_to_js_keys: bool
+    local_registry: Map<str, u32>
+    seen_forms: Set<u32>
+    seen_refs: Set<str>
+}
+
+pub fn CompileOpts.default() -> CompileOpts {
+    CompileOpts {
+        argument_context: false
+        key_transform: ""
+        readonly: false
+        js_boundary: true
+        clj_to_js_keys: false
+        local_registry: Map.new()
+        seen_forms: Set.new()
+        seen_refs: Set.new()
+    }
+}
+
+/// Unified schema index holding canonicalized EDN schema forms across all analyzed namespaces
+/// (or standalone unit-test schemas).
+pub struct SchemaIndex {
+    pool: cljs_ts.edn.FormPool
+    /// Registered Malli schemas (`"ns/name"` -> FormId in `pool`).
+    schemas: Map<str, u32>
+    /// Top-level `def` initializers (`"ns/name"` -> FormId in `pool`) for `.cljs`-local schemas & constants.
+    var_defs: Map<str, u32>
+    /// Registered `:mbql.clause/*` tags synthesized into `:metabase.lib.schema.mbql-clause/clause` when present.
+    mbql_clauses: Vec<str>
+    /// Schemas whose JS boundary representation is an opaque branded CLJS handle.
+    opaque_schemas: Set<str>
+}
+
+pub fn SchemaIndex.new() -> SchemaIndex {
+    let opaque: Set<str> = Set.new()
+    let _ = opaque.insert("metabase.lib.schema/query")
+    SchemaIndex {
+        pool: cljs_ts.edn.FormPool.new()
+        schemas: Map.new()
+        var_defs: Map.new()
+        mbql_clauses: []
+        opaque_schemas: move opaque
+    }
+}
+
+/// Copies a form from a namespace's `FormPool` into `dst_pool`, canonicalizing symbols
+/// using that namespace's aliases, refers, and locally-defined vars.
+pub fn import_form(
+    src: cljs_ts.edn.FormPool,
+    form_id: u32,
+    decl: cljs_ts.ns_graph.NsDecl,
+    ns_name: str,
+    defined_vars: Set<str>,
+    mut dst: cljs_ts.edn.FormPool,
+) -> u32 {
+    if form_id == cljs_ts.edn.NO_FORM { return cljs_ts.edn.NO_FORM }
+    let idx = form_id.to_u64()
+    if idx >= src.nodes.len() { return cljs_ts.edn.NO_FORM }
+    let span = src.nodes[idx].span
+    let m = src.nodes[idx].meta
+    let res = match src.nodes[idx].kind {
+        .Nil => dst.add(cljs_ts.edn.FormKind.Nil, span)
+        .Bool { val } => dst.add(cljs_ts.edn.FormKind.Bool { val }, span)
+        .Int { raw } => dst.add(cljs_ts.edn.FormKind.Int { raw: raw.clone() }, span)
+        .Float { raw } => dst.add(cljs_ts.edn.FormKind.Float { raw: raw.clone() }, span)
+        .Ratio { num, den } => dst.add(cljs_ts.edn.FormKind.Ratio { num: num.clone(), den: den.clone() }, span)
+        .Char { val } => dst.add(cljs_ts.edn.FormKind.Char { val: val.clone() }, span)
+        .Str { val } => dst.add(cljs_ts.edn.FormKind.Str { val: val.clone() }, span)
+        .Regex { pattern } => dst.add(cljs_ts.edn.FormKind.Regex { pattern: pattern.clone() }, span)
+        .Keyword { ns, name, auto_resolve } => dst.add(cljs_ts.edn.FormKind.Keyword { ns: ns.clone(), name: name.clone(), auto_resolve }, span)
+        .Symbol { ns, name } => {
+            let sns = ns.clone()
+            let sname = name.clone()
+            let rns = sns.clone()
+            let rname = sname.clone()
+            if !sns.is_empty() {
+                if decl.aliases.lookup(sns) is .Some(full) {
+                    rns = full
+                } else if decl.macro_aliases.lookup(sns) is .Some(full) {
+                    rns = full
+                }
+            } else {
+                if decl.refers.lookup(sname) is .Some(pair) {
+                    rns = pair.0
+                    rname = pair.1
+                } else if defined_vars.contains(sname) && !is_builtin_pred_sym(sname) {
+                    rns = ns_name.clone()
+                }
+            }
+            dst.sym(rns, rname, span)
+        }
+        .List { items } => {
+            let out: Vec<u32> = Vec.with_capacity<u32>(items.len())
+            for i in 0..items.len() {
+                out.push(import_form(src, items[i], decl, ns_name, defined_vars, mut dst))
+            }
+            dst.list(move out, span)
+        }
+        .Vector { items } => {
+            let out: Vec<u32> = Vec.with_capacity<u32>(items.len())
+            for i in 0..items.len() {
+                out.push(import_form(src, items[i], decl, ns_name, defined_vars, mut dst))
+            }
+            dst.vec(move out, span)
+        }
+        .Set { items } => {
+            let out: Vec<u32> = Vec.with_capacity<u32>(items.len())
+            for i in 0..items.len() {
+                out.push(import_form(src, items[i], decl, ns_name, defined_vars, mut dst))
+            }
+            dst.add(cljs_ts.edn.FormKind.Set { items: move out }, span)
+        }
+        .Map { entries } => {
+            let out: Vec<u32> = Vec.with_capacity<u32>(entries.len())
+            for i in 0..entries.len() {
+                out.push(import_form(src, entries[i], decl, ns_name, defined_vars, mut dst))
+            }
+            dst.map(move out, span)
+        }
+        .Tagged { tag, val } => {
+            let v = import_form(src, val, decl, ns_name, defined_vars, mut dst)
+            dst.add(cljs_ts.edn.FormKind.Tagged { tag: tag.clone(), val: v }, span)
+        }
+    }
+    if m != cljs_ts.edn.NO_FORM {
+        let imported_m = import_form(src, m, decl, ns_name, defined_vars, mut dst)
+        dst.set_meta(res, imported_m)
+    }
+    res
+}
+
+/// Builds the global `SchemaIndex` from all analyzed `NsIr` units.
+pub fn SchemaIndex.from_irs(irs: Vec<cljs_ts.ir.NsIr>) -> SchemaIndex {
+    let idx = SchemaIndex.new()
+    let clause_set: Set<str> = Set.new()
+    for i in 0..irs.len() {
+        let ir = irs[i]
+        // Import all top-level defs for `.cljs`-local schema resolution
+        for j in 0..ir.defs.len() {
+            let d = ir.defs[j]
+            if d.init_form != cljs_ts.edn.NO_FORM {
+                let fid = import_form(ir.pool, d.init_form, ir.decl, ir.ns, ir.defined_vars, mut idx.pool)
+                idx.var_defs.insert("${ir.ns}/${d.name}", fid)
+            }
+        }
+        // Import all registered Malli & clause-DSL schemas
+        for j in 0..ir.schema_defs.len() {
+            let sd = ir.schema_defs[j]
+            let key = if sd.key_ns.is_empty() { sd.key_name.clone() } else { "${sd.key_ns}/${sd.key_name}" }
+            let fid = import_form(ir.pool, sd.schema_form, ir.decl, ir.ns, ir.defined_vars, mut idx.pool)
+            idx.schemas.insert(key.clone(), fid)
+            let (_, props, _) = schema_parts(idx.pool, fid)
+            if prop_get_kw(idx.pool, props, "ts", "opaque") is .Some(op_v) {
+                if idx.pool.nodes[op_v.to_u64()].kind is .Bool { val: true } {
+                    let _ = idx.opaque_schemas.insert(key)
+                }
+            }
+            if sd.key_ns == "mbql.clause" && !clause_set.contains(sd.key_name) {
+                let _ = clause_set.insert(sd.key_name.clone())
+                idx.mbql_clauses.push(sd.key_name.clone())
+            }
+        }
+    }
+    idx.mbql_clauses.sort()
+    if idx.mbql_clauses.len() > 0 {
+        let span = cljs_ts.span.Span.empty()
+        let items: Vec<u32> = Vec.with_capacity<u32>(idx.mbql_clauses.len() + 2)
+        items.push(idx.pool.kw("", "multi", span))
+        let disp_k = idx.pool.kw("", "dispatch", span)
+        let disp_v = idx.pool.sym("metabase.lib.schema.common", "mbql-clause-tag", span)
+        items.push(idx.pool.map([disp_k, disp_v], span))
+        for k in 0..idx.mbql_clauses.len() {
+            let tag = idx.mbql_clauses[k]
+            let tag_kw = idx.pool.kw("", tag.clone(), span)
+            let ref_kw = idx.pool.kw("", "ref", span)
+            let cls_kw = idx.pool.kw("mbql.clause", tag, span)
+            let ref_v = idx.pool.vec([ref_kw, cls_kw], span)
+            items.push(idx.pool.vec([tag_kw, ref_v], span))
+        }
+        let clause_form = idx.pool.vec(move items, span)
+        idx.schemas.insert("metabase.lib.schema.mbql-clause/clause", clause_form)
+    }
+    idx
+}
+
+/// Registers an EDN schema string directly into a `SchemaIndex` (used by unit tests).
+pub fn SchemaIndex.register_edn(mut idx: SchemaIndex, key: str, edn_src: str) -> bool {
+    let forms = cljs_ts.reader.read_all(edn_src, 0, ["cljs", "cljs-release"], mut idx.pool) catch {
+        cljs_ts.reader.ReadError { .. } => return false
+    }
+    if forms.len() == 0 { return false }
+    idx.schemas.insert(key.clone(), forms[0])
+    true
+}
+
+pub fn SchemaIndex.parse_edn(mut idx: SchemaIndex, edn_src: str) -> u32 {
+    let forms = cljs_ts.reader.read_all(edn_src, 0, ["cljs", "cljs-release"], mut idx.pool) catch {
+        cljs_ts.reader.ReadError { .. } => return cljs_ts.edn.NO_FORM
+    }
+    if forms.len() == 0 { return cljs_ts.edn.NO_FORM }
+    forms[0]
+}
+
+priv fn is_builtin_pred_sym(name: str) -> bool {
+    match name {
+        "pos-int?" | "nat-int?" | "neg-int?" | "int" | "int?" | "integer?" | "number?" | "decimal?" |
+        "pos?" | "neg?" | "zero?" | "double" | "double?" | "float" | "float?" |
+        "string?" | "ident?" | "simple-ident?" | "qualified-ident?" | "keyword?" | "simple-keyword?" |
+        "qualified-keyword?" | "symbol" | "symbol?" | "simple-symbol?" | "qualified-symbol?" |
+        "uuid" | "uuid?" | "char?" | "boolean" | "boolean?" | "nil?" | "nil" | "true?" | "true" |
+        "false?" | "false" | "seqable?" | "coll?" | "some?" | "any?" | "associative?" | "ifn?" | "fn?" |
+        "sequential?" | "indexed?" | "vector" | "vector?" | "seq?" | "list?" | "seq" | "map?" |
+        "set?" | "set" | "array?" | "object?" | "regexp?" | "inst?" => true
+        _ => false
+    }
+}
+
+priv fn is_number_pred(name: str) -> bool {
+    match name {
+        "int" | "double" | ">" | ">=" | "<" | "<=" |
+        "pos-int?" | "nat-int?" | "neg-int?" | "int?" | "integer?" | "number?" | "decimal?" |
+        "pos?" | "neg?" | "zero?" | "double?" | "float" | "float?" => true
+        _ => false
+    }
+}
+
+priv fn is_string_pred(name: str) -> bool {
+    match name {
+        "string" | "keyword" | "qualified-keyword" | "symbol" | "qualified-symbol" | "uuid" | "re" |
+        "string?" | "ident?" | "simple-ident?" | "qualified-ident?" | "keyword?" | "simple-keyword?" |
+        "qualified-keyword?" | "symbol?" | "simple-symbol?" | "qualified-symbol?" | "uuid?" | "char?" => true
+        _ => false
+    }
+}
+
+priv fn is_boolean_pred(name: str) -> bool {
+    name == "boolean" || name == "boolean?"
+}
+
+priv fn is_time_schema(fq: str) -> bool {
+    match fq {
+        "time/local-date" | "time/local-time" | "time/offset-time" |
+        "time/local-date-time" | "time/offset-date-time" | "time/zoned-date-time" => true
+        _ => false
+    }
+}
+
+priv fn form_vec_items(pool: cljs_ts.edn.FormPool, id: u32) -> Vec<u32> {
+    let idx = id.to_u64()
+    if idx >= pool.nodes.len() { return [] }
+    match pool.nodes[idx].kind {
+        .Vector { items } | .List { items } | .Set { items } => items.clone()
+        _ => []
+    }
+}
+
+priv fn form_list_items(pool: cljs_ts.edn.FormPool, id: u32) -> Vec<u32> {
+    let idx = id.to_u64()
+    if idx >= pool.nodes.len() { return [] }
+    match pool.nodes[idx].kind {
+        .List { items } => items.clone()
+        _ => []
+    }
+}
+
+priv fn form_is_map(pool: cljs_ts.edn.FormPool, id: u32) -> bool {
+    let idx = id.to_u64()
+    if idx >= pool.nodes.len() { return false }
+    pool.nodes[idx].kind is .Map { .. }
+}
+
+priv fn form_is_vec(pool: cljs_ts.edn.FormPool, id: u32) -> bool {
+    let idx = id.to_u64()
+    if idx >= pool.nodes.len() { return false }
+    pool.nodes[idx].kind is .Vector { .. }
+}
+
+priv fn form_map_entries(pool: cljs_ts.edn.FormPool, id: u32) -> Vec<u32> {
+    let idx = id.to_u64()
+    if idx >= pool.nodes.len() { return [] }
+    match pool.nodes[idx].kind {
+        .Map { entries } => entries.clone()
+        _ => []
+    }
+}
+
+priv fn form_kw_parts(pool: cljs_ts.edn.FormPool, id: u32) -> Option<(str, str)> {
+    let idx = id.to_u64()
+    if idx >= pool.nodes.len() { return .None }
+    match pool.nodes[idx].kind {
+        .Keyword { ns, name, .. } => .Some((ns.clone(), name.clone()))
+        _ => .None
+    }
+}
+
+priv fn form_kw_fq(pool: cljs_ts.edn.FormPool, id: u32) -> Option<str> {
+    let .Some((ns, nm)) = form_kw_parts(pool, id) else { return .None }
+    if ns.is_empty() { .Some(nm) } else { .Some("$ns/$nm") }
+}
+
+/// Splits a vector schema `[head {props}? child1 child2 ...]` into `(head_id, props_id_or_NO_FORM, children)`.
+pub fn schema_parts(pool: cljs_ts.edn.FormPool, form_id: u32) -> (u32, u32, Vec<u32>) {
+    let items = form_vec_items(pool, form_id)
+    if items.len() == 0 {
+        return (cljs_ts.edn.NO_FORM, cljs_ts.edn.NO_FORM, [])
+    }
+    let head = items[0]
+    let head_fq = form_kw_fq(pool, head) ?? ""
+    // For `:=`, `:enum`, `:fn`, a map at index 1 is only properties if there are > 2 items!
+    let has_props = items.len() >= 2 && form_is_map(pool, items[1]) &&
+        ((head_fq != "=" && head_fq != "enum" && head_fq != "fn") || items.len() > 2)
+    let props = if has_props { items[1] } else { cljs_ts.edn.NO_FORM }
+    let start: u64 = if has_props { 2 } else { 1 }
+    let children: Vec<u32> = Vec.with_capacity<u32>(items.len() - start)
+    for i in start..items.len() {
+        children.push(items[i])
+    }
+    (head, props, children)
+}
+
+/// Statically evaluates common Malli/Clojure schema-building expressions (`into`, `assoc`,
+/// `dissoc`, `optional-keys`, `closed-schema`, `merge`, `malli.registry/registered-schema`, `def` refs)
+/// into pure Malli vector/keyword schema forms.
+pub fn eval_schema_form(mut idx: SchemaIndex, form_id: u32, depth: u32) -> u32 {
+    if form_id == cljs_ts.edn.NO_FORM || depth > 24u32 { return form_id }
+    let nidx = form_id.to_u64()
+    if nidx >= idx.pool.nodes.len() { return form_id }
+    let span = idx.pool.nodes[nidx].span
+    match idx.pool.nodes[nidx].kind {
+        .Symbol { ns, name } => {
+            let fq = if ns.is_empty() { name.clone() } else { "$ns/$name" }
+            if idx.var_defs.lookup(fq) is .Some(def_form) {
+                return eval_schema_form(mut idx, def_form, depth + 1)
+            }
+            form_id
+        }
+        .List { items } => {
+            let litems = items.clone()
+            if litems.len() == 0 { return form_id }
+            let hsym = idx.pool.sym_full_name(litems[0]) ?? ""
+            let hshort = strip_ns(hsym)
+            if hshort == "quote" && litems.len() >= 2 {
+                return litems[1]
+            }
+            if (hsym == "malli.registry/registered-schema" ||
+                hsym == "malli.registry/resolve-schema" ||
+                hshort == "registered-schema" ||
+                hshort == "resolve-schema") && litems.len() >= 2 {
+                let k = eval_schema_form(mut idx, litems[1], depth + 1)
+                if form_kw_fq(idx.pool, k) is .Some(kfq) {
+                    if idx.schemas.lookup(kfq) is .Some(s) {
+                        return eval_schema_form(mut idx, s, depth + 1)
+                    }
+                }
+                return k
+            }
+            if hshort == "schema" && litems.len() >= 2 {
+                return eval_schema_form(mut idx, litems[1], depth + 1)
+            }
+            if hshort == "catn-clause-schema" && litems.len() >= 2 {
+                let tag_f = eval_schema_form(mut idx, litems[1], depth + 1)
+                let catn_items: Vec<u32> = [idx.pool.kw("", "catn", span)]
+                let eq_kw = idx.pool.kw("", "=", span)
+                let tag_eq = idx.pool.vec([eq_kw, tag_f], span)
+                let tag_k = idx.pool.kw("", "tag", span)
+                catn_items.push(idx.pool.vec([tag_k, tag_eq], span))
+                let ref_kw = idx.pool.kw("", "ref", span)
+                let opts_kw = idx.pool.kw("metabase.lib.schema.common", "options", span)
+                let ref_opts = idx.pool.vec([ref_kw, opts_kw], span)
+                let sch_kw = idx.pool.kw("", "schema", span)
+                let sch_opts = idx.pool.vec([sch_kw, ref_opts], span)
+                let opt_k = idx.pool.kw("", "options", span)
+                catn_items.push(idx.pool.vec([opt_k, sch_opts], span))
+                for k in 2..litems.len() { catn_items.push(litems[k]) }
+                let catn_v = idx.pool.vec(move catn_items, span)
+                let outer_sch = idx.pool.kw("", "schema", span)
+                return idx.pool.vec([outer_sch, catn_v], span)
+            }
+            if hshort == "tuple-clause-schema" && litems.len() >= 2 {
+                let tag_f = eval_schema_form(mut idx, litems[1], depth + 1)
+                let tup_items: Vec<u32> = [idx.pool.kw("", "tuple", span)]
+                let eq_kw = idx.pool.kw("", "=", span)
+                tup_items.push(idx.pool.vec([eq_kw, tag_f], span))
+                let ref_kw = idx.pool.kw("", "ref", span)
+                let opts_kw = idx.pool.kw("metabase.lib.schema.common", "options", span)
+                tup_items.push(idx.pool.vec([ref_kw, opts_kw], span))
+                for k in 2..litems.len() { tup_items.push(litems[k]) }
+                return idx.pool.vec(move tup_items, span)
+            }
+            if hshort == "never" {
+                let kw_any = idx.pool.kw("", "any", span)
+                let k_ts = idx.pool.kw("", "typescript", span)
+                let v_ts = idx.pool.add(cljs_ts.edn.FormKind.Str { val: "never" }, span)
+                let pm = idx.pool.map([k_ts, v_ts], span)
+                return idx.pool.vec([kw_any, pm], span)
+            }
+            if hshort == "expression-schema" {
+                let k_or = idx.pool.kw("", "or", span)
+                let k_ref1 = idx.pool.kw("", "ref", span)
+                let k_cls = idx.pool.kw("metabase.lib.schema.mbql-clause", "clause", span)
+                let r1 = idx.pool.vec([k_ref1, k_cls], span)
+                let k_ref2 = idx.pool.kw("", "ref", span)
+                let k_lit = idx.pool.kw("metabase.lib.schema.literal", "literal", span)
+                let r2 = idx.pool.vec([k_ref2, k_lit], span)
+                return idx.pool.vec([k_or, r1, r2], span)
+            }
+            if hshort == "js-filter-parts" && litems.len() >= 2 {
+                let inner = eval_schema_form(mut idx, litems[1], depth + 1)
+                let resolved = if form_kw_fq(idx.pool, inner) is .Some(kfq) {
+                    if idx.schemas.lookup(kfq) is .Some(s) { eval_schema_form(mut idx, s, depth + 1) } else { inner }
+                } else { inner }
+                let closed = make_map_closed(mut idx.pool, resolved, span)
+                let k_any = idx.pool.kw("", "any", span)
+                let k_obj = idx.pool.kw("ts", "object-of", span)
+                let k_kt = idx.pool.kw("ts", "key-transform", span)
+                let v_kt = idx.pool.kw("", "camelCase", span)
+                let pm = idx.pool.map([k_obj, closed, k_kt, v_kt], span)
+                return idx.pool.vec([k_any, pm], span)
+            }
+            if hshort == "source-node-schema" && litems.len() >= 2 {
+                let src_kw = eval_schema_form(mut idx, litems[1], depth + 1)
+                let k_map = idx.pool.kw("", "map", span)
+                let k_closed = idx.pool.kw("", "closed", span)
+                let v_true = idx.pool.add(cljs_ts.edn.FormKind.Bool { val: true }, span)
+                let pm = idx.pool.map([k_closed, v_true], span)
+                let k_type = idx.pool.kw("", "type", span)
+                let k_eq = idx.pool.kw("", "=", span)
+                let t_eq = idx.pool.vec([k_eq, src_kw], span)
+                let e1 = idx.pool.vec([k_type, t_eq], span)
+                let k_id = idx.pool.kw("", "id", span)
+                let k_int = idx.pool.kw("", "int", span)
+                let e2 = idx.pool.vec([k_id, k_int], span)
+                return idx.pool.vec([k_map, pm, e1, e2], span)
+            }
+            if hshort == "settings-map" && litems.len() >= 2 {
+                let out: Vec<u32> = [idx.pool.kw("", "map", span)]
+                for k in 2..litems.len() { out.push(litems[k]) }
+                return idx.pool.vec(move out, span)
+            }
+            if hshort == "disallowed-keys" {
+                return idx.pool.kw("", "any", span)
+            }
+            if hshort == "instance-of-class" {
+                return idx.pool.kw("", "any", span)
+            }
+            if hshort == "->" && litems.len() >= 2 {
+                let acc = litems[1]
+                for k in 2..litems.len() {
+                    let step = litems[k]
+                    let sitems = form_list_items(idx.pool, step)
+                    if sitems.len() > 0 {
+                        let call: Vec<u32> = [sitems[0], acc]
+                        for m in 1..sitems.len() { call.push(sitems[m]) }
+                        acc = idx.pool.list(move call, span)
+                    } else {
+                        acc = idx.pool.list([step, acc], span)
+                    }
+                }
+                return eval_schema_form(mut idx, acc, depth + 1)
+            }
+            if hshort == "assoc" && litems.len() >= 4 {
+                let base = eval_schema_form(mut idx, litems[1], depth + 1)
+                return map_schema_assoc(mut idx.pool, base, litems[2], litems[3], span)
+            }
+            if hshort == "dissoc" && litems.len() >= 3 {
+                let base = eval_schema_form(mut idx, litems[1], depth + 1)
+                let drop_keys: Set<str> = Set.new()
+                for k in 2..litems.len() {
+                    if form_kw_fq(idx.pool, litems[k]) is .Some(kf) { let _ = drop_keys.insert(kf) }
+                }
+                return map_schema_dissoc(mut idx.pool, base, drop_keys, span)
+            }
+            if hshort == "optional-keys" && litems.len() >= 2 {
+                let base = eval_schema_form(mut idx, litems[1], depth + 1)
+                let opt_keys: Set<str> = Set.new()
+                let all_opt = litems.len() == 2
+                if litems.len() >= 3 {
+                    let ks = form_vec_items(idx.pool, eval_schema_form(mut idx, litems[2], depth + 1))
+                    for k in 0..ks.len() {
+                        if form_kw_fq(idx.pool, ks[k]) is .Some(kf) { let _ = opt_keys.insert(kf) }
+                    }
+                }
+                return map_schema_optional_keys(mut idx.pool, base, opt_keys, all_opt, span)
+            }
+            if hshort == "closed-schema" && litems.len() >= 2 {
+                let base = eval_schema_form(mut idx, litems[1], depth + 1)
+                return make_map_closed(mut idx.pool, base, span)
+            }
+            if hshort == "update-properties" && litems.len() >= 2 {
+                let base = eval_schema_form(mut idx, litems[1], depth + 1)
+                return make_map_closed(mut idx.pool, base, span)
+            }
+            if hshort == "merge" && litems.len() >= 2 {
+                let out: Vec<u32> = [idx.pool.kw("", "merge", span)]
+                for k in 1..litems.len() {
+                    out.push(eval_schema_form(mut idx, litems[k], depth + 1))
+                }
+                return idx.pool.vec(move out, span)
+            }
+            if hshort == "sorted-set" || hshort == "hash-set" {
+                let out: Vec<u32> = []
+                for k in 1..litems.len() { out.push(eval_schema_form(mut idx, litems[k], depth + 1)) }
+                return idx.pool.vec(move out, span)
+            }
+            if hshort == "into" && litems.len() >= 3 {
+                let target = eval_schema_form(mut idx, litems[1], depth + 1)
+                // Handle both 2-arg `(into to from)` and 3-arg `(into to xform from)`!
+                let src_idx: u64 = if litems.len() >= 4 { 3 } else { 2 }
+                let src_form = eval_schema_form(mut idx, litems[src_idx], depth + 1)
+                let t_items = form_vec_items(idx.pool, target)
+                let s_items = form_vec_items(idx.pool, src_form)
+                let out: Vec<u32> = Vec.with_capacity<u32>(t_items.len() + s_items.len())
+                for k in 0..t_items.len() { out.push(t_items[k]) }
+                for k in 0..s_items.len() { out.push(s_items[k]) }
+                return idx.pool.vec(move out, span)
+            }
+            if (hshort == "concat" || hshort == "union" || hshort == "disj") && litems.len() >= 2 {
+                if hshort == "disj" {
+                    let base_items = form_vec_items(idx.pool, eval_schema_form(mut idx, litems[1], depth + 1))
+                    let drop: Set<str> = Set.new()
+                    for k in 2..litems.len() {
+                        if form_kw_fq(idx.pool, litems[k]) is .Some(kf) { let _ = drop.insert(kf) }
+                    }
+                    let out: Vec<u32> = []
+                    for k in 0..base_items.len() {
+                        let kf = form_kw_fq(idx.pool, base_items[k]) ?? ""
+                        if !drop.contains(kf) { out.push(base_items[k]) }
+                    }
+                    return idx.pool.vec(move out, span)
+                }
+                let out: Vec<u32> = []
+                for k in 1..litems.len() {
+                    let sub = form_vec_items(idx.pool, eval_schema_form(mut idx, litems[k], depth + 1))
+                    for m in 0..sub.len() { out.push(sub[m]) }
+                }
+                return idx.pool.vec(move out, span)
+            }
+            if (hshort == "vec" || hshort == "set" || hshort == "seq" || hshort == "distinct" || hshort == "sort") && litems.len() >= 2 {
+                return eval_schema_form(mut idx, litems[1], depth + 1)
+            }
+            if hshort == "keys" && litems.len() >= 2 {
+                let m = eval_schema_form(mut idx, litems[1], depth + 1)
+                let entries = form_map_entries(idx.pool, m)
+                let out: Vec<u32> = []
+                let k: u64 = 0
+                while k + 1 < entries.len() {
+                    out.push(entries[k])
+                    k += 2
+                }
+                return idx.pool.vec(move out, span)
+            }
+            if hshort == "vals" && litems.len() >= 2 {
+                let m = eval_schema_form(mut idx, litems[1], depth + 1)
+                let entries = form_map_entries(idx.pool, m)
+                let out: Vec<u32> = []
+                let k: u64 = 0
+                while k + 1 < entries.len() {
+                    out.push(entries[k + 1])
+                    k += 2
+                }
+                return idx.pool.vec(move out, span)
+            }
+            if hshort == "conj" && litems.len() >= 3 {
+                let base = form_vec_items(idx.pool, eval_schema_form(mut idx, litems[1], depth + 1))
+                for k in 2..litems.len() {
+                    base.push(eval_schema_form(mut idx, litems[k], depth + 1))
+                }
+                return idx.pool.vec(move base, span)
+            }
+            form_id
+        }
+        _ => form_id
+    }
+}
+
+priv fn strip_ns(s: str) -> str {
+    let pos = s.find("/") catch { NotFound { .. } => return s.clone() }
+    let v: view str = s[(pos + 1)..s.len()]
+    v.to_owned()
+}
+
+priv fn make_map_closed(mut pool: cljs_ts.edn.FormPool, form_id: u32, span: cljs_ts.span.Span) -> u32 {
+    if !form_is_vec(pool, form_id) { return form_id }
+    let (head, props, children) = schema_parts(pool, form_id)
+    if (form_kw_fq(pool, head) ?? "") != "map" { return form_id }
+    let entries: Vec<u32> = if props != cljs_ts.edn.NO_FORM { form_map_entries(pool, props) } else { [] }
+    entries.push(pool.kw("", "closed", span))
+    entries.push(pool.add(cljs_ts.edn.FormKind.Bool { val: true }, span))
+    let new_props = pool.map(move entries, span)
+    let out: Vec<u32> = [head, new_props]
+    for i in 0..children.len() { out.push(children[i]) }
+    pool.vec(move out, span)
+}
+
+priv fn map_schema_assoc(mut pool: cljs_ts.edn.FormPool, form_id: u32, k_id: u32, v_id: u32, span: cljs_ts.span.Span) -> u32 {
+    if !form_is_vec(pool, form_id) { return form_id }
+    let (head, props, children) = schema_parts(pool, form_id)
+    if (form_kw_fq(pool, head) ?? "") != "map" { return form_id }
+    let target_k = form_kw_fq(pool, k_id) ?? ""
+    let out: Vec<u32> = [head]
+    if props != cljs_ts.edn.NO_FORM { out.push(props) }
+    let replaced = false
+    for i in 0..children.len() {
+        let entry = form_vec_items(pool, children[i])
+        if entry.len() >= 2 && (form_kw_fq(pool, entry[0]) ?? "") == target_k {
+            if entry.len() == 3 {
+                out.push(pool.vec([entry[0], entry[1], v_id], span))
+            } else {
+                out.push(pool.vec([entry[0], v_id], span))
+            }
+            replaced = true
+        } else {
+            out.push(children[i])
+        }
+    }
+    if !replaced {
+        out.push(pool.vec([k_id, v_id], span))
+    }
+    pool.vec(move out, span)
+}
+
+priv fn map_schema_dissoc(mut pool: cljs_ts.edn.FormPool, form_id: u32, drop_keys: Set<str>, span: cljs_ts.span.Span) -> u32 {
+    if !form_is_vec(pool, form_id) { return form_id }
+    let (head, props, children) = schema_parts(pool, form_id)
+    if (form_kw_fq(pool, head) ?? "") != "map" { return form_id }
+    let out: Vec<u32> = [head]
+    if props != cljs_ts.edn.NO_FORM { out.push(props) }
+    for i in 0..children.len() {
+        let entry = form_vec_items(pool, children[i])
+        if entry.len() >= 2 {
+            let ek = form_kw_fq(pool, entry[0]) ?? ""
+            if drop_keys.contains(ek) { continue }
+        }
+        out.push(children[i])
+    }
+    pool.vec(move out, span)
+}
+
+priv fn map_schema_optional_keys(mut pool: cljs_ts.edn.FormPool, form_id: u32, opt_keys: Set<str>, all_opt: bool, span: cljs_ts.span.Span) -> u32 {
+    if !form_is_vec(pool, form_id) { return form_id }
+    let (head, props, children) = schema_parts(pool, form_id)
+    if (form_kw_fq(pool, head) ?? "") != "map" { return form_id }
+    let out: Vec<u32> = [head]
+    if props != cljs_ts.edn.NO_FORM { out.push(props) }
+    for i in 0..children.len() {
+        let entry = form_vec_items(pool, children[i])
+        if entry.len() >= 2 {
+            let ek = form_kw_fq(pool, entry[0]) ?? ""
+            if all_opt || opt_keys.contains(ek) {
+                let eprops: Vec<u32> = if entry.len() == 3 { form_map_entries(pool, entry[1]) } else { [] }
+                eprops.push(pool.kw("", "optional", span))
+                eprops.push(pool.add(cljs_ts.edn.FormKind.Bool { val: true }, span))
+                let pm = pool.map(move eprops, span)
+                let val_s = if entry.len() == 3 { entry[2] } else { entry[1] }
+                out.push(pool.vec([entry[0], pm, val_s], span))
+                continue
+            }
+        }
+        out.push(children[i])
+    }
+    pool.vec(move out, span)
+}
+
+priv fn merge_meta(mut dst: CompileResult, src: CompileResult) {
+    let rkeys = src.registry_refs.items_view()
+    for i in 0..rkeys.len() { let _ = dst.registry_refs.insert(rkeys[i].clone()) }
+    let ikeys = src.input_registry_refs.items_view()
+    for i in 0..ikeys.len() { let _ = dst.input_registry_refs.insert(ikeys[i].clone()) }
+    let lkeys = src.local_defs.keys_view()
+    for i in 0..lkeys.len() {
+        let k = lkeys[i].clone()
+        if src.local_defs.lookup(k) is .Some(v) {
+            dst.local_defs.insert(k, v)
+        }
+    }
+    for i in 0..src.diagnostics.len() {
+        dst.diagnostics.push(src.diagnostics[i].clone())
+    }
+}
+
+priv fn prop_get_kw(pool: cljs_ts.edn.FormPool, props_id: u32, kns: str, kname: str) -> Option<u32> {
+    if props_id == cljs_ts.edn.NO_FORM { return .None }
+    pool.map_get_kw(props_id, kns, kname)
+}
+
+priv fn effective_key_transform(pool: cljs_ts.edn.FormPool, props_id: u32, cur: str) -> str {
+    if prop_get_kw(pool, props_id, "ts", "key-transform") is .Some(v) {
+        let kw = form_kw_fq(pool, v) ?? ""
+        if kw == "none" { return "" }
+        return kw
+    }
+    if prop_get_kw(pool, props_id, "", "keys") is .Some(v) {
+        let kw = form_kw_fq(pool, v) ?? ""
+        if kw == "none" { return "" }
+        return kw
+    }
+    cur.clone()
+}
+
+/// Converts a map key according to `key_transform`, preserving qualified keyword namespaces (D-1.3b)!
+pub fn transform_map_key(pool: cljs_ts.edn.FormPool, key_id: u32, key_transform: str) -> str {
+    let raw = match pool.nodes[key_id.to_u64()].kind {
+        .Keyword { ns, name, .. } => {
+            if ns.is_empty() { name.clone() } else { "$ns/$name" }
+        }
+        .Str { val } => val.clone()
+        .Int { raw } => raw.clone()
+        .Symbol { ns, name } => if ns.is_empty() { name.clone() } else { "$ns/$name" }
+        _ => pool.pr_str(key_id)
+    }
+    if key_transform == "camelCase" {
+        return cljs_ts.munge.to_camel_case(raw)
+    }
+    if key_transform == "snake_case" {
+        return cljs_ts.munge.to_snake_case(raw)
+    }
+    raw
+}
+
+priv fn schema_contains_maybe(mut idx: SchemaIndex, form_id: u32, opts: CompileOpts, seen: Set<str>) -> bool {
+    let ef = eval_schema_form(mut idx, form_id, 0)
+    let nidx = ef.to_u64()
+    if nidx >= idx.pool.nodes.len() { return false }
+    match idx.pool.nodes[nidx].kind {
+        .Keyword { ns, name, .. } => {
+            if ns.is_empty() { return false }
+            let fq = "$ns/$name"
+            if seen.contains(fq) || idx.opaque_schemas.contains(fq) { return false }
+            let next_seen = seen.clone()
+            let _ = next_seen.insert(fq.clone())
+            if opts.local_registry.lookup(fq) is .Some(ls) {
+                return schema_contains_maybe(mut idx, ls, opts, next_seen)
+            }
+            if idx.schemas.lookup(fq) is .Some(gs) {
+                return schema_contains_maybe(mut idx, gs, opts, next_seen)
+            }
+            false
+        }
+        .Vector { .. } => {
+            let (head, props, children) = schema_parts(idx.pool, ef)
+            let hfq = form_kw_fq(idx.pool, head) ?? ""
+            if hfq == "maybe" { return true }
+            if hfq == "enum" || hfq == "=" || hfq == "fn" { return false }
+            if prop_get_kw(idx.pool, props, "ts", "opaque") is .Some(_) { return false }
+            if hfq == "schema" {
+                let sub_opts = merge_local_registry(idx.pool, props, opts)
+                if children.len() > 0 {
+                    return schema_contains_maybe(mut idx, children[children.len() - 1], sub_opts, seen)
+                }
+                return false
+            }
+            if hfq == "any" {
+                if prop_get_kw(idx.pool, props, "ts", "array-of") is .Some(s) {
+                    if schema_contains_maybe(mut idx, s, opts, seen) { return true }
+                }
+                if prop_get_kw(idx.pool, props, "ts", "object-of") is .Some(s) {
+                    if schema_contains_maybe(mut idx, s, opts, seen) { return true }
+                }
+                if prop_get_kw(idx.pool, props, "ts", "ref") is .Some(s) {
+                    if schema_contains_maybe(mut idx, s, opts, seen) { return true }
+                }
+                if prop_get_kw(idx.pool, props, "ts", "promise-of") is .Some(s) {
+                    if schema_contains_maybe(mut idx, s, opts, seen) { return true }
+                }
+                if prop_get_kw(idx.pool, props, "js", "array") is .Some(s) {
+                    if schema_contains_maybe(mut idx, s, opts, seen) { return true }
+                }
+                if prop_get_kw(idx.pool, props, "js", "object") is .Some(s) {
+                    if schema_contains_maybe(mut idx, s, opts, seen) { return true }
+                }
+                return false
+            }
+            if hfq == "map" {
+                for i in 0..children.len() {
+                    let entry = form_vec_items(idx.pool, children[i])
+                    if entry.len() >= 2 {
+                        let val_s = entry[entry.len() - 1]
+                        if schema_contains_maybe(mut idx, val_s, opts, seen) { return true }
+                    }
+                }
+                return false
+            }
+            if hfq == "multi" || hfq == "orn" || hfq == "catn" || hfq == "altn" {
+                for i in 0..children.len() {
+                    let entry = form_vec_items(idx.pool, children[i])
+                    if entry.len() >= 2 {
+                        if schema_contains_maybe(mut idx, entry[entry.len() - 1], opts, seen) { return true }
+                    }
+                }
+                return false
+            }
+            for i in 0..children.len() {
+                if schema_contains_maybe(mut idx, children[i], opts, seen) { return true }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn merge_local_registry(pool: cljs_ts.edn.FormPool, props_id: u32, opts: CompileOpts) -> CompileOpts {
+    let out = opts.clone()
+    if prop_get_kw(pool, props_id, "", "registry") is .Some(reg_map) {
+        let entries = form_map_entries(pool, reg_map)
+        let i: u64 = 0
+        while i + 1 < entries.len() {
+            if form_kw_fq(pool, entries[i]) is .Some(kfq) {
+                out.local_registry.insert(kfq, entries[i + 1])
+            }
+            i += 2
+        }
+    }
+    out
+}
+
+priv fn resolve_schema_kw(idx: SchemaIndex, kw: str, opts: CompileOpts) -> Option<u32> {
+    if opts.local_registry.lookup(kw) is .Some(lf) {
+        return .Some(lf)
+    }
+    idx.schemas.lookup(kw)
+}
+
+priv fn compile_registry_ref(
+    mut idx: SchemaIndex,
+    mut tp: cljs_ts.ts_type.TsPool,
+    kw: str,
+    opts: CompileOpts,
+) -> CompileResult {
+    // Opaque boundary handle: never expand into raw properties even under key-transform!
+    if idx.opaque_schemas.contains(kw) {
+        let ty = tp.ref_ty(kw, false)
+        let r = CompileResult.simple(ty)
+        let _ = r.registry_refs.insert(kw.clone())
+        return r
+    }
+    // Under key-transform, inline-expand referenced schema so the transform applies to all properties.
+    if !opts.key_transform.is_empty() && !opts.seen_refs.contains(kw) {
+        if resolve_schema_kw(idx, kw, opts) is .Some(resolved) {
+            let sub_opts = opts.clone()
+            let _ = sub_opts.seen_refs.insert(kw.clone())
+            return compile_schema(mut idx, mut tp, resolved, sub_opts)
+        }
+    }
+    let has_local = opts.local_registry.contains(kw)
+    let is_input = if opts.argument_context {
+        if resolve_schema_kw(idx, kw, opts) is .Some(resolved) {
+            let seen: Set<str> = Set.new()
+            let _ = seen.insert(kw.clone())
+            schema_contains_maybe(mut idx, resolved, opts, seen)
+        } else { false }
+    } else { false }
+    let ty = tp.ref_ty(kw, is_input)
+    let r = CompileResult.simple(ty)
+    let _ = r.registry_refs.insert(kw.clone())
+    if is_input {
+        let _ = r.input_registry_refs.insert(kw.clone())
+    }
+    if has_local {
+        if opts.local_registry.lookup(kw) is .Some(lf) {
+            r.local_defs.insert(kw.clone(), lf)
+        }
+    }
+    r
+}
+
+/// Compiles a Malli literal value form (`:=` or `:enum` member) into a TS literal type.
+priv fn compile_literal(
+    pool: cljs_ts.edn.FormPool,
+    mut tp: cljs_ts.ts_type.TsPool,
+    val_id: u32,
+) -> Option<u32> {
+    let nidx = val_id.to_u64()
+    if nidx >= pool.nodes.len() { return .None }
+    match pool.nodes[nidx].kind {
+        .Nil => .Some(tp.lit_raw("null"))
+        .Bool { val } => .Some(tp.lit_raw(if val { "true" } else { "false" }))
+        .Int { raw } => .Some(tp.lit_raw(raw))
+        .Float { raw } => .Some(tp.lit_raw(raw))
+        .Char { val } => .Some(tp.lit_str(val))
+        .Str { val } => .Some(tp.lit_str(val))
+        .Keyword { ns, name, .. } => {
+            let s = if ns.is_empty() { name.clone() } else { "$ns/$name" }
+            .Some(tp.lit_str(s))
+        }
+        _ => .None
+    }
+}
+
+/// Checks if a `:fn` form has no `:typescript` / `:ts/type` / `:ts/predicate-of` (i.e. unrepresentable runtime predicate).
+priv fn is_unrepresentable_fn_form(pool: cljs_ts.edn.FormPool, form_id: u32) -> bool {
+    if !form_is_vec(pool, form_id) { return false }
+    let (head, props, _) = schema_parts(pool, form_id)
+    if (form_kw_fq(pool, head) ?? "") != "fn" { return false }
+    if prop_get_kw(pool, props, "", "typescript") is .Some(_) { return false }
+    if prop_get_kw(pool, props, "ts", "type") is .Some(_) { return false }
+    if prop_get_kw(pool, props, "ts", "predicate-of") is .Some(_) { return false }
+    if prop_get_kw(pool, props, "ts", "opaque") is .Some(_) { return false }
+    true
+}
+
+priv fn make_opaque_type(mut tp: cljs_ts.ts_type.TsPool, brand_name: str, tag_str: str) -> u32 {
+    let clean = cljs_ts.ts_type.ref_base_name(brand_name)
+    tp.opaque("__cljs_$clean", tag_str)
+}
+
+/// Main entry point: compiles any Malli schema form in `idx.pool` into a TypeScript IR `CompileResult`.
+pub fn compile_schema(
+    mut idx: SchemaIndex,
+    mut tp: cljs_ts.ts_type.TsPool,
+    raw_form_id: u32,
+    opts: CompileOpts,
+) -> CompileResult {
+    if raw_form_id == cljs_ts.edn.NO_FORM {
+        return CompileResult.simple(tp.unknown())
+    }
+    let form_id = eval_schema_form(mut idx, raw_form_id, 0)
+    if opts.seen_forms.contains(form_id) {
+        let r = CompileResult.simple(tp.unknown())
+        r.diagnostics.push(SchemaDiag { kind: "recursive-expansion", message: "recursive schema expansion", schema_kw: "" })
+        return r
+    }
+    let next_opts = opts.clone()
+    let _ = next_opts.seen_forms.insert(form_id)
+
+    let nidx = form_id.to_u64()
+    if nidx >= idx.pool.nodes.len() {
+        return CompileResult.simple(tp.unknown())
+    }
+
+    match idx.pool.nodes[nidx].kind {
+        .Nil => return CompileResult.simple(tp.primitive("null"))
+        .Bool { val } => return CompileResult.simple(tp.lit_raw(if val { "true" } else { "false" }))
+        .Keyword { ns, name, .. } => {
+            let kns = ns.clone()
+            let knm = name.clone()
+            let fq = if kns.is_empty() { knm.clone() } else { "$kns/$knm" }
+            if !kns.is_empty() {
+                if is_time_schema(fq) {
+                    return CompileResult.simple(tp.primitive("string"))
+                }
+                return compile_registry_ref(mut idx, mut tp, fq, next_opts)
+            }
+            return compile_primitive_name(mut tp, knm, opts.js_boundary)
+        }
+        .Symbol { ns, name } => {
+            let sname = name.clone()
+            let sns = ns.clone()
+            let fq = if sns.is_empty() { sname.clone() } else { "$sns/$sname" }
+            if idx.var_defs.lookup(fq) is .Some(df) {
+                return compile_schema(mut idx, mut tp, df, next_opts)
+            }
+            return compile_primitive_name(mut tp, sname, opts.js_boundary)
+        }
+        .Regex { .. } => return CompileResult.simple(tp.primitive("string"))
+        .Vector { .. } => {
+            return compile_vector_schema(mut idx, mut tp, form_id, next_opts)
+        }
+        _ => {
+            let r = CompileResult.simple(tp.unknown())
+            r.diagnostics.push(SchemaDiag { kind: "unsupported-schema", message: "unsupported schema form", schema_kw: "" })
+            return r
+        }
+    }
+}
+
+priv fn compile_primitive_name(mut tp: cljs_ts.ts_type.TsPool, name: str, js_boundary: bool) -> CompileResult {
+    if is_number_pred(name) { return CompileResult.simple(tp.primitive("number")) }
+    if is_string_pred(name) { return CompileResult.simple(tp.primitive("string")) }
+    if is_boolean_pred(name) { return CompileResult.simple(tp.primitive("boolean")) }
+    if name == "nil" || name == "nil?" { return CompileResult.simple(tp.primitive("null")) }
+    if name == "true" || name == "true?" { return CompileResult.simple(tp.lit_raw("true")) }
+    if name == "false" || name == "false?" { return CompileResult.simple(tp.lit_raw("false")) }
+    if name == "regexp?" { return CompileResult.simple(tp.primitive("RegExp")) }
+    if name == "inst?" { return CompileResult.simple(tp.primitive("Date")) }
+    if name == "ifn?" || name == "fn?" {
+        let u1 = tp.unknown()
+        let u2 = tp.unknown()
+        let p = cljs_ts.ts_type.FnParam { name: "args", ty: u1, optional: false, rest: true, tuple_rest: false }
+        return CompileResult.simple(tp.func([p], u2, -1i32, cljs_ts.ts_type.NO_TYPE))
+    }
+    if name == "sequential?" || name == "indexed?" || name == "vector" || name == "vector?" ||
+       name == "seq?" || name == "list?" || name == "seq" || name == "array?" {
+        let u = tp.unknown()
+        return CompileResult.simple(tp.array(u, false))
+    }
+    if name == "map?" || name == "object?" || name == "map" || name == "associative?" {
+        let k = tp.primitive("string")
+        let v = tp.unknown()
+        return CompileResult.simple(tp.generic("Record", [k, v], false))
+    }
+    // D-1.1b: NEVER emit `Set<T>`! Sets are `T[]` at JS boundaries and opaque handles otherwise.
+    if name == "set?" || name == "set" {
+        if js_boundary {
+            let u = tp.unknown()
+            return CompileResult.simple(tp.array(u, false))
+        }
+        return CompileResult.simple(make_opaque_type(mut tp, "cljs.core/PersistentSet", "cljs.core/PersistentSet"))
+    }
+    if name == "any" || name == "any?" || name == "some?" || name == "seqable?" || name == "coll?" {
+        let r = CompileResult.simple(tp.unknown())
+        r.diagnostics.push(SchemaDiag { kind: "weak-schema", message: "weak schema: $name", schema_kw: "" })
+        return r
+    }
+    let r = CompileResult.simple(tp.unknown())
+    r.diagnostics.push(SchemaDiag { kind: "unsupported-schema", message: "unknown schema head: $name", schema_kw: "" })
+    r
+}
+
+priv fn container_readonly(opts: CompileOpts) -> bool {
+    opts.readonly && !opts.argument_context
+}
+
+priv fn compile_vector_schema(
+    mut idx: SchemaIndex,
+    mut tp: cljs_ts.ts_type.TsPool,
+    form_id: u32,
+    opts: CompileOpts,
+) -> CompileResult {
+    let (head, props, children) = schema_parts(idx.pool, form_id)
+    if head == cljs_ts.edn.NO_FORM {
+        return CompileResult.simple(tp.unknown())
+    }
+
+    // Effective key transform from properties
+    let sub_opts = opts.clone()
+    sub_opts.key_transform = effective_key_transform(idx.pool, props, opts.key_transform)
+
+    // 1. Explicit `:typescript` or lean `:ts/type` property takes precedence!
+    let ts_prop = prop_get_kw(idx.pool, props, "", "typescript")
+    let ts_type_prop = prop_get_kw(idx.pool, props, "ts", "type")
+    let raw_ts_id = if ts_prop is .Some(v) { v } else if ts_type_prop is .Some(v) { v } else { cljs_ts.edn.NO_FORM }
+    if raw_ts_id != cljs_ts.edn.NO_FORM {
+        if idx.pool.str_val(raw_ts_id) is .Some(ts_str) {
+            let r = CompileResult.simple(tp.raw(ts_str))
+            if ts_str.trim() == "any" {
+                r.diagnostics.push(SchemaDiag { kind: "forbidden-any", message: "replaced explicit any with unknown", schema_kw: "" })
+            }
+            return r
+        }
+        let r = CompileResult.simple(tp.unknown())
+        r.diagnostics.push(SchemaDiag { kind: "invalid-typescript-metadata", message: ":typescript must be a string", schema_kw: "" })
+        return r
+    }
+
+    // 2. Lean target `:ts/opaque` property (`{:ts/opaque true}` or `{:ts/opaque "BrandName"}`)
+    if prop_get_kw(idx.pool, props, "ts", "opaque") is .Some(op_v) {
+        let brand = idx.pool.str_val(op_v) ?? (form_kw_fq(idx.pool, op_v) ?? "OpaqueValue")
+        return CompileResult.simple(make_opaque_type(mut tp, brand, brand))
+    }
+
+    let head_fq = match idx.pool.nodes[head.to_u64()].kind {
+        .Keyword { ns, name, .. } => if ns.is_empty() { name.clone() } else { "$ns/$name" }
+        .Symbol { name, .. } => name.clone()
+        _ => ""
+    }
+
+    // Lean target top-level schema constructors: `:js/array`, `:js/object`, `:js/promise`, `:js/value`, `:ts/opaque`
+    if head_fq == "ts/opaque" {
+        let bname = if children.len() > 0 {
+            idx.pool.str_val(children[0]) ?? (form_kw_fq(idx.pool, children[0]) ?? "OpaqueValue")
+        } else { "OpaqueValue" }
+        return CompileResult.simple(make_opaque_type(mut tp, bname, bname))
+    }
+    if head_fq == "js/array" && children.len() >= 1 {
+        let child_opts = sub_opts.clone()
+        child_opts.js_boundary = true
+        let cr = compile_schema(mut idx, mut tp, children[0], child_opts)
+        let arr_t = tp.array(cr.ty, container_readonly(sub_opts))
+        let r = CompileResult.simple(arr_t)
+        merge_meta(mut r, cr)
+        return r
+    }
+    if head_fq == "js/object" && children.len() >= 1 {
+        let child_opts = sub_opts.clone()
+        child_opts.js_boundary = true
+        return compile_schema(mut idx, mut tp, children[0], child_opts)
+    }
+    if head_fq == "js/promise" && children.len() >= 1 {
+        let child_opts = sub_opts.clone()
+        child_opts.js_boundary = true
+        let cr = compile_schema(mut idx, mut tp, children[0], child_opts)
+        let pt = tp.generic("Promise", [cr.ty], false)
+        let r = CompileResult.simple(pt)
+        merge_meta(mut r, cr)
+        return r
+    }
+    if head_fq == "js/value" && children.len() >= 1 {
+        let child_opts = sub_opts.clone()
+        child_opts.js_boundary = true
+        return compile_schema(mut idx, mut tp, children[0], child_opts)
+    }
+
+    // Qualified keyword head -> registry ref (or time schema)
+    if head_fq.contains("/") {
+        if is_time_schema(head_fq) {
+            return CompileResult.simple(tp.primitive("string"))
+        }
+        return compile_registry_ref(mut idx, mut tp, head_fq, sub_opts)
+    }
+
+    if head_fq == "any" {
+        return compile_any_schema(mut idx, mut tp, props, sub_opts)
+    }
+    if head_fq == "ref" && children.len() >= 1 {
+        if form_kw_fq(idx.pool, children[0]) is .Some(rfq) {
+            return compile_registry_ref(mut idx, mut tp, rfq, sub_opts)
+        }
+        return CompileResult.simple(tp.unknown())
+    }
+    if head_fq == "schema" && children.len() >= 1 {
+        let reg_opts = merge_local_registry(idx.pool, props, sub_opts)
+        let cr = compile_schema(mut idx, mut tp, children[children.len() - 1], reg_opts)
+        // Retain local registry definitions
+        let lkeys = reg_opts.local_registry.keys_view()
+        for i in 0..lkeys.len() {
+            let k = lkeys[i].clone()
+            if !sub_opts.local_registry.contains(k) {
+                if reg_opts.local_registry.lookup(k) is .Some(v) {
+                    cr.local_defs.insert(k, v)
+                }
+            }
+        }
+        return cr
+    }
+    if head_fq == "=" && children.len() >= 1 {
+        if compile_literal(idx.pool, mut tp, children[0]) is .Some(lt) {
+            return CompileResult.simple(lt)
+        }
+        let r = CompileResult.simple(tp.unknown())
+        r.diagnostics.push(SchemaDiag { kind: "unsupported-literal", message: "unsupported literal in :=", schema_kw: "" })
+        return r
+    }
+    if head_fq == "enum" {
+        let members: Vec<u32> = []
+        let r = CompileResult.simple(cljs_ts.ts_type.NO_TYPE)
+        for i in 0..children.len() {
+            if compile_literal(idx.pool, mut tp, children[i]) is .Some(lt) {
+                members.push(lt)
+            } else {
+                members.push(tp.unknown())
+                r.diagnostics.push(SchemaDiag { kind: "unsupported-literal", message: "unsupported literal in :enum", schema_kw: "" })
+            }
+        }
+        r.ty = tp.union(members)
+        return r
+    }
+    if head_fq == "maybe" && children.len() >= 1 {
+        let cr = compile_schema(mut idx, mut tp, children[0], sub_opts)
+        let members: Vec<u32> = [cr.ty]
+        if sub_opts.argument_context {
+            members.push(tp.primitive("undefined"))
+        }
+        members.push(tp.primitive("null"))
+        let ut = tp.union(members)
+        let r = CompileResult.simple(ut)
+        merge_meta(mut r, cr)
+        return r
+    }
+    if head_fq == "?" && children.len() >= 1 {
+        let cr = compile_schema(mut idx, mut tp, children[0], sub_opts)
+        let u_t = tp.primitive("undefined")
+        let ut = tp.union([cr.ty, u_t])
+        let r = CompileResult.simple(ut)
+        merge_meta(mut r, cr)
+        return r
+    }
+    if head_fq == "or" {
+        let members: Vec<u32> = []
+        let r = CompileResult.simple(cljs_ts.ts_type.NO_TYPE)
+        for i in 0..children.len() {
+            let cr = compile_schema(mut idx, mut tp, children[i], sub_opts)
+            members.push(cr.ty)
+            merge_meta(mut r, cr)
+        }
+        r.ty = tp.union(members)
+        return r
+    }
+    if head_fq == "orn" {
+        let members: Vec<u32> = []
+        let r = CompileResult.simple(cljs_ts.ts_type.NO_TYPE)
+        for i in 0..children.len() {
+            let entry = form_vec_items(idx.pool, children[i])
+            if entry.len() >= 2 {
+                let cr = compile_schema(mut idx, mut tp, entry[entry.len() - 1], sub_opts)
+                members.push(cr.ty)
+                merge_meta(mut r, cr)
+            }
+        }
+        r.ty = tp.union(members)
+        return r
+    }
+    if head_fq == "and" || head_fq == "merge" {
+        return compile_and_or_merge(mut idx, mut tp, children, head_fq == "merge", sub_opts)
+    }
+    if head_fq == "multi" {
+        return compile_multi_schema(mut idx, mut tp, props, children, sub_opts)
+    }
+    if head_fq == "map" {
+        return compile_map_schema(mut idx, mut tp, props, children, sub_opts)
+    }
+    if head_fq == "map-of" && children.len() >= 2 {
+        return compile_map_of_schema(mut idx, mut tp, children[0], children[1], sub_opts)
+    }
+    if head_fq == "vector" || head_fq == "sequential" {
+        if children.len() == 0 {
+            let u = tp.unknown()
+            return CompileResult.simple(tp.array(u, container_readonly(sub_opts)))
+        }
+        let cr = compile_schema(mut idx, mut tp, children[0], sub_opts)
+        let min_c = extract_min_prop(idx.pool, props, 0)
+        let ty = make_repeated_type(mut tp, cr.ty, min_c, container_readonly(sub_opts))
+        let r = CompileResult.simple(ty)
+        merge_meta(mut r, cr)
+        return r
+    }
+    // D-1.1b: `:set` is NEVER `Set<T>`! At JS boundaries -> `T[]`, elsewhere -> opaque handle!
+    if head_fq == "set" {
+        if children.len() == 0 {
+            let u = tp.unknown()
+            let t = if sub_opts.js_boundary {
+                tp.array(u, container_readonly(sub_opts))
+            } else {
+                make_opaque_type(mut tp, "cljs.core/PersistentSet", "cljs.core/PersistentSet")
+            }
+            return CompileResult.simple(t)
+        }
+        let cr = compile_schema(mut idx, mut tp, children[0], sub_opts)
+        let ty = if sub_opts.js_boundary {
+            tp.array(cr.ty, container_readonly(sub_opts))
+        } else {
+            make_opaque_type(mut tp, "cljs.core/PersistentSet", "cljs.core/PersistentSet")
+        }
+        let r = CompileResult.simple(ty)
+        merge_meta(mut r, cr)
+        return r
+    }
+    if head_fq == "tuple" {
+        let items: Vec<cljs_ts.ts_type.TupleItem> = []
+        let r = CompileResult.simple(cljs_ts.ts_type.NO_TYPE)
+        for i in 0..children.len() {
+            let cr = compile_schema(mut idx, mut tp, children[i], sub_opts)
+            items.push(cljs_ts.ts_type.TupleItem { name: "", ty: cr.ty, optional: false })
+            merge_meta(mut r, cr)
+        }
+        r.ty = tp.tuple(move items, cljs_ts.ts_type.NO_TYPE, container_readonly(sub_opts))
+        return r
+    }
+    if head_fq == "cat" || head_fq == "catn" || head_fq == "alt" || head_fq == "altn" {
+        return compile_seqex_as_type(mut idx, mut tp, form_id, sub_opts)
+    }
+    if head_fq == "*" || head_fq == "+" || head_fq == "repeat" {
+        if children.len() == 0 {
+            let u = tp.unknown()
+            return CompileResult.simple(tp.array(u, container_readonly(sub_opts)))
+        }
+        if is_seqex_form(idx, children[0], sub_opts) {
+            let r = compile_seqex_as_type(mut idx, mut tp, form_id, sub_opts)
+            r.diagnostics.push(SchemaDiag { kind: "composite-sequence-repetition", message: "composite sequence repetition widened to array", schema_kw: "" })
+            return r
+        }
+        let default_min: u64 = if head_fq == "+" { 1 } else { 0 }
+        let min_c = extract_min_prop(idx.pool, props, default_min)
+        let cr = compile_schema(mut idx, mut tp, children[0], sub_opts)
+        let ty = make_repeated_type(mut tp, cr.ty, min_c, container_readonly(sub_opts))
+        let r = CompileResult.simple(ty)
+        merge_meta(mut r, cr)
+        return r
+    }
+    if head_fq == "=>" && children.len() >= 2 {
+        return compile_fn_schema(mut idx, mut tp, children[0], children[1], sub_opts)
+    }
+    if head_fq == "function" {
+        let members: Vec<u32> = []
+        let r = CompileResult.simple(cljs_ts.ts_type.NO_TYPE)
+        for i in 0..children.len() {
+            let cr = compile_schema(mut idx, mut tp, children[i], sub_opts)
+            members.push(cr.ty)
+            merge_meta(mut r, cr)
+        }
+        r.ty = tp.intersection(members)
+        return r
+    }
+    if head_fq == "fn" {
+        if prop_get_kw(idx.pool, props, "ts", "predicate-of") is .Some(pv) {
+            let (_, target_s) = parse_predicate_of(idx.pool, pv)
+            if target_s != cljs_ts.edn.NO_FORM {
+                let tr = compile_schema(mut idx, mut tp, target_s, sub_opts)
+                let u1 = tp.unknown()
+                let u2 = tp.unknown()
+                let p = cljs_ts.ts_type.FnParam { name: "value", ty: u1, optional: false, rest: false, tuple_rest: false }
+                let ft = tp.func([p], u2, 0i32, tr.ty)
+                let r = CompileResult.simple(ft)
+                merge_meta(mut r, tr)
+                return r
+            }
+        }
+        let r = CompileResult.simple(tp.unknown())
+        r.diagnostics.push(SchemaDiag { kind: "predicate-schema", message: "untyped :fn predicate", schema_kw: "" })
+        return r
+    }
+    // Primitive head in vector form (e.g. `[:string {:min 1}]`, `[:int {:min 0}]`, `[:re #"..."]`)
+    compile_primitive_name(mut tp, head_fq, opts.js_boundary)
+}
+
+priv fn extract_min_prop(pool: cljs_ts.edn.FormPool, props_id: u32, default_min: u64) -> u64 {
+    if prop_get_kw(pool, props_id, "", "min") is .Some(mv) {
+        let nidx = mv.to_u64()
+        if nidx < pool.nodes.len() {
+            match pool.nodes[nidx].kind {
+                .Int { raw } => return std.num.parse_u64(raw) catch {
+                    Malformed { .. } => default_min
+                    std.Overflow { .. } => default_min
+                }
+                _ => ()
+            }
+        }
+    }
+    default_min
+}
+
+priv fn make_repeated_type(mut tp: cljs_ts.ts_type.TsPool, elem_ty: u32, min_c: u64, ro: bool) -> u32 {
+    if min_c == 0 {
+        return tp.array(elem_ty, ro)
+    }
+    let items: Vec<cljs_ts.ts_type.TupleItem> = Vec.with_capacity<cljs_ts.ts_type.TupleItem>(min_c)
+    for _ in 0..min_c {
+        items.push(cljs_ts.ts_type.TupleItem { name: "", ty: elem_ty, optional: false })
+    }
+    tp.tuple(move items, elem_ty, ro)
+}
+
+priv fn compile_any_schema(
+    mut idx: SchemaIndex,
+    mut tp: cljs_ts.ts_type.TsPool,
+    props: u32,
+    opts: CompileOpts,
+) -> CompileResult {
+    // Existing annotations: :ts/array-of, :ts/object-of, :ts/ref, :ts/promise-of, :ts/instance-of
+    // Lean annotations:     :js/array, :js/object, :js/promise, :js/value
+    if prop_get_kw(idx.pool, props, "ts", "array-of") is .Some(arr_s) {
+        let child_opts = opts.clone()
+        child_opts.js_boundary = true
+        let cr = compile_schema(mut idx, mut tp, arr_s, child_opts)
+        let r = CompileResult.simple(tp.array(cr.ty, container_readonly(opts)))
+        merge_meta(mut r, cr)
+        return r
+    }
+    if prop_get_kw(idx.pool, props, "js", "array") is .Some(arr_s) {
+        let child_opts = opts.clone()
+        child_opts.js_boundary = true
+        let cr = compile_schema(mut idx, mut tp, arr_s, child_opts)
+        let r = CompileResult.simple(tp.array(cr.ty, container_readonly(opts)))
+        merge_meta(mut r, cr)
+        return r
+    }
+    if prop_get_kw(idx.pool, props, "ts", "object-of") is .Some(obj_s) {
+        let child_opts = opts.clone()
+        child_opts.js_boundary = true
+        return compile_schema(mut idx, mut tp, obj_s, child_opts)
+    }
+    if prop_get_kw(idx.pool, props, "js", "object") is .Some(obj_s) {
+        let child_opts = opts.clone()
+        child_opts.js_boundary = true
+        return compile_schema(mut idx, mut tp, obj_s, child_opts)
+    }
+    if prop_get_kw(idx.pool, props, "js", "value") is .Some(val_s) {
+        let child_opts = opts.clone()
+        child_opts.js_boundary = true
+        return compile_schema(mut idx, mut tp, val_s, child_opts)
+    }
+    if prop_get_kw(idx.pool, props, "ts", "ref") is .Some(ref_s) {
+        if form_kw_fq(idx.pool, ref_s) is .Some(rfq) {
+            return compile_registry_ref(mut idx, mut tp, rfq, opts)
+        }
+        return compile_schema(mut idx, mut tp, ref_s, opts)
+    }
+    if prop_get_kw(idx.pool, props, "ts", "promise-of") is .Some(p_s) {
+        let cr = compile_schema(mut idx, mut tp, p_s, opts)
+        let r = CompileResult.simple(tp.generic("Promise", [cr.ty], false))
+        merge_meta(mut r, cr)
+        return r
+    }
+    if prop_get_kw(idx.pool, props, "js", "promise") is .Some(p_s) {
+        let cr = compile_schema(mut idx, mut tp, p_s, opts)
+        let r = CompileResult.simple(tp.generic("Promise", [cr.ty], false))
+        merge_meta(mut r, cr)
+        return r
+    }
+    if prop_get_kw(idx.pool, props, "ts", "instance-of") is .Some(inst_v) {
+        let nm = idx.pool.str_val(inst_v) ?? ""
+        if nm == "Array" {
+            let u = tp.unknown()
+            return CompileResult.simple(tp.array(u, false))
+        }
+        if nm == "Object" {
+            let k = tp.primitive("string")
+            let v = tp.unknown()
+            return CompileResult.simple(tp.generic("Record", [k, v], false))
+        }
+        if !nm.is_empty() {
+            return CompileResult.simple(tp.raw(nm))
+        }
+    }
+    let r = CompileResult.simple(tp.unknown())
+    r.diagnostics.push(SchemaDiag { kind: "weak-schema", message: ":any without TS metadata", schema_kw: "" })
+    r
+}
+
+priv fn compile_map_schema(
+    mut idx: SchemaIndex,
+    mut tp: cljs_ts.ts_type.TsPool,
+    props: u32,
+    children: Vec<u32>,
+    opts: CompileOpts,
+) -> CompileResult {
+    let closed = if prop_get_kw(idx.pool, props, "", "closed") is .Some(cv) {
+        match idx.pool.nodes[cv.to_u64()].kind {
+            .Bool { val } => val
+            _ => false
+        }
+    } else { false }
+
+    let r = CompileResult.simple(cljs_ts.ts_type.NO_TYPE)
+    let key_order: Vec<str> = []
+    let key_types: Map<str, Vec<u32>> = Map.new()
+    let key_opt: Map<str, bool> = Map.new()
+    let key_counts: Map<str, u64> = Map.new()
+
+    // When crossing a `clj->js` boundary with no `:keyword-fn`, check whether stripping keyword
+    // namespaces would cause any collision in this map. Only strip when provably collision-free!
+    let strip_kw_ns = false
+    if opts.clj_to_js_keys && opts.key_transform.is_empty() {
+        let seen_short: Set<str> = Set.new()
+        let collision = false
+        for i in 0..children.len() {
+            let entry = form_vec_items(idx.pool, children[i])
+            if entry.len() < 2 { continue }
+            let short_k = match idx.pool.nodes[entry[0].to_u64()].kind {
+                .Keyword { name, .. } => name.clone()
+                .Str { val } => val.clone()
+                _ => transform_map_key(idx.pool, entry[0], "")
+            }
+            if seen_short.contains(short_k) { collision = true }
+            let _ = seen_short.insert(short_k)
+        }
+        if !collision { strip_kw_ns = true }
+    }
+
+    for i in 0..children.len() {
+        let entry = form_vec_items(idx.pool, children[i])
+        if entry.len() < 2 { continue }
+        let k_id = entry[0]
+        let is_opt = if entry.len() >= 3 && form_is_map(idx.pool, entry[1]) {
+            if prop_get_kw(idx.pool, entry[1], "", "optional") is .Some(ov) {
+                match idx.pool.nodes[ov.to_u64()].kind {
+                    .Bool { val } => val
+                    _ => false
+                }
+            } else { false }
+        } else { false }
+        let val_s = if entry.len() >= 3 && form_is_map(idx.pool, entry[1]) { entry[2] } else { entry[1] }
+        let vr = compile_schema(mut idx, mut tp, val_s, opts)
+        merge_meta(mut r, vr)
+
+        let final_key = if strip_kw_ns {
+            match idx.pool.nodes[k_id.to_u64()].kind {
+                .Keyword { name, .. } => name.clone()
+                _ => transform_map_key(idx.pool, k_id, opts.key_transform)
+            }
+        } else {
+            transform_map_key(idx.pool, k_id, opts.key_transform)
+        }
+        match key_types.lookup(final_key) {
+            .None => {
+                key_order.push(final_key.clone())
+                key_types.insert(final_key.clone(), [vr.ty])
+                key_opt.insert(final_key.clone(), is_opt)
+                key_counts.insert(final_key.clone(), 1)
+            }
+            .Some(prev_ts) => {
+                prev_ts.push(vr.ty)
+                key_types.insert(final_key.clone(), move prev_ts)
+                let prev_opt = key_opt.lookup(final_key) ?? false
+                key_opt.insert(final_key.clone(), prev_opt && is_opt)
+                let prev_c = key_counts.lookup(final_key) ?? 1
+                key_counts.insert(final_key.clone(), prev_c + 1)
+            }
+        }
+    }
+
+    let prop_nodes: Vec<cljs_ts.ts_type.ObjProp> = Vec.with_capacity<cljs_ts.ts_type.ObjProp>(key_order.len())
+    for i in 0..key_order.len() {
+        let fk = key_order[i]
+        let ts = key_types.lookup(fk) ?? []
+        let opt = key_opt.lookup(fk) ?? false
+        let cnt = key_counts.lookup(fk) ?? 1
+        if cnt > 1 {
+            r.diagnostics.push(SchemaDiag { kind: "map-key-collision", message: "map key collision on '$fk'", schema_kw: "" })
+        }
+        let merged_ty = tp.union(ts)
+        prop_nodes.push(cljs_ts.ts_type.ObjProp {
+            name: cljs_ts.ts_type.format_prop_name(fk)
+            ty: merged_ty
+            optional: opt
+        })
+    }
+
+    let (ik, iv) = if closed {
+        (cljs_ts.ts_type.NO_TYPE, cljs_ts.ts_type.NO_TYPE)
+    } else {
+        (tp.primitive("string"), tp.unknown())
+    }
+    r.ty = tp.object(move prop_nodes, ik, iv, container_readonly(opts))
+    r
+}
+
+priv fn collect_finite_keys(mut idx: SchemaIndex, mut tp: cljs_ts.ts_type.TsPool, key_s: u32, opts: CompileOpts, depth: u32) -> Option<Vec<u32>> {
+    if depth > 12u32 { return .None }
+    let ef = eval_schema_form(mut idx, key_s, 0)
+    let nidx = ef.to_u64()
+    if nidx >= idx.pool.nodes.len() { return .None }
+    match idx.pool.nodes[nidx].kind {
+        .Keyword { ns, name, .. } => {
+            if !ns.is_empty() {
+                if resolve_schema_kw(idx, "$ns/$name", opts) is .Some(rs) {
+                    return collect_finite_keys(mut idx, mut tp, rs, opts, depth + 1)
+                }
+            }
+            .None
+        }
+        .Vector { .. } => {
+            let (head, props, children) = schema_parts(idx.pool, ef)
+            let hfq = form_kw_fq(idx.pool, head) ?? ""
+            if hfq == "ref" && children.len() >= 1 {
+                if form_kw_fq(idx.pool, children[0]) is .Some(rfq) {
+                    if resolve_schema_kw(idx, rfq, opts) is .Some(rs) {
+                        return collect_finite_keys(mut idx, mut tp, rs, opts, depth + 1)
+                    }
+                }
+                return .None
+            }
+            if hfq == "schema" && children.len() >= 1 {
+                let sub_opts = merge_local_registry(idx.pool, props, opts)
+                return collect_finite_keys(mut idx, mut tp, children[children.len() - 1], sub_opts, depth + 1)
+            }
+            if hfq == "enum" {
+                let out: Vec<u32> = []
+                for i in 0..children.len() {
+                    let .Some(lt) = compile_literal(idx.pool, mut tp, children[i]) else { return .None }
+                    // null is not a valid JS property key
+                    match idx.pool.nodes[children[i].to_u64()].kind {
+                        .Nil => return .None
+                        _ => out.push(lt)
+                    }
+                }
+                return .Some(out)
+            }
+            if hfq == "=" && children.len() >= 1 {
+                let .Some(lt) = compile_literal(idx.pool, mut tp, children[0]) else { return .None }
+                match idx.pool.nodes[children[0].to_u64()].kind {
+                    .Nil => return .None
+                    _ => return .Some([lt])
+                }
+            }
+            if hfq == "or" {
+                let out: Vec<u32> = []
+                for i in 0..children.len() {
+                    let .Some(sub) = collect_finite_keys(mut idx, mut tp, children[i], opts, depth + 1) else { return .None }
+                    for j in 0..sub.len() { out.push(sub[j]) }
+                }
+                return .Some(out)
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn compile_map_of_schema(
+    mut idx: SchemaIndex,
+    mut tp: cljs_ts.ts_type.TsPool,
+    key_s: u32,
+    val_s: u32,
+    opts: CompileOpts,
+) -> CompileResult {
+    let vr = compile_schema(mut idx, mut tp, val_s, opts)
+    let r = CompileResult.simple(cljs_ts.ts_type.NO_TYPE)
+    merge_meta(mut r, vr)
+
+    if collect_finite_keys(mut idx, mut tp, key_s, opts, 0) is .Some(lits) {
+        let kt = tp.union(lits)
+        let rec = tp.generic("Record", [kt, vr.ty], false)
+        r.ty = tp.generic("Partial", [rec], container_readonly(opts))
+        return r
+    }
+    let kr = compile_schema(mut idx, mut tp, key_s, opts)
+    let k_is_num = resolves_to_number_key(mut idx, mut tp, kr.ty, opts, 0)
+    let kt = if k_is_num { tp.primitive("number") } else { tp.primitive("string") }
+    r.ty = tp.generic("Record", [kt, vr.ty], container_readonly(opts))
+    r
+}
+
+priv fn resolves_to_number_key(
+    mut idx: SchemaIndex,
+    mut tp: cljs_ts.ts_type.TsPool,
+    ty: u32,
+    opts: CompileOpts,
+    depth: u32,
+) -> bool {
+    if depth > 8u32 || ty.to_u64() >= tp.nodes.len() { return false }
+    match tp.nodes[ty.to_u64()] {
+        .Primitive { name } => name == "number"
+        .Ref { schema_kw, .. } => {
+            let kw = schema_kw.clone()
+            if resolve_schema_kw(idx, kw, opts) is .Some(rs) {
+                let cr = compile_schema(mut idx, mut tp, rs, opts)
+                return resolves_to_number_key(mut idx, mut tp, cr.ty, opts, depth + 1)
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn collect_schema_map_keys(mut idx: SchemaIndex, form_id: u32, opts: CompileOpts, depth: u32, mut out: Set<str>) {
+    if form_id == cljs_ts.edn.NO_FORM || depth > 8u32 { return }
+    let ef = eval_schema_form(mut idx, form_id, 0)
+    let nidx = ef.to_u64()
+    if nidx >= idx.pool.nodes.len() { return }
+    match idx.pool.nodes[nidx].kind {
+        .Keyword { ns, name, .. } => {
+            if !ns.is_empty() {
+                if resolve_schema_kw(idx, "$ns/$name", opts) is .Some(rs) {
+                    collect_schema_map_keys(mut idx, rs, opts, depth + 1, mut out)
+                }
+            }
+        }
+        .Vector { .. } => {
+            let (head, props, children) = schema_parts(idx.pool, ef)
+            let hfq = form_kw_fq(idx.pool, head) ?? ""
+            if hfq == "map" {
+                for i in 0..children.len() {
+                    let entry = form_vec_items(idx.pool, children[i])
+                    if entry.len() >= 2 {
+                        let fk = transform_map_key(idx.pool, entry[0], opts.key_transform)
+                        let _ = out.insert(fk)
+                    }
+                }
+            } else if hfq == "ref" && children.len() >= 1 {
+                if form_kw_fq(idx.pool, children[0]) is .Some(rfq) {
+                    if resolve_schema_kw(idx, rfq, opts) is .Some(rs) {
+                        collect_schema_map_keys(mut idx, rs, opts, depth + 1, mut out)
+                    }
+                }
+            } else if hfq == "schema" && children.len() >= 1 {
+                let sub = merge_local_registry(idx.pool, props, opts)
+                collect_schema_map_keys(mut idx, children[children.len() - 1], sub, depth + 1, mut out)
+            } else if hfq == "merge" || hfq == "and" {
+                for i in 0..children.len() {
+                    collect_schema_map_keys(mut idx, children[i], opts, depth + 1, mut out)
+                }
+            }
+        }
+        _ => ()
+    }
+}
+
+/// Compiles `:and` / `:merge`, filtering out unrepresentable `:fn` predicates and applying
+/// D-1.3a tuple-guard specialization (including specializing `:ref` tuple branches!).
+/// For `[:merge A B]`, preserves intersection semantics while emitting `Omit<A, K> & B`
+/// when `B` overrides keys declared in `A` (preventing incompatible literal intersections from collapsing to `never`).
+priv fn compile_and_or_merge(
+    mut idx: SchemaIndex,
+    mut tp: cljs_ts.ts_type.TsPool,
+    children: Vec<u32>,
+    is_merge: bool,
+    opts: CompileOpts,
+) -> CompileResult {
+    let structural: Vec<u32> = []
+    for i in 0..children.len() {
+        let ef = eval_schema_form(mut idx, children[i], 0)
+        if !is_unrepresentable_fn_form(idx.pool, ef) {
+            structural.push(ef)
+        }
+    }
+    if structural.len() == 0 {
+        return CompileResult.simple(tp.unknown())
+    }
+    let results: Vec<CompileResult> = Vec.with_capacity<CompileResult>(structural.len())
+    for i in 0..structural.len() {
+        results.push(compile_schema(mut idx, mut tp, structural[i], opts))
+    }
+    let out = CompileResult.simple(cljs_ts.ts_type.NO_TYPE)
+    let types: Vec<u32> = Vec.with_capacity<u32>(results.len())
+    let multi_found: Option<MultiInfo> = .None
+    for i in 0..results.len() {
+        types.push(results[i].ty)
+        if multi_found.is_none() && results[i].multi_info.is_some() {
+            multi_found = results[i].multi_info.clone()
+        }
+        merge_meta(mut out, results[i])
+    }
+
+    // D-1.3a: Tuple guard specialization (`[:and [:cat [:= :+] opts [:+ :any]] [:multi ...]]`)
+    if types.len() == 2 {
+        if try_specialize_tuple_guard(mut idx, mut tp, types[0], types[1], opts, mut out) is .Some(spec_ty) {
+            out.ty = spec_ty
+            return out
+        }
+    }
+
+    // For `[:merge A B ...]`, wrap earlier schemas in `Omit<A, ...>` for any keys overridden by later schemas!
+    if is_merge && structural.len() >= 2 {
+        let member_keys: Vec<Set<str>> = Vec.with_capacity<Set<str>>(structural.len())
+        for i in 0..structural.len() {
+            let ks: Set<str> = Set.new()
+            collect_schema_map_keys(mut idx, structural[i], opts, 0, mut ks)
+            member_keys.push(move ks)
+        }
+        for i in 0..structural.len() {
+            let later_keys: Set<str> = Set.new()
+            for j in (i + 1)..structural.len() {
+                let jv = member_keys[j].items_view()
+                for k in 0..jv.len() { let _ = later_keys.insert(jv[k].clone()) }
+            }
+            let overlap: Vec<str> = []
+            let iv = member_keys[i].items_view()
+            for k in 0..iv.len() {
+                if later_keys.contains(iv[k]) { overlap.push(iv[k].clone()) }
+            }
+            if overlap.len() > 0 && !tp.is_unknown(types[i]) {
+                overlap.sort()
+                let omit_lits: Vec<u32> = Vec.with_capacity<u32>(overlap.len())
+                for k in 0..overlap.len() { omit_lits.push(tp.lit_str(overlap[k])) }
+                let omit_union = tp.union(omit_lits)
+                types[i] = tp.generic("Omit", [types[i], omit_union], false)
+            }
+        }
+    }
+
+    // Filter out unknown / unknown[] when stronger structural members exist
+    let known: Vec<u32> = []
+    let had_unknown_arr = false
+    for i in 0..types.len() {
+        let t = types[i]
+        if tp.is_unknown(t) { continue }
+        if tp.is_unknown_array(t) {
+            had_unknown_arr = true
+            continue
+        }
+        known.push(t)
+    }
+    if known.len() > 0 {
+        out.ty = tp.intersection(known)
+    } else if had_unknown_arr {
+        let u = tp.unknown()
+        out.ty = tp.array(u, false)
+    } else {
+        out.ty = tp.unknown()
+    }
+    // Preserve multi_info only when result is union or intersection containing union
+    if multi_found is .Some(mi) {
+        let ok = match tp.nodes[out.ty.to_u64()] {
+            .Union { .. } => true
+            .Intersection { members } => {
+                let has_u = false
+                for k in 0..members.len() {
+                    if tp.nodes[members[k].to_u64()] is .Union { .. } { has_u = true }
+                }
+                has_u
+            }
+            _ => false
+        }
+        if ok { out.multi_info = .Some(mi) }
+    }
+    out
+}
+
+priv fn literal_subsumes(tp: cljs_ts.ts_type.TsPool, general: u32, lit: u32) -> bool {
+    let gidx = general.to_u64()
+    let lidx = lit.to_u64()
+    if gidx >= tp.nodes.len() || lidx >= tp.nodes.len() { return false }
+    let ltext = match tp.nodes[lidx] {
+        .Literal { text } => text.clone()
+        _ => return false
+    }
+    match tp.nodes[gidx] {
+        .Literal { text } => text == ltext
+        .Primitive { name } => {
+            if name == "string" { ltext.starts_with("\"") }
+            else if name == "boolean" { ltext == "true" || ltext == "false" }
+            else if name == "number" { !ltext.starts_with("\"") && ltext != "true" && ltext != "false" && ltext != "null" }
+            else { false }
+        }
+        .Union { members } => {
+            for i in 0..members.len() {
+                if literal_subsumes(tp, members[i], lit) { return true }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+/// D-1.3a: Specializes tuple branches (INCLUDING `:ref` branches!) so index 0 carries the literal
+/// discriminant (e.g. `"+"` / `"-"`) instead of keeping an unspecialized `string` ref that breaks narrowing!
+priv fn try_specialize_tuple_guard(
+    mut idx: SchemaIndex,
+    mut tp: cljs_ts.ts_type.TsPool,
+    guard_ty: u32,
+    target_ty: u32,
+    opts: CompileOpts,
+    mut out: CompileResult,
+) -> Option<u32> {
+    let gidx = guard_ty.to_u64()
+    if gidx >= tp.nodes.len() { return .None }
+    let (guard_items, guard_rest) = match tp.nodes[gidx] {
+        .Tuple { items, rest, .. } => (items.clone(), rest)
+        _ => return .None
+    }
+    if guard_items.len() < 2 { return .None }
+    let tag_ty = guard_items[0].ty
+    if !(tp.nodes[tag_ty.to_u64()] is .Literal { .. }) { return .None }
+    if guard_rest != cljs_ts.ts_type.NO_TYPE && !tp.is_unknown(guard_rest) { return .None }
+
+    let min_items = guard_items.len()
+    let tidx = target_ty.to_u64()
+    let branches: Vec<u32> = match tp.nodes[tidx] {
+        .Union { members } => members.clone()
+        _ => [target_ty]
+    }
+    let specialized: Vec<u32> = Vec.with_capacity<u32>(branches.len())
+    for i in 0..branches.len() {
+        let br = branches[i]
+        let .Some(spec_br) = specialize_single_tuple_branch(mut idx, mut tp, br, tag_ty, min_items, opts, mut out) else {
+            return .None
+        }
+        specialized.push(spec_br)
+    }
+    .Some(tp.union(specialized))
+}
+
+priv fn specialize_single_tuple_branch(
+    mut idx: SchemaIndex,
+    mut tp: cljs_ts.ts_type.TsPool,
+    branch_ty: u32,
+    tag_ty: u32,
+    min_items: u64,
+    opts: CompileOpts,
+    mut out: CompileResult,
+) -> Option<u32> {
+    let bidx = branch_ty.to_u64()
+    if bidx >= tp.nodes.len() { return .None }
+    let (tuple_ty, is_ref) = match tp.nodes[bidx] {
+        .Tuple { .. } => (branch_ty, false)
+        .Ref { schema_kw, .. } => {
+            let kw = schema_kw.clone()
+            let .Some(resolved) = resolve_schema_kw(idx, kw, opts) else { return .None }
+            let cr = compile_schema(mut idx, mut tp, resolved, opts)
+            if !(tp.nodes[cr.ty.to_u64()] is .Tuple { .. }) { return .None }
+            merge_meta(mut out, cr)
+            (cr.ty, true)
+        }
+        _ => return .None
+    }
+    let (items, rest, ro) = match tp.nodes[tuple_ty.to_u64()] {
+        .Tuple { items, rest, readonly } => (items.clone(), rest, readonly)
+        _ => return .None
+    }
+    if items.len() == 0 { return .None }
+    let first_ty = items[0].ty
+    if !literal_subsumes(tp, first_ty, tag_ty) { return .None }
+    if items.len() < min_items && rest == cljs_ts.ts_type.NO_TYPE { return .None }
+
+    // If this was a :ref whose first item ALREADY equals tag_ty and has enough items, keep the clean :ref!
+    let already_exact = cljs_ts.ts_type.type_key(tp, first_ty) == cljs_ts.ts_type.type_key(tp, tag_ty) && items.len() >= min_items
+    if is_ref && already_exact {
+        return .Some(branch_ty)
+    }
+
+    // Otherwise specialize index 0 to `tag_ty` and pad up to `min_items`!
+    let new_items: Vec<cljs_ts.ts_type.TupleItem> = Vec.with_capacity<cljs_ts.ts_type.TupleItem>(if items.len() > min_items { items.len() } else { min_items })
+    new_items.push(cljs_ts.ts_type.TupleItem { name: items[0].name.clone(), ty: tag_ty, optional: items[0].optional })
+    for k in 1..items.len() {
+        new_items.push(items[k].clone())
+    }
+    if new_items.len() < min_items {
+        for _ in new_items.len()..min_items {
+            new_items.push(cljs_ts.ts_type.TupleItem { name: "", ty: rest, optional: false })
+        }
+    }
+    .Some(tp.tuple(move new_items, rest, ro))
+}
+
+priv fn compile_multi_schema(
+    mut idx: SchemaIndex,
+    mut tp: cljs_ts.ts_type.TsPool,
+    props: u32,
+    children: Vec<u32>,
+    opts: CompileOpts,
+) -> CompileResult {
+    let dispatch_key: u32 = if prop_get_kw(idx.pool, props, "ts", "dispatch-key") is .Some(dk) {
+        dk
+    } else if prop_get_kw(idx.pool, props, "", "dispatch") is .Some(d) {
+        match idx.pool.nodes[d.to_u64()].kind {
+            .Keyword { .. } => d
+            _ => cljs_ts.edn.NO_FORM
+        }
+    } else {
+        cljs_ts.edn.NO_FORM
+    }
+
+    let out = CompileResult.simple(cljs_ts.ts_type.NO_TYPE)
+    let branch_types: Vec<u32> = Vec.with_capacity<u32>(children.len())
+    let multi_branches: Vec<MultiBranch> = []
+    let all_literal = true
+    let span = cljs_ts.span.Span.empty()
+
+    for i in 0..children.len() {
+        let entry = form_vec_items(idx.pool, children[i])
+        if entry.len() < 2 { continue }
+        let dval = entry[0]
+        let bschema = entry[entry.len() - 1]
+        let dval_fq = form_kw_fq(idx.pool, dval) ?? ""
+        let is_default = dval_fq == "malli.core/default" || dval_fq == "mc/default"
+
+        let br = compile_schema(mut idx, mut tp, bschema, opts)
+        merge_meta(mut out, br)
+
+        let lit_opt: Option<u32> = if is_default { .None } else { compile_literal(idx.pool, mut tp, dval) }
+        if !is_default && lit_opt.is_none() { all_literal = false }
+
+        if dispatch_key != cljs_ts.edn.NO_FORM && !is_default {
+            if lit_opt is .Some(lit_ty) {
+                let dkey_str = transform_map_key(idx.pool, dispatch_key, opts.key_transform)
+                let final_br_ty = inject_discriminant(mut tp, br.ty, dkey_str, lit_ty)
+                branch_types.push(final_br_ty)
+                let raw_v = match idx.pool.nodes[dval.to_u64()].kind {
+                    .Keyword { name, .. } => name.clone()
+                    .Str { val } => val.clone()
+                    .Int { raw } => raw.clone()
+                    _ => ""
+                }
+                let lit_s = match tp.nodes[lit_ty.to_u64()] {
+                    .Literal { text } => text.clone()
+                    _ => ""
+                }
+                multi_branches.push(MultiBranch { value_raw: raw_v, value_lit: lit_s, is_literal: true })
+                continue
+            }
+        }
+        branch_types.push(br.ty)
+    }
+
+    out.ty = tp.union(branch_types)
+    if dispatch_key != cljs_ts.edn.NO_FORM && all_literal && multi_branches.len() >= 2 {
+        let dk_str = transform_map_key(idx.pool, dispatch_key, opts.key_transform)
+        out.multi_info = .Some(MultiInfo { key_str: dk_str, branches: move multi_branches })
+    }
+    let _ = span
+    out
+}
+
+priv fn inject_discriminant(mut tp: cljs_ts.ts_type.TsPool, br_ty: u32, key_str: str, lit_ty: u32) -> u32 {
+    let prop_name = cljs_ts.ts_type.format_prop_name(key_str)
+    let bidx = br_ty.to_u64()
+    if bidx >= tp.nodes.len() { return br_ty }
+    match tp.nodes[bidx] {
+        .Object { props, index_key, index_val, readonly } => {
+            for i in 0..props.len() {
+                if props[i].name == prop_name {
+                    return br_ty
+                }
+            }
+            let new_props: Vec<cljs_ts.ts_type.ObjProp> = Vec.with_capacity<cljs_ts.ts_type.ObjProp>(props.len() + 1)
+            new_props.push(cljs_ts.ts_type.ObjProp { name: prop_name, ty: lit_ty, optional: false })
+            for i in 0..props.len() { new_props.push(props[i].clone()) }
+            tp.object(move new_props, index_key, index_val, readonly)
+        }
+        .Ref { .. } => {
+            let tag_obj = tp.object([cljs_ts.ts_type.ObjProp { name: prop_name, ty: lit_ty, optional: false }], cljs_ts.ts_type.NO_TYPE, cljs_ts.ts_type.NO_TYPE, false)
+            tp.intersection([br_ty, tag_obj])
+        }
+        _ => br_ty
+    }
+}
+
+// ---- Seqex (cat / catn / alt / altn / ? / * / + / repeat) compilation ----
+
+pub struct SeqFragment {
+    items: Vec<cljs_ts.ts_type.TupleItem>
+    rest: u32
+    widened: u32
+}
+
+pub struct SeqexResult {
+    alts: Vec<SeqFragment>
+    meta: CompileResult
+}
+
+priv fn concat_frags(mut tp: cljs_ts.ts_type.TsPool, left: SeqFragment, right: SeqFragment) -> SeqFragment {
+    // Preserve fixed prefix when concatenating a fixed-items prefix with a widened suffix!
+    // (Matches schema.clj concat-prefix-and-suffix so PlusMinusTemporalIntervalSchema stays a tuple
+    // `["+" | "-", Options, ...(Interval | Temporal)[]]`!)
+    if left.widened == cljs_ts.ts_type.NO_TYPE && left.rest == cljs_ts.ts_type.NO_TYPE &&
+       left.items.len() > 0 && right.widened != cljs_ts.ts_type.NO_TYPE {
+        return SeqFragment { items: left.items.clone(), rest: right.widened, widened: cljs_ts.ts_type.NO_TYPE }
+    }
+    if left.widened != cljs_ts.ts_type.NO_TYPE || right.widened != cljs_ts.ts_type.NO_TYPE ||
+       (left.rest != cljs_ts.ts_type.NO_TYPE && (right.items.len() > 0 || right.rest != cljs_ts.ts_type.NO_TYPE)) {
+        let ms: Vec<u32> = []
+        for i in 0..left.items.len() { ms.push(left.items[i].ty) }
+        if left.rest != cljs_ts.ts_type.NO_TYPE { ms.push(left.rest) }
+        if left.widened != cljs_ts.ts_type.NO_TYPE { ms.push(left.widened) }
+        for i in 0..right.items.len() { ms.push(right.items[i].ty) }
+        if right.rest != cljs_ts.ts_type.NO_TYPE { ms.push(right.rest) }
+        if right.widened != cljs_ts.ts_type.NO_TYPE { ms.push(right.widened) }
+        return SeqFragment { items: [], rest: cljs_ts.ts_type.NO_TYPE, widened: tp.union(ms) }
+    }
+    let items: Vec<cljs_ts.ts_type.TupleItem> = Vec.with_capacity<cljs_ts.ts_type.TupleItem>(left.items.len() + right.items.len())
+    for i in 0..left.items.len() { items.push(left.items[i].clone()) }
+    for i in 0..right.items.len() { items.push(right.items[i].clone()) }
+    let r = if right.rest != cljs_ts.ts_type.NO_TYPE { right.rest } else { left.rest }
+    SeqFragment { items: move items, rest: r, widened: cljs_ts.ts_type.NO_TYPE }
+}
+
+priv fn seqex_is_fixed_only(sr: SeqexResult) -> bool {
+    for i in 0..sr.alts.len() {
+        if sr.alts[i].rest != cljs_ts.ts_type.NO_TYPE || sr.alts[i].widened != cljs_ts.ts_type.NO_TYPE {
+            return false
+        }
+    }
+    true
+}
+
+priv fn reduce_seqex_range(mut tp: cljs_ts.ts_type.TsPool, srs: Vec<SeqexResult>, start: u64, end: u64) -> Vec<SeqFragment> {
+    let acc: Vec<SeqFragment> = [SeqFragment { items: [], rest: cljs_ts.ts_type.NO_TYPE, widened: cljs_ts.ts_type.NO_TYPE }]
+    for i in start..end {
+        let next_acc: Vec<SeqFragment> = []
+        for a in 0..acc.len() {
+            for b in 0..srs[i].alts.len() {
+                if next_acc.len() >= 256 { break }
+                next_acc.push(concat_frags(mut tp, acc[a].clone(), srs[i].alts[b].clone()))
+            }
+        }
+        acc = move next_acc
+    }
+    acc
+}
+
+pub fn compile_seqex(
+    mut idx: SchemaIndex,
+    mut tp: cljs_ts.ts_type.TsPool,
+    raw_form_id: u32,
+    opts: CompileOpts,
+) -> SeqexResult {
+    let form_id = eval_schema_form(mut idx, raw_form_id, 0)
+    if form_is_vec(idx.pool, form_id) {
+        let (head, props, children) = schema_parts(idx.pool, form_id)
+        let hfq = form_kw_fq(idx.pool, head) ?? ""
+        let sub_opts = opts.clone()
+        sub_opts.key_transform = effective_key_transform(idx.pool, props, opts.key_transform)
+
+        if hfq == "cat" || hfq == "catn" {
+            let named = hfq == "catn"
+            let meta = CompileResult.simple(cljs_ts.ts_type.NO_TYPE)
+            let child_srs: Vec<SeqexResult> = Vec.with_capacity<SeqexResult>(children.len())
+            for i in 0..children.len() {
+                let cname = ""
+                let cschema = children[i]
+                if named {
+                    let entry = form_vec_items(idx.pool, children[i])
+                    if entry.len() >= 2 {
+                        let raw_nm = form_kw_fq(idx.pool, entry[0]) ?? ""
+                        let m = cljs_ts.munge.munge_ident(strip_ns(raw_nm))
+                        if cljs_ts.ts_type.is_valid_ts_ident(m) { cname = m }
+                        cschema = entry[entry.len() - 1]
+                    }
+                }
+                let sr = compile_seqex(mut idx, mut tp, cschema, sub_opts)
+                merge_meta(mut meta, sr.meta)
+                if !cname.is_empty() {
+                    for b in 0..sr.alts.len() {
+                        if sr.alts[b].items.len() > 0 {
+                            sr.alts[b].items[0].name = cname.clone()
+                        }
+                    }
+                }
+                child_srs.push(move sr)
+            }
+            // Split into fixed-items-only prefix and trailing/non-fixed suffix so
+            // `[:cat tag opts [:+ a] [:+ b]]` preserves `[tag, opts, ...(a | b)[]]`!
+            let split_idx: u64 = 0
+            while split_idx < child_srs.len() && seqex_is_fixed_only(child_srs[split_idx]) {
+                split_idx += 1
+            }
+            if split_idx > 0 && split_idx < child_srs.len() {
+                let p_acc = reduce_seqex_range(mut tp, child_srs, 0, split_idx)
+                let s_acc = reduce_seqex_range(mut tp, child_srs, split_idx, child_srs.len())
+                let comb: Vec<SeqFragment> = []
+                for a in 0..p_acc.len() {
+                    for b in 0..s_acc.len() {
+                        if comb.len() >= 256 { break }
+                        comb.push(concat_frags(mut tp, p_acc[a], s_acc[b]))
+                    }
+                }
+                return SeqexResult { alts: move comb, meta }
+            }
+            let acc = reduce_seqex_range(mut tp, child_srs, 0, child_srs.len())
+            return SeqexResult { alts: move acc, meta }
+        }
+        if hfq == "alt" || hfq == "altn" {
+            let named = hfq == "altn"
+            let meta = CompileResult.simple(cljs_ts.ts_type.NO_TYPE)
+            let alts: Vec<SeqFragment> = []
+            for i in 0..children.len() {
+                let cschema = if named {
+                    let entry = form_vec_items(idx.pool, children[i])
+                    if entry.len() >= 2 { entry[entry.len() - 1] } else { children[i] }
+                } else { children[i] }
+                let sr = compile_seqex(mut idx, mut tp, cschema, sub_opts)
+                merge_meta(mut meta, sr.meta)
+                for j in 0..sr.alts.len() { alts.push(sr.alts[j].clone()) }
+            }
+            return SeqexResult { alts: move alts, meta }
+        }
+        if hfq == "?" && children.len() >= 1 {
+            let sr = compile_seqex(mut idx, mut tp, children[0], sub_opts)
+            let alts: Vec<SeqFragment> = [SeqFragment { items: [], rest: cljs_ts.ts_type.NO_TYPE, widened: cljs_ts.ts_type.NO_TYPE }]
+            for j in 0..sr.alts.len() { alts.push(sr.alts[j].clone()) }
+            return SeqexResult { alts: move alts, meta: sr.meta }
+        }
+        if (hfq == "*" || hfq == "+" || hfq == "repeat") && children.len() >= 1 {
+            let default_min: u64 = if hfq == "+" { 1 } else { 0 }
+            let min_c = extract_min_prop(idx.pool, props, default_min)
+            let sr = compile_seqex(mut idx, mut tp, children[0], sub_opts)
+            if sr.alts.len() == 1 && sr.alts[0].items.len() == 1 &&
+               sr.alts[0].rest == cljs_ts.ts_type.NO_TYPE && sr.alts[0].widened == cljs_ts.ts_type.NO_TYPE {
+                let elem = sr.alts[0].items[0].clone()
+                let rep_items: Vec<cljs_ts.ts_type.TupleItem> = Vec.with_capacity<cljs_ts.ts_type.TupleItem>(min_c)
+                for _ in 0..min_c { rep_items.push(elem.clone()) }
+                return SeqexResult {
+                    alts: [SeqFragment { items: move rep_items, rest: elem.ty, widened: cljs_ts.ts_type.NO_TYPE }]
+                    meta: sr.meta
+                }
+            }
+            let ms: Vec<u32> = []
+            for j in 0..sr.alts.len() {
+                for k in 0..sr.alts[j].items.len() { ms.push(sr.alts[j].items[k].ty) }
+                if sr.alts[j].rest != cljs_ts.ts_type.NO_TYPE { ms.push(sr.alts[j].rest) }
+                if sr.alts[j].widened != cljs_ts.ts_type.NO_TYPE { ms.push(sr.alts[j].widened) }
+            }
+            return SeqexResult {
+                alts: [SeqFragment { items: [], rest: cljs_ts.ts_type.NO_TYPE, widened: tp.union(ms) }]
+                meta: sr.meta
+            }
+        }
+        if hfq == "schema" && children.len() >= 1 {
+            let reg_opts = merge_local_registry(idx.pool, props, sub_opts)
+            let inner = children[children.len() - 1]
+            // Check if inner is a seqex form or scalar
+            if is_seqex_form(idx, inner, reg_opts) {
+                return compile_seqex(mut idx, mut tp, inner, reg_opts)
+            }
+        }
+    }
+    // Check if bare qualified keyword resolves to a seqex schema
+    if form_kw_fq(idx.pool, form_id) is .Some(rfq) {
+        if rfq.contains("/") && !opts.seen_refs.contains(rfq) {
+            if resolve_schema_kw(idx, rfq, opts) is .Some(rs) {
+                if is_seqex_form(idx, rs, opts) {
+                    let sub_opts = opts.clone()
+                    let _ = sub_opts.seen_refs.insert(rfq)
+                    return compile_seqex(mut idx, mut tp, rs, sub_opts)
+                }
+            }
+        }
+    }
+    // Scalar element
+    let cr = compile_schema(mut idx, mut tp, form_id, opts)
+    let item_ty = normalize_seqex_item(mut tp, cr.ty)
+    let frag = SeqFragment {
+        items: [cljs_ts.ts_type.TupleItem { name: "", ty: item_ty, optional: false }]
+        rest: cljs_ts.ts_type.NO_TYPE
+        widened: cljs_ts.ts_type.NO_TYPE
+    }
+    SeqexResult { alts: [frag], meta: cr }
+}
+
+priv fn is_seqex_form(idx: SchemaIndex, form_id: u32, _opts: CompileOpts) -> bool {
+    if !form_is_vec(idx.pool, form_id) { return false }
+    let (head, _, _) = schema_parts(idx.pool, form_id)
+    let hfq = form_kw_fq(idx.pool, head) ?? ""
+    hfq == "cat" || hfq == "catn" || hfq == "alt" || hfq == "altn" || hfq == "?" || hfq == "*" || hfq == "+" || hfq == "repeat"
+}
+
+priv fn normalize_seqex_item(mut tp: cljs_ts.ts_type.TsPool, ty: u32) -> u32 {
+    match tp.nodes[ty.to_u64()] {
+        .Object { props, index_key, index_val, readonly } => {
+            if props.len() == 0 && index_key != cljs_ts.ts_type.NO_TYPE && index_val != cljs_ts.ts_type.NO_TYPE {
+                return tp.generic("Record", [index_key, index_val], readonly)
+            }
+            ty
+        }
+        _ => ty
+    }
+}
+
+priv fn compile_seqex_as_type(
+    mut idx: SchemaIndex,
+    mut tp: cljs_ts.ts_type.TsPool,
+    form_id: u32,
+    opts: CompileOpts,
+) -> CompileResult {
+    let sr = compile_seqex(mut idx, mut tp, form_id, opts)
+    let ro = container_readonly(opts)
+    let members: Vec<u32> = Vec.with_capacity<u32>(sr.alts.len())
+    for i in 0..sr.alts.len() {
+        let f = sr.alts[i]
+        if f.widened != cljs_ts.ts_type.NO_TYPE {
+            members.push(tp.array(f.widened, ro))
+        } else {
+            let all_named = f.items.len() > 0
+            for j in 0..f.items.len() {
+                if f.items[j].name.is_empty() { all_named = false }
+            }
+            let items: Vec<cljs_ts.ts_type.TupleItem> = Vec.with_capacity<cljs_ts.ts_type.TupleItem>(f.items.len())
+            for j in 0..f.items.len() {
+                let it = f.items[j]
+                items.push(cljs_ts.ts_type.TupleItem {
+                    name: if all_named { it.name.clone() } else { "" }
+                    ty: it.ty
+                    optional: it.optional
+                })
+            }
+            members.push(tp.tuple(move items, f.rest, ro))
+        }
+    }
+    let out = CompileResult.simple(tp.union(members))
+    merge_meta(mut out, sr.meta)
+    out
+}
+
+pub fn parse_predicate_of(pool: cljs_ts.edn.FormPool, val_id: u32) -> (i32, u32) {
+    if form_is_map(pool, val_id) {
+        let param_idx: i32 = if prop_get_kw(pool, val_id, "", "param") is .Some(pv) {
+            match pool.nodes[pv.to_u64()].kind {
+                .Int { raw } => (std.num.parse_i64(raw) catch {
+                    Malformed { .. } => 0i64
+                    std.Overflow { .. } => 0i64
+                }).to_i32()
+                _ => 0i32
+            }
+        } else { 0i32 }
+        let sch = prop_get_kw(pool, val_id, "", "schema") ?? cljs_ts.edn.NO_FORM
+        return (param_idx, sch)
+    }
+    (0i32, val_id)
+}
+
+priv fn compile_fn_schema(
+    mut idx: SchemaIndex,
+    mut tp: cljs_ts.ts_type.TsPool,
+    args_s: u32,
+    ret_s: u32,
+    opts: CompileOpts,
+) -> CompileResult {
+    // Check `:ts/overloads` on return schema
+    if form_is_vec(idx.pool, ret_s) {
+        let (_, rprops, _) = schema_parts(idx.pool, ret_s)
+        if prop_get_kw(idx.pool, rprops, "ts", "overloads") is .Some(ov_v) {
+            let ovs = form_vec_items(idx.pool, ov_v)
+            if ovs.len() > 0 {
+                let out = CompileResult.simple(cljs_ts.ts_type.NO_TYPE)
+                let fns: Vec<u32> = []
+                for i in 0..ovs.len() {
+                    let cr = compile_schema(mut idx, mut tp, ovs[i], opts)
+                    fns.push(cr.ty)
+                    merge_meta(mut out, cr)
+                }
+                out.ty = tp.intersection(fns)
+                return out
+            }
+        }
+    }
+
+    let arg_opts = opts.clone()
+    arg_opts.argument_context = true
+    let sr = compile_seqex(mut idx, mut tp, args_s, arg_opts)
+
+    let ret_opts = opts.clone()
+    ret_opts.argument_context = false
+    let rr = compile_schema(mut idx, mut tp, ret_s, ret_opts)
+
+    let pred_idx: i32 = -1i32
+    let pred_ty: u32 = cljs_ts.ts_type.NO_TYPE
+    let out = CompileResult.simple(cljs_ts.ts_type.NO_TYPE)
+    merge_meta(mut out, sr.meta)
+    merge_meta(mut out, rr)
+
+    let is_bool_ret = match tp.nodes[rr.ty.to_u64()] {
+        .Primitive { name } => name == "boolean"
+        _ => false
+    }
+    if is_bool_ret && form_is_vec(idx.pool, ret_s) {
+        let (_, rprops, _) = schema_parts(idx.pool, ret_s)
+        if prop_get_kw(idx.pool, rprops, "ts", "predicate-of") is .Some(pv) {
+            let (pi, ts) = parse_predicate_of(idx.pool, pv)
+            if ts != cljs_ts.edn.NO_FORM {
+                let pr = compile_schema(mut idx, mut tp, ts, ret_opts)
+                merge_meta(mut out, pr)
+                pred_idx = pi
+                pred_ty = pr.ty
+            }
+        }
+    }
+
+    let fn_types: Vec<u32> = Vec.with_capacity<u32>(sr.alts.len())
+    for i in 0..sr.alts.len() {
+        let f = sr.alts[i]
+        let params: Vec<cljs_ts.ts_type.FnParam> = []
+        if f.widened != cljs_ts.ts_type.NO_TYPE {
+            params.push(cljs_ts.ts_type.FnParam { name: "args", ty: f.widened, optional: false, rest: true, tuple_rest: false })
+        } else {
+            let used: Set<str> = Set.new()
+            for j in 0..f.items.len() {
+                let base_nm = if !f.items[j].name.is_empty() { f.items[j].name.clone() } else { "arg$j" }
+                let pnm = unique_param_name(base_nm, j, mut used)
+                params.push(cljs_ts.ts_type.FnParam { name: pnm, ty: f.items[j].ty, optional: f.items[j].optional, rest: false, tuple_rest: false })
+            }
+            if f.rest != cljs_ts.ts_type.NO_TYPE {
+                let rnm = unique_param_name("args", f.items.len(), mut used)
+                params.push(cljs_ts.ts_type.FnParam { name: rnm, ty: f.rest, optional: false, rest: true, tuple_rest: false })
+            }
+        }
+        let use_pred = pred_idx >= 0 && pred_idx.to_u64() < params.len() && !params[pred_idx.to_u64()].rest
+        fn_types.push(tp.func(move params, rr.ty, if use_pred { pred_idx } else { -1i32 }, if use_pred { pred_ty } else { cljs_ts.ts_type.NO_TYPE }))
+    }
+    out.ty = tp.intersection(fn_types)
+    out
+}
+
+priv fn unique_param_name(preferred: str, idx: u64, mut used: Set<str>) -> str {
+    if cljs_ts.ts_type.is_valid_ts_ident(preferred) && !used.contains(preferred) {
+        let _ = used.insert(preferred.clone())
+        return preferred.clone()
+    }
+    let fb = "arg$idx"
+    if !used.contains(fb) {
+        let _ = used.insert(fb.clone())
+        return fb
+    }
+    let n: u64 = 2
+    while true {
+        let cand = "arg${idx}_$n"
+        if !used.contains(cand) {
+            let _ = used.insert(cand.clone())
+            return cand
+        }
+        n += 1
+    }
+    "arg$idx"
+}

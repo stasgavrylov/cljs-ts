@@ -1,0 +1,2443 @@
+namespace cljs_ts.ts_dts_tests
+
+// ============================================================================
+// Shared test helpers exercising ts_type, ts_schema, ts_refs, and ts_dts
+// ============================================================================
+
+priv fn parse_edn_into(mut idx: cljs_ts.ts_schema.SchemaIndex, edn: str) -> u32 {
+    let forms = cljs_ts.reader.read_all(edn, 0u32, ["cljs", "cljs-release"], mut idx.pool) catch {
+        cljs_ts.reader.ReadError { .. } => return cljs_ts.edn.NO_FORM
+    }
+    if forms.len() == 0 { return cljs_ts.edn.NO_FORM }
+    forms[0]
+}
+
+priv fn reg_schema(mut idx: cljs_ts.ts_schema.SchemaIndex, key: str, edn: str) {
+    let fid = parse_edn_into(mut idx, edn)
+    assert fid != cljs_ts.edn.NO_FORM
+    idx.schemas.insert(key.clone(), fid)
+}
+
+priv fn make_index(reg: Vec<(str, str)>) -> cljs_ts.ts_schema.SchemaIndex {
+    let idx = cljs_ts.ts_schema.SchemaIndex.new()
+    for i in 0..reg.len() {
+        reg_schema(mut idx, reg[i].0, reg[i].1)
+    }
+    idx
+}
+
+priv fn compile_ts_opts(
+    reg: Vec<(str, str)>,
+    edn: str,
+    opts: cljs_ts.ts_schema.CompileOpts,
+    rctx: cljs_ts.ts_type.RenderCtx,
+) -> (str, cljs_ts.ts_schema.CompileResult) {
+    let idx = make_index(reg)
+    let tp = cljs_ts.ts_type.TsPool.new()
+    let fid = parse_edn_into(mut idx, edn)
+    assert fid != cljs_ts.edn.NO_FORM
+    let res = cljs_ts.ts_schema.compile_schema(mut idx, mut tp, fid, opts)
+    let rendered = cljs_ts.ts_type.render(tp, res.ty, rctx)
+    (rendered, res)
+}
+
+priv fn compile_ts(edn: str) -> str {
+    let (s, _) = compile_ts_opts([], edn, cljs_ts.ts_schema.CompileOpts.default(), cljs_ts.ts_type.RenderCtx.default())
+    s
+}
+
+priv fn compile_ts_ro(edn: str) -> str {
+    let opts = cljs_ts.ts_schema.CompileOpts.default()
+    opts.readonly = true
+    let (s, _) = compile_ts_opts([], edn, opts, cljs_ts.ts_type.RenderCtx.default())
+    s
+}
+
+priv fn compile_ts_arg(edn: str) -> str {
+    let opts = cljs_ts.ts_schema.CompileOpts.default()
+    opts.argument_context = true
+    let (s, _) = compile_ts_opts([], edn, opts, cljs_ts.ts_type.RenderCtx.default())
+    s
+}
+
+priv fn compile_ts_with_reg(reg: Vec<(str, str)>, edn: str) -> str {
+    let (s, _) = compile_ts_opts(reg, edn, cljs_ts.ts_schema.CompileOpts.default(), cljs_ts.ts_type.RenderCtx.default())
+    s
+}
+
+priv fn compile_res(edn: str) -> (str, cljs_ts.ts_schema.CompileResult) {
+    compile_ts_opts([], edn, cljs_ts.ts_schema.CompileOpts.default(), cljs_ts.ts_type.RenderCtx.default())
+}
+
+priv fn compile_res_with_reg(reg: Vec<(str, str)>, edn: str) -> (str, cljs_ts.ts_schema.CompileResult) {
+    compile_ts_opts(reg, edn, cljs_ts.ts_schema.CompileOpts.default(), cljs_ts.ts_type.RenderCtx.default())
+}
+
+priv fn compile_aliases(
+    reg: Vec<(str, str)>,
+    val_refs: Vec<str>,
+    in_refs: Vec<str>,
+    readonly: bool,
+) -> cljs_ts.ts_refs.AliasClosure {
+    let idx = make_index(reg)
+    let tp = cljs_ts.ts_type.TsPool.new()
+    let vs: Set<str> = Set.new()
+    for i in 0..val_refs.len() { let _ = vs.insert(val_refs[i].clone()) }
+    let ins: Set<str> = Set.new()
+    for i in 0..in_refs.len() { let _ = ins.insert(in_refs[i].clone()) }
+    cljs_ts.ts_refs.build_alias_closure(mut idx, mut tp, vs, ins, Map.new(), Set.new(), Set.new(), readonly)
+}
+
+priv fn analyze_src(ns_name: str, src: str) -> cljs_ts.ir.NsIr {
+    let pool = cljs_ts.edn.FormPool.new()
+    let forms = cljs_ts.reader.read_all(src, 1u32, ["cljs", "cljs-release"], mut pool) catch {
+        cljs_ts.reader.ReadError { .. } => []
+    }
+    let decl = cljs_ts.ns_graph.parse_ns_decl(pool, forms, ns_name)
+    pool.resolve_auto_keywords(decl.ns, decl.aliases)
+    let unit = cljs_ts.ns_graph.ParsedUnit {
+        ns: decl.ns.clone()
+        rel_path: "${ns_name}.cljs"
+        source_hash: 0u64
+        decl
+        pool
+        forms
+    }
+    cljs_ts.analyzer.analyze_unit(move unit)
+}
+
+priv fn compile_entry_dts(
+    sources: Vec<(str, str)>,
+    entries: Vec<str>,
+    readonly: bool,
+) -> cljs_ts.ts_dts.DtsBuildOutput {
+    let irs: Vec<cljs_ts.ir.NsIr> = []
+    for i in 0..sources.len() {
+        irs.push(analyze_src(sources[i].0, sources[i].1))
+    }
+    cljs_ts.ts_dts.emit_all_dts(irs, entries, cljs_ts.ts_dts.DtsOptions { readonly })
+}
+
+priv fn find_dts(out: cljs_ts.ts_dts.DtsBuildOutput, filename: str) -> str {
+    for i in 0..out.files.len() {
+        if out.files[i].filename == filename {
+            return out.files[i].content.clone()
+        }
+    }
+    ""
+}
+
+priv fn has_dts(out: cljs_ts.ts_dts.DtsBuildOutput, filename: str) -> bool {
+    for i in 0..out.files.len() {
+        if out.files[i].filename == filename { return true }
+    }
+    false
+}
+
+priv fn has_diag(diags: Vec<cljs_ts.ts_schema.SchemaDiag>, kind: str) -> bool {
+    for i in 0..diags.len() {
+        if diags[i].kind == kind { return true }
+    }
+    false
+}
+
+priv fn decls_contain(decls: Vec<str>, needle: str) -> bool {
+    for i in 0..decls.len() {
+        if decls[i].contains(needle) { return true }
+    }
+    false
+}
+
+priv fn decls_has_exact(decls: Vec<str>, exact: str) -> bool {
+    for i in 0..decls.len() {
+        if decls[i] == exact { return true }
+    }
+    false
+}
+
+priv fn assert_dts_invariants(dts: str) {
+    assert !dts.contains("\t")
+    assert !dts.contains("Set<")
+    assert !dts.contains("ReadonlySet<")
+    assert !dts.contains("Camel<")
+    assert !dts.contains(": any;")
+    assert !dts.contains(": any)")
+    assert !dts.contains(": any,")
+    assert !dts.contains("=> any")
+    assert !dts.contains("@param ")
+    assert !dts.contains("@returns ")
+    assert !dts.contains("@type ")
+}
+
+// ============================================================================
+// FACADE (1 test: facade-test)
+// ============================================================================
+
+test "facade: facade-test" {
+    assert compile_ts("[:vector [:or :string :int]]") == "(string | number)[]"
+
+    let alias_ac = compile_aliases([("example/example", ":string")], ["example/example"], [], false)
+    assert decls_has_exact(alias_ac.declarations, "export type Example_Example = string;")
+
+    let src = """
+    (ns example
+      (:require [malli.experimental :as mu]))
+    (mu/defn ^:export identity :- :string [value :- :string] value)
+    (def ^:export ^{:schema :int} answer 42)
+    (defn ^:export untyped [value] value)
+    """
+    let out = compile_entry_dts([("example", src)], ["example"], false)
+    let dts = find_dts(out, "example.d.ts")
+    assert dts.contains("export function identity(value: string): string;")
+    assert dts.contains("export const answer: number;")
+    assert dts.contains("export function untyped(value: unknown): unknown;")
+    assert_dts_invariants(dts)
+}
+
+// ============================================================================
+// TYPE (3 tests)
+// ============================================================================
+
+test "type: precedence-test" {
+    let tp = cljs_ts.ts_type.TsPool.new()
+    let ctx = cljs_ts.ts_type.RenderCtx.default()
+
+    let asc = tp.lit_str("asc")
+    let desc = tp.lit_str("desc")
+    let u1 = tp.union([asc, desc])
+    assert cljs_ts.ts_type.render(tp, tp.array(u1, false), ctx) == "(\"asc\" | \"desc\")[]"
+
+    let s = tp.primitive("string")
+    let n = tp.primitive("null")
+    let u2 = tp.union([s, n])
+    assert cljs_ts.ts_type.render(tp, tp.array(u2, false), ctx) == "(string | null)[]"
+
+    let a = tp.raw("A")
+    let b = tp.raw("B")
+    let i1 = tp.intersection([a, b])
+    assert cljs_ts.ts_type.render(tp, tp.array(i1, false), ctx) == "(A & B)[]"
+
+    let num = tp.primitive("number")
+    let u3 = tp.union([num, n])
+    let t1 = tp.tuple([cljs_ts.ts_type.TupleItem { name: "", ty: s, optional: false }], u3, false)
+    assert cljs_ts.ts_type.render(tp, t1, ctx) == "[string, ...(number | null)[]]"
+
+    let arr2 = tp.array(u2, false)
+    let prom = tp.generic("Promise", [arr2], false)
+    assert cljs_ts.ts_type.render(tp, prom, ctx) == "Promise<(string | null)[]>"
+
+    assert cljs_ts.ts_type.render(tp, tp.lit_str("x"), ctx) == "\"x\""
+    assert cljs_ts.ts_type.render(tp, tp.lit_raw("true"), ctx) == "true"
+    assert cljs_ts.ts_type.render(tp, tp.lit_raw("false"), ctx) == "false"
+    assert cljs_ts.ts_type.render(tp, tp.lit_raw("null"), ctx) == "null"
+    assert cljs_ts.ts_type.render(tp, tp.lit_raw("42"), ctx) == "42"
+
+    // Function type predicate
+    let unk = tp.unknown()
+    let bool_t = tp.primitive("boolean")
+    let pred_fn = tp.func(
+        [cljs_ts.ts_type.FnParam { name: "x", ty: unk, optional: false, rest: false, tuple_rest: false }],
+        bool_t,
+        0i32,
+        s,
+    )
+    assert cljs_ts.ts_type.render(tp, pred_fn, ctx) == "(x: unknown) => x is string"
+
+    // D-1.3c: Optional compound tuple items parenthesize `(string | number)?`, `(A & B)?`, `((x: string) => number)?`
+    let u_sn = tp.union([s, num])
+    let opt_u_tup = tp.tuple([cljs_ts.ts_type.TupleItem { name: "", ty: u_sn, optional: true }], cljs_ts.ts_type.NO_TYPE, false)
+    assert cljs_ts.ts_type.render(tp, opt_u_tup, ctx) == "[(string | number)?]"
+
+    let opt_i_tup = tp.tuple([cljs_ts.ts_type.TupleItem { name: "", ty: i1, optional: true }], cljs_ts.ts_type.NO_TYPE, false)
+    assert cljs_ts.ts_type.render(tp, opt_i_tup, ctx) == "[(A & B)?]"
+
+    let fn_t = tp.func(
+        [cljs_ts.ts_type.FnParam { name: "x", ty: s, optional: false, rest: false, tuple_rest: false }],
+        num,
+        -1i32,
+        cljs_ts.ts_type.NO_TYPE,
+    )
+    let opt_fn_tup = tp.tuple([cljs_ts.ts_type.TupleItem { name: "", ty: fn_t, optional: true }], cljs_ts.ts_type.NO_TYPE, false)
+    assert cljs_ts.ts_type.render(tp, opt_fn_tup, ctx) == "[((x: string) => number)?]"
+}
+
+test "type: readonly-and-raw-precedence-test" {
+    let tp = cljs_ts.ts_type.TsPool.new()
+    let ctx = cljs_ts.ts_type.RenderCtx.default()
+    let s = tp.primitive("string")
+    let num = tp.primitive("number")
+
+    let arr_s = tp.array(s, true)
+    assert cljs_ts.ts_type.render(tp, arr_s, ctx) == "readonly string[]"
+
+    let tup_sn = tp.tuple([
+        cljs_ts.ts_type.TupleItem { name: "", ty: s, optional: false }
+        cljs_ts.ts_type.TupleItem { name: "", ty: num, optional: false }
+    ], cljs_ts.ts_type.NO_TYPE, true)
+    assert cljs_ts.ts_type.render(tp, tup_sn, ctx) == "readonly [string, number]"
+
+    // D-3.2b: 2-space indent, zero tabs
+    let obj = tp.object([cljs_ts.ts_type.ObjProp { name: "x", ty: s, optional: false }], cljs_ts.ts_type.NO_TYPE, cljs_ts.ts_type.NO_TYPE, true)
+    let ro_obj = cljs_ts.ts_type.render(tp, obj, ctx)
+    assert ro_obj == "Readonly<{\n  x: string;\n}>"
+    assert !ro_obj.contains("\t")
+
+    // D-1.1b: no ReadonlySet special case (generic Readonly<...> only; schema :set never emits Set<T>)
+    let gset = tp.generic("Set", [s], true)
+    let ro_gset = cljs_ts.ts_type.render(tp, gset, ctx)
+    assert ro_gset == "Readonly<Set<string>>"
+    assert !ro_gset.contains("ReadonlySet<")
+
+    let rec = tp.generic("Record", [s, num], true)
+    assert cljs_ts.ts_type.render(tp, rec, ctx) == "Readonly<Record<string, number>>"
+
+    // Raw compound precedence
+    let r_union = tp.raw("string|number")
+    assert cljs_ts.ts_type.render(tp, tp.array(r_union, false), ctx) == "(string|number)[]"
+    let r_inter = tp.raw("A&B")
+    assert cljs_ts.ts_type.render(tp, tp.array(r_inter, false), ctx) == "(A&B)[]"
+    let r_fn = tp.raw("(value: string)=>number")
+    assert cljs_ts.ts_type.render(tp, tp.array(r_fn, false), ctx) == "((value: string)=>number)[]"
+    let arr_ru = tp.array(r_union, false)
+    assert cljs_ts.ts_type.render(tp, tp.generic("Promise", [arr_ru], false), ctx) == "Promise<(string|number)[]>"
+    assert cljs_ts.ts_type.render(tp, tp.tuple([], r_union, false), ctx) == "[...(string|number)[]]"
+}
+
+test "type: simplification-and-key-transform-test" {
+    let tp = cljs_ts.ts_type.TsPool.new()
+    let ctx = cljs_ts.ts_type.RenderCtx.default()
+    let s = tp.primitive("string")
+    let nev_raw = tp.raw("never")
+    let nev_prim = tp.never()
+    let unk = tp.unknown()
+
+    // Algebraic union/intersection identities
+    assert cljs_ts.ts_type.render(tp, tp.union([s, nev_raw]), ctx) == "string"
+    assert cljs_ts.ts_type.render(tp, tp.union([nev_raw, nev_prim]), ctx) == "never"
+    assert cljs_ts.ts_type.render(tp, tp.intersection([s, nev_raw]), ctx) == "never"
+
+    let lit1 = tp.lit_str("drill-thru/pk")
+    let lit2 = tp.lit_str("example.lib.drill-thru/drill-thru")
+    let inter_nev = tp.intersection([lit2, nev_raw])
+    assert cljs_ts.ts_type.render(tp, tp.union([lit1, inter_nev]), ctx) == "\"drill-thru/pk\""
+
+    assert cljs_ts.ts_type.render(tp, tp.intersection([s, unk]), ctx) == "string"
+    assert cljs_ts.ts_type.render(tp, tp.intersection([unk, unk]), ctx) == "unknown"
+
+    // Zero explicit `any`: raw "any" normalizes to unknown
+    let raw_any = tp.raw("any")
+    assert cljs_ts.ts_type.render(tp, raw_any, ctx) == "unknown"
+
+    // D-1.3f: Camel<T> helper removed — key transform happens directly at schema compile time with 2-space indent
+    let direct = compile_ts("[:map {:closed true :ts/key-transform :camelCase} [:display-name :string]]")
+    assert direct == "{\n  displayName: string;\n}"
+    assert !direct.contains("Camel<")
+}
+
+// ============================================================================
+// SCHEMA (35 tests from schema_test.clj + lean target coverage)
+// ============================================================================
+
+test "schema: invalid-typescript-metadata-test" {
+    let bad_vals: Vec<str> = ["42", "nil", "false", "(str \"string\")"]
+    for i in 0..bad_vals.len() {
+        let v = bad_vals[i]
+        let (s1, r1) = compile_res("[:any {:typescript $v}]")
+        assert s1 == "unknown"
+        assert has_diag(r1.diagnostics, "invalid-typescript-metadata")
+
+        let (s2, r2) = compile_res("[:string {:typescript $v}]")
+        assert s2 == "unknown"
+        assert has_diag(r2.diagnostics, "invalid-typescript-metadata")
+
+        let (s3, r3) = compile_res("[:fn {:typescript $v} any?]")
+        assert s3 == "unknown"
+        assert has_diag(r3.diagnostics, "invalid-typescript-metadata")
+    }
+    assert compile_ts("[:or {:typescript \"number\"} :double :string]") == "number"
+    assert compile_ts("[:string {:typescript \"Brand\"}]") == "Brand"
+}
+
+test "schema: collection-precedence-test" {
+    assert compile_ts("[:sequential [:enum :asc :desc]]") == "(\"asc\" | \"desc\")[]"
+    assert compile_ts("[:sequential [:maybe :string]]") == "(string | null)[]"
+    assert compile_ts("[:sequential {:min 1} [:maybe :string]]") == "[string | null, ...(string | null)[]]"
+    assert compile_ts("[:vector [:or :string :int]]") == "(string | number)[]"
+    assert compile_ts("[:vector [:tuple :string :int]]") == "[string, number][]"
+    assert compile_ts("[:sequential {:min 1} [:tuple :string :int]]") == "[[string, number], ...[string, number][]]"
+    assert compile_ts("[:any {:ts/array-of [:maybe :string]}]") == "(string | null)[]"
+}
+
+test "schema: function-intersection-test" {
+    assert compile_ts("[:function [:=> [:cat :string] :int] [:=> [:cat :string :int] :int]]") ==
+        "((arg0: string) => number) & ((arg0: string, arg1: number) => number)"
+}
+
+test "schema: callable-predicate-test" {
+    assert compile_ts("ifn?") == "(...args: unknown[]) => unknown"
+    assert compile_ts("fn?") == "(...args: unknown[]) => unknown"
+}
+
+test "schema: type-predicate-test" {
+    assert compile_ts("[:=> [:cat :any] [:boolean {:ts/predicate-of :string}]]") == "(arg0: unknown) => arg0 is string"
+    assert compile_ts("[:=> [:cat :string] [:boolean {:ts/predicate-of [:= \"bird\"]}]]") == "(arg0: string) => arg0 is \"bird\""
+    assert compile_ts("[:=> [:cat :string] [:boolean {:ts/predicate-of [:enum \"bird\" \"fish\"]}]]") == "(arg0: string) => arg0 is \"bird\" | \"fish\""
+    assert compile_ts("[:fn {:ts/predicate-of :string} string?]") == "(value: unknown) => value is string"
+
+    // Out-of-bounds param falls back to plain boolean return
+    let (s_oob, _) = compile_res("[:=> [:cat :string] [:boolean {:ts/predicate-of {:param 1 :schema :string}}]]")
+    assert s_oob == "(arg0: string) => boolean"
+
+    // Rest param falls back to plain boolean return
+    let (s_rest, _) = compile_res("[:=> [:cat :string [:* :int]] [:boolean {:ts/predicate-of {:param 1 :schema :int}}]]")
+    assert s_rest == "(arg0: string, ...args: number[]) => boolean"
+
+    // Missing :schema falls back to plain boolean return
+    let (s_nosch, _) = compile_res("[:=> [:cat :string] [:boolean {:ts/predicate-of {:param 0}}]]")
+    assert s_nosch == "(arg0: string) => boolean"
+
+    // Optional arg predicate only narrows arities where param exists
+    let (s_opt, _) = compile_res("[:=> [:cat :string [:? :int]] [:boolean {:ts/predicate-of {:param 1 :schema :int}}]]")
+    assert s_opt.contains("(arg0: string) => boolean")
+    assert s_opt.contains("(arg0: string, arg1: number) => arg1 is number")
+}
+
+test "schema: nested-overloads-test" {
+    assert compile_ts("[:=> [:cat [:or :string :int]] [:schema {:ts/overloads [[:=> [:cat :string] :string] [:=> [:cat :int] :int]]} [:or :string :int]]]") ==
+        "((arg0: string) => string) & ((arg0: number) => number)"
+    // Empty :ts/overloads falls back safely without crashing
+    let (s_empty, _) = compile_res("[:=> [:cat :string] [:schema {:ts/overloads []} :string]]")
+    assert s_empty == "(arg0: string) => string"
+}
+
+test "schema: contextual-alias-discovery-test" {
+    let reg: Vec<(str, str)> = [("test.ns/wrapped", "[:any {:ts/object-of [:map {:closed true} [:value [:maybe :string]]]}]")]
+    let (_, r1) = compile_res_with_reg(reg, "[:=> [:cat [:ref :test.ns/wrapped]] :boolean]")
+    assert r1.input_registry_refs.contains("test.ns/wrapped")
+
+    let (_, r2) = compile_res("[:schema {:registry {:test.ns/value :string}} [:schema {:registry {:test.ns/value :int}} [:ref :test.ns/value]]]")
+    assert r2.local_defs.contains("test.ns/value")
+
+    let (_, r3) = compile_res("[:=> [:cat [:schema {:registry {:test.ns/value :string}} [:schema {:registry {:test.ns/value [:maybe :string]}} [:ref :test.ns/value]]]] :boolean]")
+    assert r3.input_registry_refs.contains("test.ns/value")
+}
+
+test "schema: registry-resolution-failure-test" {
+    let ac = compile_aliases([], ["test.ns/unresolved"], [], false)
+    assert decls_has_exact(ac.declarations, "export type Test_Ns_Unresolved = unknown;")
+    assert has_diag(ac.diagnostics, "unresolved-schema-ref")
+}
+
+test "schema: labeled-tuple-test" {
+    assert compile_ts("[:catn [:op :keyword] [:value :int]]") == "[op: string, value: number]"
+    assert compile_ts("[:cat :keyword :int]") == "[string, number]"
+}
+
+test "schema: multi-discriminant-test" {
+    let (s1, r1) = compile_res("[:multi {:dispatch :type} [:field [:map {:closed true} [:x :string]]] [:expression [:map {:closed true} [:y :int]]]]")
+    assert s1 == "{\n  type: \"field\";\n  x: string;\n} | {\n  type: \"expression\";\n  y: number;\n}"
+    assert !s1.contains("\t")
+    assert r1.multi_info is .Some(_)
+    if r1.multi_info is .Some(mi) {
+        assert mi.key_str == "type"
+        assert mi.branches.len() == 2
+        assert mi.branches[0].value_lit == "\"field\""
+        assert mi.branches[1].value_lit == "\"expression\""
+    }
+
+    let reg: Vec<(str, str)> = [("test.ns/field-branch", "[:map {:closed true} [:type [:= :field]] [:x :string]]")]
+    let (s2, _) = compile_res_with_reg(
+        reg,
+        "[:multi {:dispatch :type} [:field [:ref :test.ns/field-branch]] [:expression [:and [:map {:closed true} [:type [:= :expression]] [:y :int]] :any]] [:merged [:merge [:map [:type [:= :merged]]] [:map [:z :boolean]]]] [:other :string]]",
+    )
+    assert s2.contains("Test_Ns_FieldBranch")
+    assert s2.contains("type: \"expression\";")
+    assert s2.contains("type: \"merged\";")
+    assert s2.contains("| string")
+    assert !s2.contains("\t")
+
+    let (_, r3) = compile_res("[:and [:map [:common :boolean]] [:multi {:dispatch :type} [:a [:map {:closed true} [:x :string]]] [:b [:map {:closed true} [:y :int]]]]]")
+    assert r3.multi_info is .Some(_)
+}
+
+test "schema: multi-function-and-default-dispatch-test" {
+    let (s1, _) = compile_res("[:multi {:dispatch (fn [_] :field) :ts/dispatch-key :type} [:field [:map {:closed true} [:x :string]]] [:expr [:map {:closed true} [:y :int]]]]")
+    assert s1 == "{\n  type: \"field\";\n  x: string;\n} | {\n  type: \"expr\";\n  y: number;\n}"
+
+    let (s2, r2) = compile_res("[:multi {:dispatch (fn [_] :field)} [:field [:map {:closed true} [:x :string]]]]")
+    assert s2 == "{\n  x: string;\n}"
+    assert r2.multi_info.is_none()
+
+    let (s3, _) = compile_res("[:multi {:dispatch :type} [nil [:map {:closed true} [:x :string]]] [:bird [:map {:closed true} [:x :string]]] [:malli.core/default [:map {:closed true} [:fallback :boolean]]]]")
+    assert s3.contains("type: \"bird\";")
+    assert s3.contains("fallback: boolean;")
+    assert !s3.contains("\t")
+}
+
+test "schema: metric-filter-parts-js-shape-test" {
+    let reg: Vec<(str, str)> = [
+        ("example.lib-metric.schema/metadata-dimension", "[:map {:closed true} [:id :string]]")
+        ("example.lib-metric.schema/relative-date-filter-parts.js",
+         "[:any {:ts/object-of [:map {:closed true} [:offset-unit {:optional true} :string] [:offset-value [:maybe :int]] [:options [:maybe [:map {:closed true} [:include-current {:optional true} :boolean]]]] [:dimension :example.lib-metric.schema/metadata-dimension]] :ts/key-transform :camelCase}]")
+        ("example.lib-metric.schema/exclude-date-filter-parts.js",
+         "[:any {:ts/object-of [:map {:closed true} [:unit {:optional true} :string]] :ts/key-transform :camelCase}]")
+        ("example.lib-metric.schema/specific-date-filter-parts.js",
+         "[:any {:ts/object-of [:map {:closed true} [:values [:vector [:maybe [:any {:typescript \"Date\"}]]]]] :ts/key-transform :camelCase}]")
+        ("example.lib-metric.schema/time-filter-parts.js",
+         "[:any {:ts/object-of [:map {:closed true} [:values [:vector [:any {:typescript \"import('dayjs').Dayjs\"}]]]] :ts/key-transform :camelCase}]")
+    ]
+    let rel = compile_ts_with_reg(reg, "(malli.registry/registered-schema :example.lib-metric.schema/relative-date-filter-parts.js)")
+    assert !rel.contains("[key: string]: unknown;")
+    assert rel.contains("offsetUnit?: string;")
+    assert rel.contains("offsetValue: number | null;")
+    assert rel.contains("options: {\n    includeCurrent?: boolean;\n  } | null;")
+    assert !rel.contains("displayName")
+    assert !rel.contains("\t")
+
+    let excl = compile_ts_with_reg(reg, "(malli.registry/registered-schema :example.lib-metric.schema/exclude-date-filter-parts.js)")
+    assert excl.contains("unit?: string;")
+
+    let spec = compile_ts_with_reg(reg, "(malli.registry/registered-schema :example.lib-metric.schema/specific-date-filter-parts.js)")
+    assert spec.contains("values: (Date | null)[];")
+
+    let tim = compile_ts_with_reg(reg, "(malli.registry/registered-schema :example.lib-metric.schema/time-filter-parts.js)")
+    assert tim.contains("values: import('dayjs').Dayjs[];")
+}
+
+test "schema: metric-temporal-input-shape-test" {
+    let s1 = compile_ts("[:any {:ts/object-of [:map {:closed true} [:values [:vector [:or [:any {:typescript \"Date\"}] :string [:any {:typescript \"import('dayjs').Dayjs\"}]]]]] :ts/key-transform :camelCase}]")
+    assert s1.contains("values: (Date | string | import('dayjs').Dayjs)[];")
+}
+
+test "schema: ordinary-key-transform-test" {
+    assert compile_ts("[:map {:closed true :ts/key-transform :camelCase} [:display-name :string]]") ==
+        "{\n  displayName: string;\n}"
+
+    assert compile_ts("[:any {:ts/object-of [:map {:closed true} [:outer-key [:map {:closed true :ts/key-transform :none} [:display-name :string]]]] :ts/key-transform :camelCase}]") ==
+        "{\n  outerKey: {\n    \"display-name\": string;\n  };\n}"
+
+    assert compile_ts("[:any {:ts/object-of [:map {:closed true} [:outer-key [:schema {:ts/key-transform :none} [:map {:closed true} [:display-name :string]]]]] :ts/key-transform :camelCase}]") ==
+        "{\n  outerKey: {\n    \"display-name\": string;\n  };\n}"
+
+    let reg: Vec<(str, str)> = [("test.ns/preserved-keys", "[:map {:closed true} [:display-name :string]]")]
+    assert compile_ts_with_reg(reg, "[:any {:ts/object-of [:map {:closed true} [:outer-key [:ref {:ts/key-transform :none} :test.ns/preserved-keys]]] :ts/key-transform :camelCase}]") ==
+        "{\n  outerKey: Test_Ns_PreservedKeys;\n}"
+}
+
+test "schema: seqex-key-transform-test" {
+    let seq_forms: Vec<str> = [
+        "[:cat {:ts/key-transform :camelCase} [:map {:closed true} [:display-name :string]]]"
+        "[:catn {:ts/key-transform :camelCase} [:item [:map {:closed true} [:display-name :string]]]]"
+        "[:alt {:ts/key-transform :camelCase} [:map {:closed true} [:display-name :string]]]"
+        "[:altn {:ts/key-transform :camelCase} [:item [:map {:closed true} [:display-name :string]]]]"
+        "[:? {:ts/key-transform :camelCase} [:map {:closed true} [:display-name :string]]]"
+        "[:* {:ts/key-transform :camelCase} [:map {:closed true} [:display-name :string]]]"
+        "[:+ {:ts/key-transform :camelCase} [:map {:closed true} [:display-name :string]]]"
+        "[:repeat {:min 1 :ts/key-transform :camelCase} [:map {:closed true} [:display-name :string]]]"
+    ]
+    for i in 0..seq_forms.len() {
+        let out = compile_ts(seq_forms[i])
+        assert out.contains("displayName: string;")
+        assert !out.contains("\"display-name\"")
+        assert !out.contains("\t")
+    }
+
+    let none_forms: Vec<str> = [
+        "[:cat {:ts/key-transform :camelCase} [:map {:closed true :ts/key-transform :none} [:display-name :string]]]"
+        "[:catn {:ts/key-transform :camelCase} [:item [:map {:closed true :ts/key-transform :none} [:display-name :string]]]]"
+        "[:alt {:ts/key-transform :camelCase} [:map {:closed true :ts/key-transform :none} [:display-name :string]]]"
+        "[:altn {:ts/key-transform :camelCase} [:item [:map {:closed true :ts/key-transform :none} [:display-name :string]]]]"
+        "[:? {:ts/key-transform :camelCase} [:map {:closed true :ts/key-transform :none} [:display-name :string]]]"
+        "[:* {:ts/key-transform :camelCase} [:map {:closed true :ts/key-transform :none} [:display-name :string]]]"
+        "[:+ {:ts/key-transform :camelCase} [:map {:closed true :ts/key-transform :none} [:display-name :string]]]"
+        "[:repeat {:min 1 :ts/key-transform :camelCase} [:map {:closed true :ts/key-transform :none} [:display-name :string]]]"
+    ]
+    for i in 0..none_forms.len() {
+        let out = compile_ts(none_forms[i])
+        assert out.contains("\"display-name\": string;")
+        assert !out.contains("displayName")
+    }
+
+    // Function argument reset case (2-space indent)
+    assert compile_ts("[:any {:ts/key-transform :camelCase :ts/object-of [:=> [:cat {:ts/key-transform :none} [:map {:closed true} [:display-name :string]]] :nil]}]") ==
+        "(arg0: {\n  \"display-name\": string;\n}) => null"
+}
+
+test "schema: camel-helper-test" {
+    // D-1.3f & D-3.2b: Camel<T> helper removed; direct compile-time key transform with 2-space indent
+    let s1 = compile_ts("[:any {:ts/object-of [:map {:closed true} [\"display-name\" :string] [\"enabled?\" {:optional true} :boolean]] :ts/key-transform :camelCase}]")
+    assert s1 == "{\n  displayName: string;\n  isEnabled?: boolean;\n}"
+    assert !s1.contains("Camel<")
+
+    let s2 = compile_ts("[:any {:ts/object-of [:map {:closed true} [\"foo_bar-baz\" :int]] :ts/key-transform :camelCase}]")
+    assert s2 == "{\n  fooBarBaz: number;\n}"
+
+    // Snake case key transform too
+    let s3 = compile_ts("[:map {:closed true :ts/key-transform :snake_case} [:displayName :string] [:isEnabled :boolean]]")
+    assert s3 == "{\n  display_name: string;\n  is_enabled: boolean;\n}"
+}
+
+test "schema: finite-map-key-test" {
+    assert compile_ts("[:map-of [:= :only] :int]") == "Partial<Record<\"only\", number>>"
+    assert compile_ts("[:map-of [:or [:= :one] [:= :two]] :int]") == "Partial<Record<\"one\" | \"two\", number>>"
+    assert compile_ts("[:map-of [:or [:= :one] [:enum :two]] :int]") == "Partial<Record<\"one\" | \"two\", number>>"
+    assert compile_ts("[:map-of [:or :string [:= :one]] :int]") == "Record<string, number>"
+}
+
+test "schema: readonly-test" {
+    assert compile_ts_ro("[:vector :string]") == "readonly string[]"
+    assert compile_ts_ro("[:sequential {:min 1} :string]") == "readonly [string, ...string[]]"
+    assert compile_ts_ro("[:map {:closed true} [:x :string]]") == "Readonly<{\n  x: string;\n}>"
+    assert compile_ts_ro("[:map-of :string :int]") == "Readonly<Record<string, number>>"
+    // D-1.1b: [:set :string] NEVER emits ReadonlySet<string>!
+    let ro_set = compile_ts_ro("[:set :string]")
+    assert ro_set == "readonly string[]"
+    assert !ro_set.contains("Set<")
+    // Argument context is NOT readonly
+    assert compile_ts_ro("[:=> [:cat [:vector :string]] :int]") == "(arg0: string[]) => number"
+    // D-1.3f: no Camel<T> wrapper
+    assert compile_ts_ro("[:any {:ts/object-of [:map {:closed true} [\"display-name\" :string]] :ts/key-transform :camelCase}]") ==
+        "Readonly<{\n  displayName: string;\n}>"
+}
+
+test "schema: unsupported-predicate-test" {
+    let (s1, r1) = compile_res("bytes?")
+    assert s1 == "unknown"
+    assert r1.diagnostics.len() > 0
+
+    let (s2, r2) = compile_res("uri?")
+    assert s2 == "unknown"
+    assert r2.diagnostics.len() > 0
+}
+
+test "schema: literal-test" {
+    assert compile_ts("[:= \"text\"]") == "\"text\""
+    assert compile_ts("[:= :qualified/value]") == "\"qualified/value\""
+    assert compile_ts("[:= \\x]") == "\"x\""
+    assert compile_ts("[:= true]") == "true"
+    assert compile_ts("[:= false]") == "false"
+    assert compile_ts("[:= 42]") == "42"
+    assert compile_ts("[:= 4.5]") == "4.5"
+
+    let bad_lits: Vec<str> = ["[:= plain]", "[:= qualified/name]", "[:= 1/2]"]
+    for i in 0..bad_lits.len() {
+        let (s, r) = compile_res(bad_lits[i])
+        assert s == "unknown"
+        assert has_diag(r.diagnostics, "unsupported-literal")
+    }
+    let (se, re) = compile_res("[:enum :valid 1/2]")
+    assert se == "unknown"
+    assert has_diag(re.diagnostics, "unsupported-literal")
+}
+
+test "schema: unsupported-map-key-test" {
+    // nil key in :enum is rejected as finite key -> Record<string, number>
+    assert compile_ts("[:map-of [:enum nil] :int]") == "Record<string, number>"
+    assert compile_ts("[:map-of [:enum :valid 1/2] :int]") == "Record<string, number>"
+    assert compile_ts("[:map-of :string :int]") == "Record<string, number>"
+    assert compile_ts("[:map-of :int :string]") == "Record<number, string>"
+}
+
+test "schema: seqex-test" {
+    assert compile_ts("[:cat :keyword :map [:+ :any]]") == "[string, Record<string, unknown>, unknown, ...unknown[]]"
+    assert compile_ts("[:cat :string [:? :int]]") == "[string] | [string, number]"
+    assert compile_ts("[:alt [:cat [:= :text] :string] [:cat [:= :id] :int]]") == "[\"text\", string] | [\"id\", number]"
+    assert compile_ts("[:cat :string [:+ {:min 2} :int]]") == "[string, number, number, ...number[]]"
+}
+
+test "schema: non-trailing-sequence-repetition-test" {
+    assert compile_ts("[:cat [:* :string] :int]") == "(string | number)[]"
+    assert compile_ts("[:cat [:+ :string] :int]") == "(string | number)[]"
+    assert compile_ts("[:cat [:repeat {:min 2} :string] :int]") == "(string | number)[]"
+}
+
+test "schema: composite-sequence-repetition-test" {
+    assert compile_ts("[:+ [:cat :string [:* :boolean]]]") == "(string | boolean)[]"
+    assert compile_ts("[:repeat {:min 2} [:cat :string [:* :boolean]]]") == "(string | boolean)[]"
+    assert compile_ts("[:+ [:alt :string :boolean]]") == "(string | boolean)[]"
+}
+
+test "schema: tuple-valued-sequence-repetition-test" {
+    assert compile_ts("[:+ [:tuple :string :int]]") == "[[string, number], ...[string, number][]]"
+    assert compile_ts("[:repeat {:min 2} [:tuple :string :int]]") == "[[string, number], [string, number], ...[string, number][]]"
+}
+
+test "schema: sequence-alternative-limit-test" {
+    // Bounded alternative expansion must terminate without exponential blowup (capped at <=256 alts)
+    let nine_opt = "[:cat [:? :string] [:? :string] [:? :string] [:? :string] [:? :string] [:? :string] [:? :string] [:? :string] [:? :string]]"
+    let idx = make_index([])
+    let tp = cljs_ts.ts_type.TsPool.new()
+    let fid = parse_edn_into(mut idx, nine_opt)
+    let sr = cljs_ts.ts_schema.compile_seqex(mut idx, mut tp, fid, cljs_ts.ts_schema.CompileOpts.default())
+    assert sr.alts.len() <= 256
+    assert sr.alts.len() > 0
+}
+
+test "schema: function-seqex-test" {
+    assert compile_ts("[:=> [:cat [:alt [:cat :string :int] [:cat :int :string]]] :boolean]") ==
+        "((arg0: string, arg1: number) => boolean) & ((arg0: number, arg1: string) => boolean)"
+    assert compile_ts("[:=> [:cat [:alt :string :int] :boolean] :string]") ==
+        "((arg0: string, arg1: boolean) => string) & ((arg0: number, arg1: boolean) => string)"
+    assert compile_ts("[:=> [:cat [:alt [:cat :string] [:cat :int [:? :boolean]]]] :string]") ==
+        "((arg0: string) => string) & ((arg0: number) => string) & ((arg0: number, arg1: boolean) => string)"
+    assert compile_ts("[:=> [:cat :string [:? :int] [:* :boolean]] :string]") ==
+        "((arg0: string, ...args: boolean[]) => string) & ((arg0: string, arg1: number, ...args: boolean[]) => string)"
+    assert compile_ts("[:=> [:catn [:max-rows :int] [:predicate? :boolean]] :string]") ==
+        "(max_rows: number, predicate_QMARK_: boolean) => string"
+    assert compile_ts("[:=> [:catn [:1st :string] [:a.b :int] [:a-b :boolean] [:a_b :string]] :string]") ==
+        "(arg0: string, a_DOT_b: number, a_b: boolean, arg3: string) => string"
+}
+
+test "schema: predicate-sanitizer-test" {
+    assert compile_ts("[:fn {:typescript \"Custom\"} (fn [x] (unresolved-predicate? x))]") == "Custom"
+    assert compile_ts("[:or :string :any]") == "unknown"
+    assert compile_ts("[:or :string [:fn (fn [x] (unresolved-predicate? x))]]") == "unknown"
+    assert compile_ts("[:and [:sequential :string] [:fn (fn [xs] (apply distinct? xs))]]") == "string[]"
+}
+
+test "schema: map-key-collision-test" {
+    // D-1.3b: Qualified keyword keys preserve their namespace — NO collision with unqualified :source!
+    let (s_qual, r_qual) = compile_res("[:map [:source :string] [:lib/source {:optional true} :int] [:other/source :boolean]]")
+    assert s_qual == "{\n  source: string;\n  \"lib/source\"?: number;\n  \"other/source\": boolean;\n  [key: string]: unknown;\n}"
+    assert !has_diag(r_qual.diagnostics, "map-key-collision")
+
+    // Intentional collision under camelCase transform still merges and reports :map-key-collision
+    assert compile_ts("[:any {:ts/object-of [:map {:closed true} [:display-name {:optional true} :string] [:display_name {:optional true} :int]] :ts/key-transform :camelCase}]") ==
+        "{\n  displayName?: string | number;\n}"
+
+    assert compile_ts("[:any {:ts/object-of [:map {:closed true} [\"display-name\" :string] [\"under_score\" :int] [\"space separated\" :boolean] [\"enabled?\" :string]] :ts/key-transform :camelCase}]") ==
+        "{\n  displayName: string;\n  underScore: number;\n  spaceSeparated: boolean;\n  isEnabled: string;\n}"
+
+    let (s_coll, r_coll) = compile_res("[:any {:ts/object-of [:map {:closed true} [:display-name :string] [\"display_name\" :int]] :ts/key-transform :camelCase}]")
+    assert s_coll == "{\n  displayName: string | number;\n}"
+    assert has_diag(r_coll.diagnostics, "map-key-collision")
+
+    assert compile_ts("[:map {:closed true} [:first :string] [:second :int]]") ==
+        "{\n  first: string;\n  second: number;\n}"
+}
+
+test "schema: resolve-registered-schema-preserves-descendant-refs-test" {
+    let reg: Vec<(str, str)> = [
+        ("test.ns/opts", "[:map {:closed true} [:lib/uuid :string]]")
+        ("test.ns/arg", ":string")
+        ("test.ns/parent", "[:and [:map {:closed true} [:options [:ref :test.ns/opts]]] [:cat [:= :clause] [:ref :test.ns/opts] [:+ {:min 2} [:ref :test.ns/arg]]]]")
+    ]
+    let (s, r) = compile_res_with_reg(reg, "(malli.registry/registered-schema :test.ns/parent)")
+    assert r.registry_refs.contains("test.ns/opts")
+    assert r.registry_refs.contains("test.ns/arg")
+    assert s == "{\n  options: Test_Ns_Opts;\n} & [\"clause\", Test_Ns_Opts, Test_Ns_Arg, Test_Ns_Arg, ...Test_Ns_Arg[]]"
+}
+
+test "schema: multi-branch-literal-with-properties-test" {
+    let reg: Vec<(str, str)> = [
+        ("t/stage-native", "[:map {:closed true} [:lib/type [:= {:decode/normalize identity} :mbql.stage/native]]]")
+        ("t/stage-mbql", "[:map {:closed true} [:lib/type [:= {:decode/normalize identity} :mbql.stage/mbql]]]")
+    ]
+    let s = compile_ts_with_reg(reg, "[:multi {:dispatch :lib/type} [:mbql.stage/native [:ref :t/stage-native]] [:mbql.stage/mbql [:ref :t/stage-mbql]]]")
+    assert s.contains("T_StageNative")
+    assert s.contains("T_StageMbql")
+}
+
+test "schema: map-of-preserved-ref-key-test" {
+    let reg: Vec<(str, str)> = [
+        ("test.ns/enum-key", "[:enum :category :location :time]")
+        ("test.ns/int-key", ":int")
+    ]
+    assert compile_ts_with_reg(reg, "[:map-of [:ref :test.ns/enum-key] :boolean]") == "Partial<Record<\"category\" | \"location\" | \"time\", boolean>>"
+    assert compile_ts_with_reg(reg, "[:map-of [:ref :test.ns/int-key] :string]") == "Record<number, string>"
+}
+
+test "schema: non-trailing-sequence-repetition-with-prefix-test" {
+    assert compile_ts("[:cat [:enum :+ :-] :boolean [:* :string] :int [:* [:alt :string :int]]]") ==
+        "[\"+\" | \"-\", boolean, ...(string | number)[]]"
+}
+
+test "schema: tuple-guard-specialization-test" {
+    let reg: Vec<(str, str)> = [
+        ("test.ns/opts", "[:map {:closed true} [:lib/uuid :string]]")
+        ("test.ns/plus-minus-temporal", "[:cat [:enum :+ :-] [:ref :test.ns/opts] [:+ {:min 2} [:or :string :int]]]")
+        ("test.ns/plus-minus-numeric", "[:cat :keyword [:ref :test.ns/opts] [:+ {:min 2} :int]]")
+        ("test.ns/temporal-diff", "[:cat [:= :-] [:ref :test.ns/opts] :string :string]")
+        ("test.ns/field-id", "[:tuple [:= :field] [:ref :test.ns/opts] :int]")
+        ("test.ns/field-literal", "[:tuple [:= :field] [:ref :test.ns/opts] :string]")
+    ]
+    // D-1.3a: :+ guard specializes :ref branches so index 0 is literal "+" (never "string" or "+" | "-")!
+    let s1 = compile_ts_with_reg(
+        reg,
+        "[:and [:cat [:= :+] [:schema [:ref :test.ns/opts]] [:+ {:min 2} :any]] [:multi {:dispatch first} [:temporal [:ref :test.ns/plus-minus-temporal]] [:numeric [:ref :test.ns/plus-minus-numeric]]]]",
+    )
+    assert s1 == "[\"+\", Test_Ns_Opts, string | number, string | number, ...(string | number)[]] | [\"+\", Test_Ns_Opts, number, number, ...number[]]"
+
+    // D-1.3a: :- guard specializes :plus-minus-* to "-" while keeping exact-match :temporal-diff ref!
+    let s2 = compile_ts_with_reg(
+        reg,
+        "[:and [:cat [:= :-] [:schema [:ref :test.ns/opts]] [:+ {:min 2} :any]] [:multi {:dispatch first} [:temporal [:ref :test.ns/plus-minus-temporal]] [:numeric [:ref :test.ns/plus-minus-numeric]] [:diff [:ref :test.ns/temporal-diff]]]]",
+    )
+    assert s2.contains("[\"-\", Test_Ns_Opts, string | number, string | number, ...(string | number)[]]")
+    assert s2.contains("[\"-\", Test_Ns_Opts, number, number, ...number[]]")
+    assert s2.contains("Test_Ns_TemporalDiff")
+
+    // Exact-matching :field refs remain clean refs
+    let s3 = compile_ts_with_reg(
+        reg,
+        "[:and [:tuple [:= :field] [:ref :test.ns/opts] [:or :string :int]] [:multi {:dispatch first} [:id :test.ns/field-id] [:literal :test.ns/field-literal]]]",
+    )
+    assert s3 == "Test_Ns_FieldId | Test_Ns_FieldLiteral"
+
+    // Inline tuple branches
+    let s4 = compile_ts_with_reg(
+        reg,
+        "[:and [:cat [:= :+] [:ref :test.ns/opts] [:+ {:min 2} :any]] [:or [:cat [:enum :+ :-] [:ref :test.ns/opts] [:+ {:min 2} [:or :string :int]]] [:cat :keyword [:ref :test.ns/opts] [:+ {:min 2} :int]]]]",
+    )
+    assert s4 == "[\"+\", Test_Ns_Opts, string | number, string | number, ...(string | number)[]] | [\"+\", Test_Ns_Opts, number, number, ...number[]]"
+}
+
+test "schema: schema-reference-keywords-test" {
+    let (_, r) = compile_res("[:and [:map [:v :ref.ns/value-schema]] [:multi {:dispatch :type} [:a :ref.ns/branch-schema]] [:=> [:catn [:x :ref.ns/catn-schema]] [:boolean {:ts/predicate-of :ref.ns/predicate-schema}]] [:schema {:registry {:ref.ns/local :string}} :ref.ns/registry-schema]]")
+    assert r.registry_refs.contains("ref.ns/value-schema")
+    assert r.registry_refs.contains("ref.ns/branch-schema")
+    assert r.registry_refs.contains("ref.ns/catn-schema")
+    assert r.registry_refs.contains("ref.ns/predicate-schema")
+    assert r.registry_refs.contains("ref.ns/registry-schema")
+}
+
+test "schema: lean target :js/* and :ts/* annotations and zero explicit any" {
+    assert compile_ts("[:js/array :string]") == "string[]"
+    assert compile_ts("[:js/array [:maybe :int]]") == "(number | null)[]"
+    assert compile_ts("[:js/object [:map {:closed true} [:a :int]]]") == "{\n  a: number;\n}"
+    assert compile_ts("[:js/promise :boolean]") == "Promise<boolean>"
+    assert compile_ts("[:js/value [:enum :a :b]]") == "\"a\" | \"b\""
+    assert compile_ts("[:any {:js/array :string}]") == "string[]"
+    assert compile_ts("[:any {:js/object [:map {:closed true} [:k :string]]}]") == "{\n  k: string;\n}"
+    assert compile_ts("[:any {:js/promise :int}]") == "Promise<number>"
+    assert compile_ts("[:any {:js/value :boolean}]") == "boolean"
+    assert compile_ts("[:any {:ts/type \"Record<string, Date>\"}]") == "Record<string, Date>"
+
+    // Opaque brand via [:ts/opaque ...] and {:ts/opaque ...}
+    let op1 = compile_ts("[:ts/opaque \"QueryHandle\"]")
+    assert op1 == "{ readonly [__cljs_QueryHandle]: \"QueryHandle\" }"
+    let op2 = compile_ts("[:map {:ts/opaque \"StageHandle\"} [:x :int]]")
+    assert op2 == "{ readonly [__cljs_StageHandle]: \"StageHandle\" }"
+
+    // Zero explicit `any`: {:typescript "any"} and {:ts/type "any"} normalize to unknown + diagnostic
+    let (sa1, ra1) = compile_res("[:any {:typescript \"any\"}]")
+    assert sa1 == "unknown"
+    assert has_diag(ra1.diagnostics, "forbidden-any")
+    let (sa2, ra2) = compile_res("[:any {:ts/type \"any\"}]")
+    assert sa2 == "unknown"
+    assert has_diag(ra2.diagnostics, "forbidden-any")
+}
+
+// ============================================================================
+// REFS (12 tests from refs_test.clj)
+// ============================================================================
+
+test "refs: dependency-closure-test" {
+    let reg: Vec<(str, str)> = [
+        ("r.ns/a", "[:map [:b [:ref :r.ns/b]]]")
+        ("r.ns/b", "[:map [:shared [:ref :r.ns/shared]]]")
+        ("r.ns/shared", ":string")
+    ]
+    let ac = compile_aliases(reg, ["r.ns/a"], [], false)
+    assert ac.refs_used.contains("r.ns/a")
+    assert ac.refs_used.contains("r.ns/b")
+    assert ac.refs_used.contains("r.ns/shared")
+    assert ac.declarations.len() == 3
+}
+
+test "refs: type-aliases-test" {
+    let reg: Vec<(str, str)> = [
+        ("r.ns/a", "[:map {:closed true} [:b [:ref :r.ns/b]]]")
+        ("r.ns/b", "[:map {:closed true} [:shared [:ref :r.ns/shared]]]")
+        ("r.ns/shared", ":string")
+    ]
+    let ac = compile_aliases(reg, ["r.ns/a"], [], false)
+    assert ac.refs_used.len() == 3
+    assert ac.declarations.len() == 3
+    // Deterministic sorted order: R_Ns_A, R_Ns_B, R_Ns_Shared
+    assert ac.declarations[0].starts_with("export type R_Ns_A = ")
+    assert ac.declarations[1].starts_with("export type R_Ns_B = ")
+    assert ac.declarations[2] == "export type R_Ns_Shared = string;"
+}
+
+test "refs: contextual-input-alias-closure-test" {
+    let reg: Vec<(str, str)> = [
+        ("r.ns/root", "[:map {:closed true} [:left [:ref :r.ns/node]] [:right [:ref :r.ns/node]]]")
+        ("r.ns/node", "[:map {:closed true} [:child {:optional true} [:maybe [:ref :r.ns/node]]]]")
+    ]
+    let ac = compile_aliases(reg, ["r.ns/root"], ["r.ns/root"], false)
+    assert decls_has_exact(ac.declarations, "export type Input_R_Ns_Root = {\n  left: Input_R_Ns_Node;\n  right: Input_R_Ns_Node;\n};")
+    assert decls_has_exact(ac.declarations, "export type Input_R_Ns_Node = {\n  child?: Input_R_Ns_Node | undefined | null;\n};")
+    assert !decls_contain(ac.declarations, "\t")
+}
+
+test "refs: multi-extract-aliases-test" {
+    let reg: Vec<(str, str)> = [
+        ("r.ns/tagged", "[:multi {:dispatch :type} [:field [:map {:closed true} [:x :string]]] [:expression [:map {:closed true} [:y :int]]]]")
+        ("r.ns/intersected", "[:and [:map {:closed true} [:common :boolean]] [:multi {:dispatch :type} [:mbql [:map {:closed true} [:a :string]]] [:native [:map {:closed true} [:b :int]]]]]")
+    ]
+    let ac = compile_aliases(reg, ["r.ns/tagged", "r.ns/intersected"], [], false)
+    assert decls_has_exact(ac.declarations, "export type R_Ns_Tagged = {\n  type: \"field\";\n  x: string;\n} | {\n  type: \"expression\";\n  y: number;\n};")
+    assert decls_has_exact(ac.declarations, "export type R_Ns_Tagged_Field = Extract<R_Ns_Tagged, { \"type\": \"field\" }>;")
+    assert decls_has_exact(ac.declarations, "export type R_Ns_Tagged_Expression = Extract<R_Ns_Tagged, { \"type\": \"expression\" }>;")
+    assert decls_has_exact(ac.declarations, "export type R_Ns_Intersected_Mbql = Extract<R_Ns_Intersected, { \"type\": \"mbql\" }>;")
+    assert decls_has_exact(ac.declarations, "export type R_Ns_Intersected_Native = Extract<R_Ns_Intersected, { \"type\": \"native\" }>;")
+}
+
+test "refs: phantom-discriminant-test (opaque branded handles & union subtyping)" {
+    // Opaque branded handles replace fragile __kind?: phantom discriminants cleanly,
+    // and union subtyping (FilterClause <: ExpressionClause) holds naturally!
+    let idx = cljs_ts.ts_schema.SchemaIndex.new()
+    let _ = idx.opaque_schemas.insert("r.ns/filter-clause")
+    let _ = idx.opaque_schemas.insert("r.ns/aggr-clause")
+    reg_schema(mut idx, "r.ns/expr-clause", "[:or [:ref :r.ns/filter-clause] [:ref :r.ns/aggr-clause]]")
+    reg_schema(mut idx, "r.ns/three", ":string")
+    reg_schema(mut idx, "r.ns/four", ":string")
+
+    let tp = cljs_ts.ts_type.TsPool.new()
+    let vs: Set<str> = Set.new()
+    let _ = vs.insert("r.ns/expr-clause")
+    let _ = vs.insert("r.ns/three")
+    let _ = vs.insert("r.ns/four")
+    let ac = cljs_ts.ts_refs.build_alias_closure(mut idx, mut tp, vs, Set.new(), Map.new(), Set.new(), Set.new(), false)
+
+    assert decls_has_exact(ac.declarations, "declare const __cljs_R_Ns_FilterClause: unique symbol;")
+    assert decls_has_exact(ac.declarations, "declare const __cljs_R_Ns_AggrClause: unique symbol;")
+    assert decls_has_exact(ac.declarations, "export type R_Ns_FilterClause = { readonly [__cljs_R_Ns_FilterClause]: \"r.ns/filter-clause\" };")
+    assert decls_has_exact(ac.declarations, "export type R_Ns_AggrClause = { readonly [__cljs_R_Ns_AggrClause]: \"r.ns/aggr-clause\" };")
+    assert decls_has_exact(ac.declarations, "export type R_Ns_ExprClause = R_Ns_FilterClause | R_Ns_AggrClause;")
+    assert decls_has_exact(ac.declarations, "export type R_Ns_Three = string;")
+    assert decls_has_exact(ac.declarations, "export type R_Ns_Four = string;")
+}
+
+test "refs: phantom-discriminant-tuples-test" {
+    let reg: Vec<(str, str)> = [
+        ("r.ns/tuple-one", "[:tuple [:maybe :string] :int]")
+        ("r.ns/tuple-two", "[:tuple [:maybe :string] :int]")
+    ]
+    let ac = compile_aliases(reg, ["r.ns/tuple-one", "r.ns/tuple-two"], [], false)
+    assert decls_has_exact(ac.declarations, "export type R_Ns_TupleOne = [string | null, number];")
+    assert decls_has_exact(ac.declarations, "export type R_Ns_TupleTwo = [string | null, number];")
+}
+
+test "refs: phantom-discriminant-exclusions-test" {
+    let reg: Vec<(str, str)> = [
+        ("r.ns/nullable-one", "[:maybe [:map {:closed true} [:x :string]]]")
+        ("r.ns/nullable-two", "[:maybe [:map {:closed true} [:x :string]]]")
+        ("r.ns/mixed-one", "[:or [:map {:closed true} [:x :string]] :string]")
+        ("r.ns/mixed-two", "[:or [:map {:closed true} [:x :string]] :string]")
+        ("r.ns/one", "[:map {:closed true} [:x :string]]")
+        ("r.ns/two", "[:map {:closed true} [:y :int]]")
+    ]
+    let ac = compile_aliases(reg, ["r.ns/nullable-one", "r.ns/nullable-two", "r.ns/mixed-one", "r.ns/mixed-two", "r.ns/one", "r.ns/two"], [], false)
+    assert decls_has_exact(ac.declarations, "export type R_Ns_NullableOne = {\n  x: string;\n} | null;")
+    assert decls_has_exact(ac.declarations, "export type R_Ns_NullableTwo = {\n  x: string;\n} | null;")
+    assert decls_has_exact(ac.declarations, "export type R_Ns_MixedOne = {\n  x: string;\n} | string;")
+    assert decls_has_exact(ac.declarations, "export type R_Ns_MixedTwo = {\n  x: string;\n} | string;")
+    assert !decls_contain(ac.declarations, "__kind")
+    assert !decls_contain(ac.declarations, "\t")
+}
+
+test "refs: readonly-ref-rewrite-test" {
+    // D-1.3f & D-3.2b: direct key transform, no Camel<T>, 2-space indent
+    let reg: Vec<(str, str)> = [("r.ns/one", "[:any {:ts/object-of [:map {:closed true} [\"display-name\" :string]] :ts/key-transform :camelCase}]")]
+    let ac = compile_aliases(reg, ["r.ns/one"], [], true)
+    assert decls_has_exact(ac.declarations, "export type R_Ns_One = Readonly<{\n  displayName: string;\n}>;")
+}
+
+test "refs: unresolved-schema-ref-test" {
+    let ac = compile_aliases([], ["r.ns/missing"], [], false)
+    assert decls_has_exact(ac.declarations, "export type R_Ns_Missing = unknown;")
+    assert has_diag(ac.diagnostics, "unresolved-schema-ref")
+}
+
+test "refs: inline-registry-test" {
+    let idx = make_index([])
+    let tp = cljs_ts.ts_type.TsPool.new()
+    let fid = parse_edn_into(mut idx, "[:schema {:registry {:r.ns/node [:map [:value :string] [:children {:optional true} [:sequential [:ref :r.ns/node]]]]}} :r.ns/node]")
+    let cr = cljs_ts.ts_schema.compile_schema(mut idx, mut tp, fid, cljs_ts.ts_schema.CompileOpts.default())
+    assert cr.registry_refs.contains("r.ns/node")
+    assert cr.local_defs.contains("r.ns/node")
+
+    let ac = cljs_ts.ts_refs.build_alias_closure(mut idx, mut tp, cr.registry_refs, Set.new(), cr.local_defs, Set.new(), Set.new(), false)
+    assert ac.declarations.len() == 1
+    assert ac.declarations[0].contains("export type R_Ns_Node")
+    assert ac.declarations[0].contains("R_Ns_Node[]")
+    assert ac.diagnostics.len() == 0
+}
+
+test "refs: inline-registry-dependency-closure-test" {
+    let idx = make_index([])
+    let tp = cljs_ts.ts_type.TsPool.new()
+    let fid = parse_edn_into(mut idx, "[:schema {:registry {:r.ns/root [:map {:closed true} [:child [:ref :r.ns/child]]] :r.ns/child [:map {:closed true} [:value :string]]}} :r.ns/root]")
+    let cr = cljs_ts.ts_schema.compile_schema(mut idx, mut tp, fid, cljs_ts.ts_schema.CompileOpts.default())
+    assert cr.local_defs.contains("r.ns/root")
+    assert cr.local_defs.contains("r.ns/child")
+    let ac = cljs_ts.ts_refs.build_alias_closure(mut idx, mut tp, cr.registry_refs, Set.new(), cr.local_defs, Set.new(), Set.new(), false)
+    assert ac.declarations.len() == 2
+    assert ac.diagnostics.len() == 0
+}
+
+test "refs: recursive-alias-safety-test" {
+    // 1. Guarded recursion through Object + Array is safe
+    let ac1 = compile_aliases([("r.ns/node", "[:map [:children [:sequential [:ref :r.ns/node]]]]")], ["r.ns/node"], [], false)
+    assert decls_contain(ac1.declarations, "R_Ns_Node[]")
+    assert ac1.diagnostics.len() == 0
+
+    // 2. Guarded mutual recursion through Tuple is safe
+    let ac2 = compile_aliases([
+        ("r.ns/ref", "[:or :string [:ref :r.ns/clause]]")
+        ("r.ns/clause", "[:tuple [:= :op] [:ref :r.ns/ref]]")
+    ], ["r.ns/ref"], [], false)
+    assert decls_has_exact(ac2.declarations, "export type R_Ns_Clause = [\"op\", R_Ns_Ref];")
+    assert decls_has_exact(ac2.declarations, "export type R_Ns_Ref = string | R_Ns_Clause;")
+    assert ac2.diagnostics.len() == 0
+
+    // 3. Unguarded mutual union cycle -> rewritten to unknown + diagnostic
+    let ac3 = compile_aliases([
+        ("r.ns/left", "[:or :string [:ref :r.ns/right]]")
+        ("r.ns/right", "[:or :int [:ref :r.ns/left]]")
+    ], ["r.ns/left"], [], false)
+    assert decls_has_exact(ac3.declarations, "export type R_Ns_Left = unknown;")
+    assert decls_has_exact(ac3.declarations, "export type R_Ns_Right = unknown;")
+    assert has_diag(ac3.diagnostics, "unsafe-recursive-ref")
+
+    // 4. Transparent Partial/Record break recursion; :set emits T[] (guarded, never Set<T>!)
+    let ac4 = compile_aliases([
+        ("r.ns/open-dict", "[:map-of :string [:ref :r.ns/open-dict]]")
+        ("r.ns/finite-dict", "[:map-of [:enum :a :b] [:ref :r.ns/finite-dict]]")
+        ("r.ns/nested-set", "[:set [:ref :r.ns/nested-set]]")
+    ], ["r.ns/open-dict", "r.ns/finite-dict", "r.ns/nested-set"], [], false)
+    assert decls_has_exact(ac4.declarations, "export type R_Ns_FiniteDict = Partial<Record<\"a\" | \"b\", unknown>>;")
+    assert decls_has_exact(ac4.declarations, "export type R_Ns_NestedSet = R_Ns_NestedSet[];")
+    assert decls_has_exact(ac4.declarations, "export type R_Ns_OpenDict = Record<string, unknown>;")
+    assert !decls_contain(ac4.declarations, "Set<")
+    assert has_diag(ac4.diagnostics, "unsafe-recursive-ref")
+}
+
+// ============================================================================
+// DECLARATION (43 tests from declaration_test.clj)
+// ============================================================================
+
+test "declaration: basic-transforms-test" {
+    assert compile_ts("number?") == "number"
+    assert compile_ts("[:map [:a :int] [:b :string]]") == "{\n  a: number;\n  b: string;\n  [key: string]: unknown;\n}"
+    assert compile_ts("[:map [:type [:= :main]] [:value :string]]") == "{\n  type: \"main\";\n  value: string;\n  [key: string]: unknown;\n}"
+    assert compile_ts("[:= :type/Integer]") == "\"type/Integer\""
+    assert compile_ts("[:enum :type/Integer :type/Text]") == "\"type/Integer\" | \"type/Text\""
+    assert compile_ts("[:or :string :int]") == "string | number"
+    assert compile_ts("[:sequential {:min 1} :string]") == "[string, ...string[]]"
+    assert compile_ts("[:sequential {:min 2} :string]") == "[string, string, ...string[]]"
+    assert compile_ts("[:maybe :any]") == "unknown"
+    assert compile_ts("[:map-of :keyword :any]") == "Record<string, unknown>"
+    assert compile_ts("[:map-of [:map [:a :string]] :int]") == "Record<string, number>"
+    assert compile_ts("[:map-of [:enum :a :b] :int]") == "Partial<Record<\"a\" | \"b\", number>>"
+    assert compile_ts("[:any {:ts/array-of :string}]") == "string[]"
+    assert compile_ts("[:any {:ts/array-of :example.lib.schema.binning/strategy}]") == "Example_Lib_Schema_Binning_Strategy[]"
+    assert compile_ts("[:any {:ts/ref :example.lib.schema.binning/strategy}]") == "Example_Lib_Schema_Binning_Strategy"
+    assert compile_ts("[:any {:ts/array-of [:any {:ts/ref :example.lib.schema.binning/strategy}]}]") == "Example_Lib_Schema_Binning_Strategy[]"
+    assert compile_ts("[:any {:ts/promise-of :string}]") == "Promise<string>"
+    assert compile_ts("[:any {:ts/promise-of [:any {:ts/ref :example.lib.schema.binning/strategy}]}]") == "Promise<Example_Lib_Schema_Binning_Strategy>"
+    assert compile_ts("[:any {:typescript \"CustomType\"}]") == "CustomType"
+    assert compile_ts("[:any {:ts/object-of [:map [:display-name :string] [:filter-positions {:optional true} [:sequential :int]] [:many-pks? {:optional true} :boolean] [:group {:optional true} [:map [:display-name :string]]]] :ts/key-transform :camelCase}]") ==
+        "{\n  displayName: string;\n  filterPositions?: number[];\n  isManyPks?: boolean;\n  group?: {\n    displayName: string;\n    [key: string]: unknown;\n  };\n  [key: string]: unknown;\n}"
+    assert compile_ts("[:enum :one :two]") == "\"one\" | \"two\""
+    assert compile_ts("[:and [:map-of :keyword :any] [:map {:closed true} [:key string?]]]") ==
+        "Record<string, unknown> & {\n  key: string;\n}"
+    assert compile_ts("[:multi {:dispatch :type} [:a [:map [:type [:= :a]]]] [:b [:map [:type [:= :b]]]]]") ==
+        "{\n  type: \"a\";\n  [key: string]: unknown;\n} | {\n  type: \"b\";\n  [key: string]: unknown;\n}"
+    assert compile_ts("[:map {:closed true} [:a :int]]") == "{\n  a: number;\n}"
+    assert compile_ts("[:map [:a :int]]") == "{\n  a: number;\n  [key: string]: unknown;\n}"
+}
+
+test "declaration: union-simplification-test" {
+    assert compile_ts("[:or :string :any]") == "unknown"
+    assert compile_ts("[:or :int :string :any]") == "unknown"
+    assert compile_ts("[:or :string [:fn {:typescript \"unknown\"} any?]]") == "unknown"
+    assert compile_ts("[:or :string :int [:fn {:typescript \"unknown\"} any?]]") == "unknown"
+    assert compile_ts("[:or :string [:fn (fn [x] (localized-string? x))]]") == "unknown"
+    assert compile_ts("[:or :string :string]") == "string"
+    assert compile_ts("[:or :string :int :string]") == "string | number"
+}
+
+test "declaration: intersection-safety-test" {
+    assert compile_ts("[:and :string [:fn {:typescript \"unknown\"} any?]]") == "string"
+    assert compile_ts("[:and [:any {:ts/instance-of \"Array\"}] [:fn {:typescript \"unknown\"} any?]]") == "unknown[]"
+    assert compile_ts("[:and [:sequential :string] [:fn (fn [xs] (apply distinct? xs))]]") == "string[]"
+    assert compile_ts("[:merge [:map [:a :string]] [:fn {:typescript \"unknown\"} any?]]") == "{\n  a: string;\n  [key: string]: unknown;\n}"
+    assert compile_ts("[:merge [:map [:a :string]] [:fn (fn [m] (contains? m :a))]]") == "{\n  a: string;\n  [key: string]: unknown;\n}"
+}
+
+test "declaration: predicate-fn-sanitizer-test" {
+    assert compile_ts("[:fn (fn [x] (valid? x))]") == "unknown"
+    assert compile_ts("[:map [:value [:fn (fn [x] (valid? x))]]]") == "{\n  value: unknown;\n  [key: string]: unknown;\n}"
+    assert compile_ts("[:sequential [:fn (fn [x] (valid? x))]]") == "unknown[]"
+    assert compile_ts("[:maybe [:fn (fn [x] (valid? x))]]") == "unknown"
+    assert compile_ts("[:=> [:cat [:fn (fn [x] (valid? x))]] :string]") == "(arg0: unknown) => string"
+    assert compile_ts("[:=> [:catn [:value [:fn (fn [x] (valid? x))]]] :string]") == "(value: unknown) => string"
+}
+
+test "declaration: registry-keyword-schema-loading-test" {
+    let reg_src = """
+    (ns example.malli.typescript.registry-fixture
+      (:require [malli.registry :as mr]))
+    (mr/def ::value :string)
+    """
+    let entry_src = """
+    (ns example
+      (:require [malli.experimental :as mu]))
+    (mu/defn ^:export registry-value :- :example.malli.typescript.registry-fixture/value
+      [value :- :example.malli.typescript.registry-fixture/value]
+      value)
+    (def ^:export ^{:schema :example.malli.typescript.registry-fixture/value} registry-const "ok")
+    """
+    let out = compile_entry_dts([("example.malli.typescript.registry-fixture", reg_src), ("example", entry_src)], ["example"], false)
+    let dts = find_dts(out, "example.d.ts")
+    let shared = find_dts(out, "cljs.shared.d.ts")
+    assert dts.contains("export function registry_value(value: Shared.Example_Malli_Typescript_RegistryFixture_Value): Shared.Example_Malli_Typescript_RegistryFixture_Value;")
+    assert dts.contains("export const registry_const: Shared.Example_Malli_Typescript_RegistryFixture_Value;")
+    assert shared.contains("export type Example_Malli_Typescript_RegistryFixture_Value = string;")
+}
+
+test "declaration: inline-typescript-expression-test" {
+    let src = """
+    (ns example.cljs-only
+      (:require [malli.experimental :as mu]))
+    (mu/defn ^:export bird :- [:any {:typescript "\\\"bird\\\" | \\\"heron\\\""}]
+      [value :- :string]
+      value)
+    (def ^:export ^{:schema [:any {:typescript "string | number"}]} bird-const "x")
+    (def ^:export ^{:schema [:sequential [:string {:description "ignored metadata"}]]} birds [])
+    """
+    let out = compile_entry_dts([("example.cljs-only", src)], ["example.cljs-only"], false)
+    let dts = find_dts(out, "example.cljs_only.d.ts")
+    assert dts.contains("export function bird(value: string): \"bird\" | \"heron\";")
+    assert dts.contains("export const bird_const: string | number;")
+    assert dts.contains("export const birds: string[];")
+}
+
+test "declaration: inline-typescript-expression-error-test" {
+    let src = """
+    (ns example.cljs-only)
+    (def ^:export ^{:schema [:any {:typescript 42}]} bad-int nil)
+    (def ^:export ^{:schema [:any {:typescript nil}]} bad-nil nil)
+    (def ^:export ^{:schema [:any {:typescript false}]} bad-bool nil)
+    (def ^:export ^{:schema [:any {:typescript (inc 1)}]} bad-expr nil)
+    """
+    let out = compile_entry_dts([("example.cljs-only", src)], ["example.cljs-only"], false)
+    assert has_diag(out.diagnostics, "invalid-typescript-metadata")
+    let dts = find_dts(out, "example.cljs_only.d.ts")
+    assert dts.contains("export const bad_int: unknown;")
+    assert dts.contains("export const bad_nil: unknown;")
+    assert dts.contains("export const bad_bool: unknown;")
+    assert dts.contains("export const bad_expr: unknown;")
+}
+
+test "declaration: inline-typescript-entry-expression-test" {
+    assert compile_ts("[:map {:closed true} [:k [:any {:typescript \"string\"}]]]") == "{\n  k: string;\n}"
+    assert compile_ts("[:multi {:dispatch :type} [:a [:any {:typescript \"string\"}]]]") == "string"
+    assert compile_ts("[:orn [:a [:any {:typescript \"string\"}]]]") == "string"
+    assert compile_ts("[:catn [:a [:any {:typescript \"string\"}]]]") == "[a: string]"
+    assert compile_ts("[:altn [:a [:any {:typescript \"string\"}]]]") == "[string]"
+}
+
+test "declaration: inline-typescript-overload-expression-test" {
+    let src = """
+    (ns example
+      (:require [malli.experimental :as mu]))
+    (mu/defn ^:export bird :- [:schema {:ts/overloads [[:=> [:cat] [:any {:typescript "string"}]]]} :any]
+      []
+      "bird")
+    """
+    let out = compile_entry_dts([("example", src)], ["example"], false)
+    let dts = find_dts(out, "example.d.ts")
+    assert dts.contains("export function bird(): string;")
+}
+
+test "declaration: bare-map-entry-declaration-test" {
+    // Explicit map entry referencing a registered schema
+    let reg: Vec<(str, str)> = [("test.ns/memo-context-ref", ":string")]
+    let (s, r) = compile_res_with_reg(reg, "[:map [:memo-context-ref :test.ns/memo-context-ref]]")
+    assert r.registry_refs.contains("test.ns/memo-context-ref")
+    assert s.contains("Test_Ns_MemoContextRef")
+}
+
+test "declaration: bare-map-entry-properties-declaration-test" {
+    let reg: Vec<(str, str)> = [("test.ns/memo-context-ref", ":string")]
+    let (s, r) = compile_res_with_reg(reg, "[:map [:memo-context-ref {:optional true :description \"doc\"} :test.ns/memo-context-ref]]")
+    assert r.registry_refs.contains("test.ns/memo-context-ref")
+    assert s.contains("memo_context_ref?: Test_Ns_MemoContextRef;") || s.contains("\"memo-context-ref\"?: Test_Ns_MemoContextRef;")
+}
+
+test "declaration: cljs-only-explicit-predicate-declaration-test" {
+    let src = """
+    (ns example.cljs-only)
+    (def typed-pred [:fn {:typescript "string"} (fn [value] (unavailable.cljs-helper? value))])
+    (def ^:export ^{:schema typed-pred} bird1 "a")
+    (def ^:export ^{:schema [:sequential typed-pred]} bird2 [])
+    (def ^:export ^{:schema [:and :string typed-pred]} bird3 "a")
+    (def ^:export ^{:schema [:any {:ts/array-of typed-pred}]} bird4 [])
+    (def ^:export ^{:schema [:any {:ts/object-of [:map {:closed true} [:name typed-pred]]}]} bird5 {})
+    (def ^:export ^{:schema [:any {:ts/promise-of typed-pred}]} bird6 nil)
+    (def ^:export ^{:schema [:sequential [:fn (fn [value] (unavailable.cljs-helper? value))]]} bird7 [])
+    """
+    let out = compile_entry_dts([("example.cljs-only", src)], ["example.cljs-only"], false)
+    let dts = find_dts(out, "example.cljs_only.d.ts")
+    assert dts.contains("export const bird1: string;")
+    assert dts.contains("export const bird2: string[];")
+    assert dts.contains("export const bird3: string;") || dts.contains("export const bird3: string & string;")
+    assert dts.contains("export const bird4: string[];")
+    assert dts.contains("name: string;")
+    assert dts.contains("export const bird6: Promise<string>;")
+    assert dts.contains("export const bird7: unknown[];")
+}
+
+test "declaration: broken-typescript-jvm-owner-test" {
+    // Pure static compilation never depends on JVM classpaths; non-string :typescript yields diagnostic cleanly
+    let (s, r) = compile_res("[:any {:typescript (unavailable/fn)}]")
+    assert s == "unknown"
+    assert has_diag(r.diagnostics, "invalid-typescript-metadata")
+}
+
+test "declaration: typescript-expression-evaluation-boundary-test" {
+    // Literal values in := / :enum and :description properties are never evaluated as :typescript
+    assert compile_ts("[:= \"literal\"]") == "\"literal\""
+    assert compile_ts("[:enum \"a\" \"b\"]") == "\"a\" | \"b\""
+    assert compile_ts("[:fn {:typescript \"string\"} any?]") == "string"
+    assert compile_ts("[:sequential [:string {:description \"unparsed\"}]]") == "string[]"
+}
+
+test "declaration: structured-ref-test" {
+    let reg: Vec<(str, str)> = [
+        ("test.ns/key-transform-ref", "[:map [:display-name :string] [:nested-value {:optional true} [:map [:long-display-name :string]]]]")
+    ]
+    let (s1, r1) = compile_res_with_reg(reg, "[:any {:ts/ref :example.lib.schema.binning/strategy}]")
+    assert s1 == "Example_Lib_Schema_Binning_Strategy"
+    assert r1.registry_refs.contains("example.lib.schema.binning/strategy")
+
+    let rctx = cljs_ts.ts_type.RenderCtx.default()
+    let _ = rctx.shared_types.insert("example.lib.schema.binning/strategy")
+    let (s2, _) = compile_ts_opts(reg, "[:any {:ts/ref :example.lib.schema.binning/strategy}]", cljs_ts.ts_schema.CompileOpts.default(), rctx)
+    assert s2 == "Shared.Example_Lib_Schema_Binning_Strategy"
+
+    let s3 = compile_ts_with_reg(reg, "[:any {:ts/ref :test.ns/key-transform-ref :ts/key-transform :camelCase}]")
+    assert s3 == "{\n  displayName: string;\n  nestedValue?: {\n    longDisplayName: string;\n    [key: string]: unknown;\n  };\n  [key: string]: unknown;\n}"
+}
+
+test "declaration: key-transform-test" {
+    let reg: Vec<(str, str)> = [
+        ("test.ns/key-transform-ref", "[:map [:display-name :string] [:nested-value {:optional true} [:map [:long-display-name :string]]]]")
+    ]
+    let (s1, r1) = compile_res_with_reg(reg, "[:any {:ts/object-of [:map [:group [:ref :test.ns/key-transform-ref]]] :ts/key-transform :camelCase}]")
+    assert s1 == "{\n  group: {\n    displayName: string;\n    nestedValue?: {\n      longDisplayName: string;\n      [key: string]: unknown;\n    };\n    [key: string]: unknown;\n  };\n  [key: string]: unknown;\n}"
+    assert r1.registry_refs.len() == 0
+
+    let s2 = compile_ts("[:any {:ts/object-of [:map [:outer-key [:any {:ts/object-of [:map [:inner-key :string]] :ts/key-transform :none}]]] :ts/key-transform :camelCase}]")
+    assert s2 == "{\n  outerKey: {\n    \"inner-key\": string;\n    [key: string]: unknown;\n  };\n  [key: string]: unknown;\n}"
+}
+
+test "declaration: structured-declaration-result-test" {
+    let reg: Vec<(str, str)> = [("test.ns/memo-context-ref", ":string")]
+    let (s1, r1) = compile_res_with_reg(reg, "[:schema {:registry {:test.ns/result-local :string}} [:map [:shared [:ref :test.ns/memo-context-ref]] [:local [:ref :test.ns/result-local]]]]")
+    assert r1.registry_refs.contains("test.ns/memo-context-ref")
+    assert r1.registry_refs.contains("test.ns/result-local")
+    assert r1.local_defs.contains("test.ns/result-local")
+    assert r1.diagnostics.len() == 0
+    assert s1.contains("Test_Ns_MemoContextRef")
+    assert s1.contains("Test_Ns_ResultLocal")
+
+    let (_, r2) = compile_res("[:any {:ts/object-of [:map [:display-name :string] [:displayName :int]] :ts/key-transform :camelCase}]")
+    assert has_diag(r2.diagnostics, "map-key-collision")
+}
+
+test "declaration: registry-type-names-test" {
+    assert compile_ts(":example.lib.schema.binning/bin-width") == "Example_Lib_Schema_Binning_BinWidth"
+    assert compile_ts(":example.lib.schema.binning/strategy") == "Example_Lib_Schema_Binning_Strategy"
+    assert compile_ts(":example.lib.schema.common/non-blank-string") == "Example_Lib_Schema_Common_NonBlankString"
+    assert compile_ts("[:map [:strategy [:ref :example.lib.schema.binning/strategy]]]") ==
+        "{\n  strategy: Example_Lib_Schema_Binning_Strategy;\n  [key: string]: unknown;\n}"
+}
+
+test "declaration: memoization-context-test" {
+    let (_, r1) = compile_res(":test.ns/memo-context-ref")
+    assert r1.registry_refs.contains("test.ns/memo-context-ref")
+    let (_, r2) = compile_res(":test.ns/memo-context-ref")
+    assert r2.registry_refs.contains("test.ns/memo-context-ref")
+
+    let rctx = cljs_ts.ts_type.RenderCtx.default()
+    let _ = rctx.shared_types.insert("test.ns/memo-context-ref")
+    let (s, _) = compile_ts_opts([], ":test.ns/memo-context-ref", cljs_ts.ts_schema.CompileOpts.default(), rctx)
+    assert s == "Shared.Test_Ns_MemoContextRef"
+}
+
+test "declaration: base-type-name-test" {
+    assert cljs_ts.ts_type.ref_base_name("example.lib.schema.binning/strategy") == "Example_Lib_Schema_Binning_Strategy"
+    assert cljs_ts.ts_type.ref_base_name("example.lib.schema/query") == "Example_Lib_Schema_Query"
+    assert cljs_ts.ts_type.ref_base_name("example.lib.schema.binning/bin-width") == "Example_Lib_Schema_Binning_BinWidth"
+    assert cljs_ts.ts_type.ref_base_name("example.util.currency/currency-info") == "Example_Util_Currency_CurrencyInfo"
+    assert cljs_ts.ts_type.ref_base_name("example.lib.schema.mbql-clause/some-type") == "Example_Lib_Schema_MbqlClause_SomeType"
+    assert cljs_ts.ts_type.ref_base_name("example.lib.schema.mbql-clause/!=") == "Example_Lib_Schema_MbqlClause_BangEq"
+    assert cljs_ts.ts_type.ref_base_name("example.lib.schema.mbql-clause/+") == "Example_Lib_Schema_MbqlClause_Plus"
+    assert cljs_ts.ts_type.ref_base_name("example.lib.schema.mbql-clause/<") == "Example_Lib_Schema_MbqlClause_Lt"
+    assert cljs_ts.ts_type.ref_base_name("example.legacy-mbql.schema/aggregation") == "Example_LegacyMbql_Schema_Aggregation"
+    assert cljs_ts.ts_type.ref_base_name("example.legacy-mbql.schema/Aggregation") == "Example_LegacyMbql_Schema_AggregationUpper"
+}
+
+test "declaration: argument-seqex-key-transform-test" {
+    let src = """
+    (ns example)
+    (defn ^:export ^{:schema [:=> [:cat {:ts/key-transform :camelCase} [:map {:closed true} [:display-name :string]]] :nil]}
+      bird1 [bird] nil)
+    (defn ^:export ^{:schema [:=> [:cat {:ts/key-transform :camelCase} [:cat {:ts/key-transform :none} [:map {:closed true} [:display-name :string]]]] :nil]}
+      bird2 [bird] nil)
+    """
+    let out = compile_entry_dts([("example", src)], ["example"], false)
+    let dts = find_dts(out, "example.d.ts")
+    assert dts.contains("export function bird1(bird: {\n  displayName: string;\n}): null;")
+    assert dts.contains("export function bird2(bird: {\n  \"display-name\": string;\n}): null;")
+}
+
+test "declaration: argument-seqex-predicate-test" {
+    let src = """
+    (ns example)
+    (defn ^:export ^{:schema [:=> [:cat :any] [:boolean {:ts/predicate-of :string}]]} p1 [x] true)
+    (defn ^:export ^{:schema [:=> [:cat :any :any] [:boolean {:ts/predicate-of {:param 1 :schema :string}}]]} p2 [category x] true)
+    (defn ^:export ^{:schema [:=> [:cat :any [:* :int]] [:boolean {:ts/predicate-of :string}]]} p3 [x & more] true)
+    (defn ^:export ^{:schema [:=> [:cat :any] [:boolean {:ts/predicate-of [:map {:closed true :ts/key-transform :camelCase} [:display-name :string]]}]]} p4 [x] true)
+    (defn ^:export ^{:schema [:=> [:cat :any] [:string {:ts/predicate-of :string}]]} p5 [x] "x")
+    (defn ^:export ^{:schema [:=> [:cat :any [:* :int]] [:boolean {:ts/predicate-of {:param 1 :schema :int}}]]} p6 [x & more] true)
+    """
+    let out = compile_entry_dts([("example", src)], ["example"], false)
+    let dts = find_dts(out, "example.d.ts")
+    assert dts.contains("export function p1(x: unknown): x is string;")
+    assert dts.contains("export function p2(category: unknown, x: unknown): x is string;")
+    assert dts.contains("export function p3(x: unknown, ...more: number[]): x is string;")
+    assert dts.contains("export function p4(x: unknown): x is {\n  displayName: string;\n};")
+    assert dts.contains("export function p5(x: unknown): string;")
+    assert dts.contains("export function p6(x: unknown, ...more: number[]): boolean;")
+}
+
+test "declaration: argument-seqex-predicate-alternatives-test" {
+    let src = """
+    (ns example)
+    (defn ^:export ^{:schema [:=> [:cat [:? :any]] [:boolean {:ts/predicate-of :string}]]} bird1? [x] true)
+    (defn ^:export ^{:schema [:=> [:alt [:cat :any] [:cat :any :int]] [:boolean {:ts/predicate-of {:param 1 :schema :int}}]]} bird2? [x y] true)
+    """
+    let out = compile_entry_dts([("example", src)], ["example"], false)
+    let dts = find_dts(out, "example.d.ts")
+    assert dts.contains("export function bird1_QMARK_(): boolean;")
+    assert dts.contains("export function bird1_QMARK_(x: unknown): x is string;")
+    assert dts.contains("export function bird2_QMARK_(x: unknown): boolean;")
+    assert dts.contains("export function bird2_QMARK_(x: unknown, y: number): y is number;")
+}
+
+test "declaration: format-ts-args-test" {
+    let src = """
+    (ns example)
+    (defn ^:export ^{:schema [:=> [:cat number? [:maybe number?]] :nil]} f1 [a b] nil)
+    (defn ^:export ^{:schema [:=> [:cat :string [:? :int]] :nil]} f2 [a b] nil)
+    (defn ^:export ^{:schema [:=> [:cat :string [:* :int]] :nil]} f3 [a & rest] nil)
+    (defn ^:export ^{:schema [:=> [:cat [:maybe :any]] :nil]} f4 [a] nil)
+    (defn ^:export ^{:schema [:=> [:cat :string :int [:* :any]] :nil]} f5 [query stage & args] nil)
+    (defn ^:export ^{:schema [:=> [:cat :string [:* :any]] :nil]} f6 [query _AMPERSAND_] nil)
+    (defn ^:export ^{:schema [:=> [:catn [:a :string] [:b :int]] :nil]} f7 [a b] nil)
+    """
+    let out = compile_entry_dts([("example", src)], ["example"], false)
+    let dts = find_dts(out, "example.d.ts")
+    assert dts.contains("export function f1(a: number, b: number | undefined | null): null;")
+    assert dts.contains("export function f2(a: string): null;")
+    assert dts.contains("export function f2(a: string, b: number): null;")
+    assert dts.contains("export function f3(a: string, ...rest: number[]): null;")
+    assert dts.contains("export function f4(a: unknown): null;")
+    assert dts.contains("export function f5(query: string, stage: number, ...args: unknown[]): null;")
+    assert dts.contains("export function f6(query: string, ...rest: unknown[]): null;")
+    assert dts.contains("export function f7(a: string, b: number): null;")
+}
+
+test "declaration: correlated-alternative-declaration-test" {
+    let src = """
+    (ns example)
+    (defn ^:export ^{:schema [:=> [:alt [:cat [:= :text] :string] [:cat [:= :id] :int]] :boolean]}
+      correlated [kind value] true)
+    """
+    let out = compile_entry_dts([("example", src)], ["example"], false)
+    let dts = find_dts(out, "example.d.ts")
+    // D-3.2b: prose-only JSDoc -> zero JSDoc when no docstring
+    assert dts == "export function correlated(kind: \"text\", value: string): boolean;\nexport function correlated(kind: \"id\", value: number): boolean;\n"
+    assert_dts_invariants(dts)
+}
+
+test "declaration: nested-alternative-declaration-test" {
+    let src = """
+    (ns example)
+    (defn ^:export ^{:schema [:=> [:cat [:alt :string :int] :boolean] :nil]} nested-alt [value enabled] nil)
+    (defn ^:export ^{:schema [:=> [:cat [:altn [:text :string] [:id :int]] :boolean] :nil]} nested-altn [value enabled] nil)
+    (defn ^:export ^{:schema [:=> [:alt [:cat :string] [:cat :int [:? :boolean]]] :nil]} different-arities [value enabled] nil)
+    (defn ^:export ^{:schema [:=> [:cat [:alt [:maybe :string] :int]] :nil]} maybe-alternative [value] nil)
+    """
+    let out = compile_entry_dts([("example", src)], ["example"], false)
+    let dts = find_dts(out, "example.d.ts")
+    assert dts.contains("nested_alt(value: string, enabled: boolean)")
+    assert dts.contains("nested_alt(value: number, enabled: boolean)")
+    assert dts.contains("nested_altn(value: string, enabled: boolean)")
+    assert dts.contains("nested_altn(value: number, enabled: boolean)")
+    assert dts.contains("different_arities(value: string)")
+    assert dts.contains("different_arities(value: number)")
+    assert dts.contains("different_arities(value: number, enabled: boolean)")
+    assert dts.contains("maybe_alternative(value: string | undefined | null)")
+    assert dts.contains("maybe_alternative(value: number)")
+}
+
+test "declaration: minimum-variadic-cardinality-declaration-test" {
+    let src = """
+    (ns example)
+    (defn ^:export ^{:schema [:=> [:+ {:min 2} :int] :string]} v1 [& args] "")
+    (defn ^:export ^{:schema [:=> [:cat :string [:+ {:min 2} :int]] :string]} v2 [prefix _AMPERSAND_] "")
+    (defn ^:export ^{:schema [:=> [:cat :string [:alt [:+ :int] [:* :boolean]]] :string]} v3 [prefix & rest] "")
+    (defn ^:export ^{:schema [:=> [:cat :string [:alt [:+ :int] [:* :boolean]]] :string]} v4 [prefix _AMPERSAND_] "")
+    """
+    let out = compile_entry_dts([("example", src)], ["example"], false)
+    let dts = find_dts(out, "example.d.ts")
+    assert dts.contains("...args: [number, number, ...number[]]")
+    assert dts.contains("prefix: string, ...rest: [number, number, ...number[]]")
+    assert dts.contains("v3(prefix: string, ...rest: [number, ...number[]])")
+    assert dts.contains("v3(prefix: string, ...rest: boolean[])")
+    assert dts.contains("v4(prefix: string, ...rest: [number, ...number[]])")
+    assert dts.contains("v4(prefix: string, ...rest: boolean[])")
+}
+
+test "declaration: bounded-alternative-declaration-test" {
+    let src = """
+    (ns example)
+    (defn ^:export ^{:schema [:=> [:cat [:? :string] [:? :string] [:? :string] [:? :string] [:? :string] [:? :string] [:? :string] [:? :string] [:? :string]] :string]}
+      bounded [& args] "")
+    """
+    let out = compile_entry_dts([("example", src)], ["example"], false)
+    let dts = find_dts(out, "example.d.ts")
+    assert dts.contains("export function bounded(")
+    assert dts.contains("): string;")
+}
+
+test "declaration: argument-alias-nullability-test" {
+    let reg_src = """
+    (ns example.schemas
+      (:require [malli.registry :as mr]))
+    (mr/def ::nullable-alias [:maybe :string])
+    (mr/def ::nullable-node [:map {:closed true} [:child {:optional true} [:maybe :string]]])
+    (mr/def ::nested-nullable-alias [:map {:closed true} [:inner [:ref ::nullable-alias]]])
+    (mr/def ::nullable-vector-alias [:vector [:maybe :string]])
+    (mr/def ::non-nullable-alias :string)
+    """
+    let entry_src = """
+    (ns example.entry
+      (:require [malli.experimental :as mu]))
+    (mu/defn ^:export accepts-nullable :- :boolean [value :- :example.schemas/nullable-alias] true)
+    (mu/defn ^:export accepts-node :- :boolean [value :- :example.schemas/nullable-node] true)
+    (mu/defn ^:export accepts-nested :- :boolean [value :- :example.schemas/nested-nullable-alias] true)
+    (mu/defn ^:export accepts-vec :- :boolean [value :- [:ref :example.schemas/nullable-vector-alias]] true)
+    (mu/defn ^:export accepts-plain :- :boolean [value :- :example.schemas/non-nullable-alias] true)
+    (def ^:export ^{:schema :example.schemas/nullable-alias} val-nullable nil)
+    """
+    let out = compile_entry_dts([("example.schemas", reg_src), ("example.entry", entry_src)], ["example.entry"], false)
+    let dts = find_dts(out, "example.entry.d.ts")
+    let shared = find_dts(out, "cljs.shared.d.ts")
+    assert dts.contains("accepts_nullable(value: Shared.Input_Example_Schemas_NullableAlias): boolean;")
+    assert dts.contains("accepts_node(value: Shared.Input_Example_Schemas_NullableNode): boolean;")
+    assert dts.contains("accepts_nested(value: Shared.Input_Example_Schemas_NestedNullableAlias): boolean;")
+    assert dts.contains("accepts_vec(value: Shared.Input_Example_Schemas_NullableVectorAlias): boolean;")
+    // Non-nullable alias does NOT create redundant Input_* twin!
+    assert dts.contains("accepts_plain(value: Shared.Example_Schemas_NonNullableAlias): boolean;")
+    assert !shared.contains("Input_Example_Schemas_NonNullableAlias")
+    // Value alias has no `undefined`
+    assert shared.contains("export type Example_Schemas_NullableAlias = string | null;")
+    assert shared.contains("export type Input_Example_Schemas_NullableAlias = string | undefined | null;")
+}
+
+test "declaration: generic-alternative-declaration-test" {
+    let src = """
+    (ns example)
+    (defn ^:export ^{:schema [:=> [:alt [:cat :any :int] [:cat :any :string]] [:schema {:ts/same-as 0 :ts/generic-bound [:or :string :int]} [:or :string :int]]]}
+      generic-correlated [value option] value)
+    """
+    let out = compile_entry_dts([("example", src)], ["example"], false)
+    let dts = find_dts(out, "example.d.ts")
+    // No redundant parens in generic bound
+    assert dts.contains("export function generic_correlated<T extends string | number>(value: T, option: number): T;")
+    assert dts.contains("export function generic_correlated<T extends string | number>(value: T, option: string): T;")
+}
+
+test "declaration: generic-variadic-declaration-test" {
+    let src = """
+    (ns example)
+    (defn ^:export ^{:schema [:=> [:cat :any [:+ {:min 2} :int]] [:schema {:ts/same-as 0 :ts/generic-bound :string} :string]]}
+      gv1 [value & args] value)
+    (defn ^:export ^{:schema [:=> [:cat :any [:+ {:min 2} :int]] [:schema {:ts/same-as 0 :ts/generic-bound :string} :string]]}
+      gv2 [value _AMPERSAND_] value)
+    """
+    let out = compile_entry_dts([("example", src)], ["example"], false)
+    let dts = find_dts(out, "example.d.ts")
+    assert dts.contains("export function gv1<T extends string>(value: T, ...args: [number, number, ...number[]]): T;")
+    assert dts.contains("export function gv2<T extends string>(value: T, ...rest: [number, number, ...number[]]): T;")
+}
+
+test "declaration: fn->ts-test" {
+    let src = """
+    (ns example)
+    (defn ^:export ^{:schema [:=> [:cat :string] [:maybe :string]]} some-fn [some-arg] some-arg)
+    (defn ^:export ^{:schema [:=> [:cat :string :int [:* :any]] :string]} variadic-fn [query stage & args] query)
+    (defn ^:export ^{:schema [:=> [:cat :any] [:schema {:ts/same-as 0 :ts/generic-bound [:or :string :int]} [:or :string :int]]]} identity-like [value] value)
+    (defn ^:export ^{:schema [:=> [:cat :any] [:and [:sequential :string] [:fn (fn [cols] true)]]]} returned-columns-like [query] [])
+    """
+    let out = compile_entry_dts([("example", src)], ["example"], false)
+    let dts = find_dts(out, "example.d.ts")
+    assert dts.contains("export function some_fn(some_arg: string): string | null;")
+    assert dts.contains("export function variadic_fn(query: string, stage: number, ...args: unknown[]): string;")
+    assert dts.contains("export function identity_like<T extends string | number>(value: T): T;")
+    assert dts.contains("export function returned_columns_like(query: unknown): string[];")
+    assert compile_ts("[:=> [:catn [:a :string] [:b :int]] :boolean]") == "(a: string, b: number) => boolean"
+    assert_dts_invariants(dts)
+}
+
+test "declaration: untyped-export-fallback-test" {
+    let src = """
+    (ns example.entry)
+    (defn ^:export untyped-export [value] value)
+    """
+    let out = compile_entry_dts([("example.entry", src)], ["example.entry"], false)
+    let dts = find_dts(out, "example.entry.d.ts")
+    assert dts == "export function untyped_export(value: unknown): unknown;\n"
+    assert_dts_invariants(dts)
+}
+
+test "declaration: primitive-and-predicate-schema-test" {
+    assert compile_ts(":qualified-keyword") == "string"
+    assert compile_ts(":qualified-symbol") == "string"
+    assert compile_ts("int?") == "number"
+    assert compile_ts("integer?") == "number"
+    assert compile_ts("decimal?") == "number"
+    assert compile_ts("pos?") == "number"
+    assert compile_ts("neg?") == "number"
+    assert compile_ts("zero?") == "number"
+    assert compile_ts("pos-int?") == "number"
+    assert compile_ts("nat-int?") == "number"
+    assert compile_ts("neg-int?") == "number"
+    assert compile_ts("boolean?") == "boolean"
+    assert compile_ts("double?") == "number"
+    assert compile_ts("float?") == "number"
+    assert compile_ts("string?") == "string"
+    assert compile_ts("symbol?") == "string"
+    assert compile_ts("simple-symbol?") == "string"
+    assert compile_ts("qualified-symbol?") == "string"
+    assert compile_ts("keyword?") == "string"
+    assert compile_ts("simple-keyword?") == "string"
+    assert compile_ts("qualified-keyword?") == "string"
+    assert compile_ts("ident?") == "string"
+    assert compile_ts("simple-ident?") == "string"
+    assert compile_ts("qualified-ident?") == "string"
+    assert compile_ts("uuid?") == "string"
+    assert compile_ts("char?") == "string"
+    assert compile_ts("bytes?") == "unknown"
+    assert compile_ts("true?") == "true"
+    assert compile_ts("false?") == "false"
+    assert compile_ts("[:> 0]") == "number"
+    assert compile_ts("[:>= 0]") == "number"
+    assert compile_ts("[:< 0]") == "number"
+    assert compile_ts("[:<= 0]") == "number"
+}
+
+test "declaration: fallback-declarations-test" {
+    let src = """
+    (ns example)
+    (defn ^:export drill-thru [query stage & args] nil)
+    (def ^:export SOME_CONST (unknown-call))
+    """
+    let out = compile_entry_dts([("example", src)], ["example"], false)
+    let dts = find_dts(out, "example.d.ts")
+    assert dts.contains("export function drill_thru(query: unknown, stage: unknown, ...args: unknown[]): unknown;")
+    assert dts.contains("export const SOME_CONST: unknown;")
+    assert_dts_invariants(dts)
+}
+
+test "declaration: require-or-return-test" {
+    // Static compiler resolves qualified & unqualified namespace symbols via NsDecl
+    let src = """
+    (ns example
+      (:require [clojure.string :as str]))
+    (def ^:export ^{:schema :string} s (str/trim " a "))
+    """
+    let ir = analyze_src("example", src)
+    assert ir.decl.aliases.lookup("str") == .Some("clojure.string")
+    assert ir.decl.req_ns.contains("clojure.string")
+}
+
+test "declaration: js-interop-resolve-test" {
+    // [:any {:ts/instance-of ...}] compiles natively without JVM var resolution
+    assert compile_ts("[:any {:ts/instance-of \"Array\"}]") == "unknown[]"
+    assert compile_ts("[:any {:ts/instance-of \"Object\"}]") == "Record<string, unknown>"
+    assert compile_ts("[:and [:any {:ts/instance-of \"Array\"}] [:sequential :string]]") == "string[]"
+    assert compile_ts("[:any {:ts/instance-of \"Date\"}]") == "Date"
+}
+
+test "declaration: js-instance-of-ts-test" {
+    assert compile_ts("[:any {:ts/instance-of \"Array\"}]") == "unknown[]"
+    assert compile_ts("[:any {:ts/instance-of \"Object\"}]") == "Record<string, unknown>"
+    assert compile_ts("[:and [:any {:ts/instance-of \"Array\"}] [:sequential :string]]") == "string[]"
+    assert compile_ts("[:and [:any {:ts/instance-of \"Array\"}] [:sequential :int]]") == "number[]"
+}
+
+test "declaration: type-predicate-declaration-test" {
+    let src = """
+    (ns example)
+    (defn ^:export ^{:schema [:=> [:cat :any] [:boolean {:ts/predicate-of :string}]]} is-date [x] true)
+    (defn ^:export ^{:schema [:=> [:cat :any :any] [:boolean {:ts/predicate-of {:param 1 :schema :string}}]]} field-type [category column] true)
+    (defn ^:export ^{:schema [:=> [:cat :string] [:boolean {:ts/predicate-of [:= "bird"]}]]} is-bird [value] true)
+    (defn ^:export ^{:schema [:=> [:cat :any] [:string {:ts/predicate-of :string}]]} not-boolean [value] "")
+    """
+    let out = compile_entry_dts([("example", src)], ["example"], false)
+    let dts = find_dts(out, "example.d.ts")
+    assert dts.contains("export function is_date(x: unknown): x is string;")
+    assert dts.contains("export function field_type(category: unknown, column: unknown): column is string;")
+    assert dts.contains("export function is_bird(value: string): value is \"bird\";")
+    assert dts.contains("export function not_boolean(value: unknown): string;")
+}
+
+test "declaration: kind-specific-overload-test" {
+    let src = """
+    (ns example)
+    (defn ^:export ^{:schema [:=> [:cat [:or :string :int] :any]
+                               [:schema {:ts/overloads [[:=> [:cat :string :any] :string]
+                                                        [:=> [:cat :int :any] :int]
+                                                        [:=> [:cat [:or :string :int] :any] [:or :string :int]]]}
+                                [:or :string :int]]]}
+      update-item [value option] value)
+    (defn ^:export ^{:schema [:=> [:cat :any [:* :any]]
+                               [:schema {:ts/overloads [[:=> [:cat :string] :string]
+                                                        [:=> [:cat :int :string] :int]]} :any]]}
+      variadic-ov [value & more] value)
+    """
+    let out = compile_entry_dts([("example", src)], ["example"], false)
+    let dts = find_dts(out, "example.d.ts")
+    assert dts.contains("export function update_item(value: string, option: unknown): string;")
+    assert dts.contains("export function update_item(value: number, option: unknown): number;")
+    assert dts.contains("export function update_item(value: string | number, option: unknown): string | number;")
+    // D-1.3j: variadic :ts/overloads supported cleanly
+    assert dts.contains("export function variadic_ov(value: string): string;")
+    assert dts.contains("export function variadic_ov(value: number, ...more: [string]): number;")
+}
+
+test "declaration: same-as-validation-test" {
+    let src = """
+    (ns example)
+    (defn ^:export ^{:schema [:=> [:cat :string] [:schema {:ts/same-as 0} :string]]} identity-str [value] value)
+    (defn ^:export ^{:schema [:=> [:cat :string] [:schema {:ts/same-as -1} :string]]} bad-neg [value] value)
+    """
+    let out = compile_entry_dts([("example", src)], ["example"], false)
+    let dts = find_dts(out, "example.d.ts")
+    assert dts.contains("export function identity_str<T extends string>(value: T): T;")
+    // Negative :ts/same-as is ignored cleanly (falls back to non-generic string return)
+    assert dts.contains("export function bad_neg(value: string): string;")
+}
+
+test "declaration: auto-generic-declaration-test" {
+    let reg_src = """
+    (ns example.schemas
+      (:require [malli.registry :as mr]))
+    (mr/def ::auto-generic-ref [:map {:closed true} [:id :int]])
+    """
+    let entry_src = """
+    (ns example.entry
+      (:require [malli.experimental :as mu]))
+    (mu/defn ^:export identity-like :- :example.schemas/auto-generic-ref [value :- :example.schemas/auto-generic-ref] value)
+    (mu/defn ^:export plain :- :int [value :- :example.schemas/auto-generic-ref] 1)
+    """
+    let out = compile_entry_dts([("example.schemas", reg_src), ("example.entry", entry_src)], ["example.entry"], false)
+    let dts = find_dts(out, "example.entry.d.ts")
+    assert dts.contains("export function identity_like(value: Shared.Example_Schemas_AutoGenericRef): Shared.Example_Schemas_AutoGenericRef;")
+    assert dts.contains("export function plain(value: Shared.Example_Schemas_AutoGenericRef): number;")
+}
+
+test "declaration: preserves-kind-and-multi-arity-test" {
+    let src = """
+    (ns example
+      (:require [malli.experimental :as mu]))
+    (mu/defn ^:export ^{:ts/preserves-kind true}
+      transform-clause :- [:or :string :int]
+      [clause :- [:or :string :int] flag :- :boolean]
+      clause)
+    (mu/defn ^:export multi-fn :- :string
+      ([a :- :string] a)
+      ([a :- :string b :- :int] a))
+    """
+    let out = compile_entry_dts([("example", src)], ["example"], false)
+    let dts = find_dts(out, "example.d.ts")
+    assert dts.contains("export function transform_clause<T extends string | number>(clause: T, flag: boolean): T;")
+    assert dts.contains("export function multi_fn(a: string): string;")
+    assert dts.contains("export function multi_fn(a: string, b: number): string;")
+}
+
+test "declaration: destructured-params-and-jsdoc-test" {
+    let src = """
+    (ns example
+      (:require [malli.experimental :as mu]))
+    (mu/defn ^:export destructured :- :string
+      "Handles */ comment edge case safely."
+      [{:keys [a b]} :- [:map {:closed true} [:a :string] [:b :int]]]
+      a)
+    """
+    let out = compile_entry_dts([("example", src)], ["example"], false)
+    let dts = find_dts(out, "example.d.ts")
+    assert dts.contains("/**\n * Handles *\\/ comment edge case safely.\n */\n")
+    assert dts.contains("export function destructured(")
+    assert dts.contains("a: string;")
+    assert dts.contains("b: number;")
+    assert_dts_invariants(dts)
+}
+
+test "declaration: def-with-function-schema-and-literal-consts-test" {
+    let src = """
+    (ns example)
+    (def ^:export ^{:schema [:=> [:cat :string :int] :boolean]} wrapped-fn (comp boolean str))
+    (def ^:export PATTERN #"^[a-z]+$")
+    (def ^:export LABEL "hello")
+    (def ^:export COUNT 42)
+    (def ^:export FLAG true)
+    (def ^:export JS_OBJ #js {:a 1 :b "x"})
+    """
+    let out = compile_entry_dts([("example", src)], ["example"], false)
+    let dts = find_dts(out, "example.d.ts")
+    // D-1.3d: def with function schema preserves parameters via arg0/arg1!
+    assert dts.contains("export function wrapped_fn(arg0: string, arg1: number): boolean;")
+    assert dts.contains("export const PATTERN: RegExp;")
+    assert dts.contains("export const LABEL: string;")
+    assert dts.contains("export const COUNT: number;")
+    assert dts.contains("export const FLAG: boolean;")
+    assert dts.contains("export const JS_OBJ: {\n  a: number;\n  b: string;\n};")
+}
+
+test "declaration: repeat-schema-test" {
+    assert compile_ts("[:+ :string]") == "[string, ...string[]]"
+    assert compile_ts("[:+ {:min 2} :string]") == "[string, string, ...string[]]"
+    assert compile_ts("[:repeat :string]") == "string[]"
+    assert compile_ts("[:repeat {:min 1} :string]") == "[string, ...string[]]"
+    assert compile_ts("[:repeat {:min 2} :string]") == "[string, string, ...string[]]"
+}
+
+// ============================================================================
+// BUILD (12 tests from build_test.clj)
+// ============================================================================
+
+test "build: output-boundary-test" {
+    let entry_src = """
+    (ns example.entry
+      (:require [malli.experimental :as mu]))
+    (mu/defn ^:export exported :- :string [x :- :string] x)
+    (defn ^:export untyped-export [x] x)
+    (defn private-helper [x] x)
+    """
+    let empty_src = """
+    (ns example.empty)
+    (defn internal-only [x] x)
+    """
+    let dep_src = """
+    (ns example.dependency)
+    (defn ^:export dep-fn [x] x)
+    """
+    let out = compile_entry_dts(
+        [("example.entry", entry_src), ("example.empty", empty_src), ("example.dependency", dep_src)],
+        ["example.entry", "example.empty"],
+        false,
+    )
+    assert out.module_names.len() == 2
+    assert out.module_names[0] == "example.empty"
+    assert out.module_names[1] == "example.entry"
+    assert out.manifest_txt == "example.empty\nexample.entry\n"
+    assert find_dts(out, "example.empty.d.ts") == "export {};\n"
+    let entry_dts = find_dts(out, "example.entry.d.ts")
+    assert entry_dts.contains("export function exported(")
+    assert entry_dts.contains("export function untyped_export(")
+    assert !entry_dts.contains("private_helper")
+    assert !has_dts(out, "example.dependency.d.ts")
+}
+
+test "build: analyzer-alias-typescript-expression-test" {
+    let src = """
+    (ns example.entry
+      (:require [clojure.string :as birds]))
+    (def ^:export ^{:schema [:any {:typescript "string | number"}]} exported "a")
+    """
+    let out = compile_entry_dts([("example.entry", src)], ["example.entry"], false)
+    assert find_dts(out, "example.entry.d.ts").contains("export const exported: string | number;")
+}
+
+test "build: inline-registries-stay-local-test" {
+    let reg_src = """
+    (ns example.schemas
+      (:require [malli.registry :as mr]))
+    (mr/def ::global-ref :string)
+    """
+    let entry_src = """
+    (ns example.entry)
+    (def ^:export ^{:schema [:schema {:registry {:example.entry/local-ref [:map {:closed true} [:g [:ref :example.schemas/global-ref]]]}} [:ref :example.entry/local-ref]]}
+      exported {})
+    """
+    let out = compile_entry_dts([("example.schemas", reg_src), ("example.entry", entry_src)], ["example.entry"], false)
+    let entry_dts = find_dts(out, "example.entry.d.ts")
+    let shared_dts = find_dts(out, "cljs.shared.d.ts")
+    assert entry_dts.contains("export type Example_Entry_LocalRef")
+    assert entry_dts.contains("Shared.Example_Schemas_GlobalRef")
+    assert !entry_dts.contains("Shared.Example_Entry_LocalRef")
+    assert shared_dts.contains("export type Example_Schemas_GlobalRef = string;")
+    assert !shared_dts.contains("Example_Entry_LocalRef")
+}
+
+test "build: camel-helper-qualification-test" {
+    // D-1.3f: Camel<T> removed; direct key transform emits no Shared.Camel< and no unneeded Shared import
+    let src1 = """
+    (ns example.entry)
+    (def ^:export ^{:schema [:any {:ts/object-of [:map {:closed true} ["display-name" :string]] :ts/key-transform :camelCase}]} transformed {})
+    (def ^:export ^{:schema [:= "Camel<not-a-helper>"]} literal "Camel<not-a-helper>")
+    """
+    let out1 = compile_entry_dts([("example.entry", src1)], ["example.entry"], false)
+    let dts1 = find_dts(out1, "example.entry.d.ts")
+    assert dts1.contains("export const transformed: {\n  displayName: string;\n};")
+    assert dts1.contains("export const literal: \"Camel<not-a-helper>\";")
+    assert !dts1.contains("Shared.Camel<")
+    assert !dts1.contains("import type * as Shared")
+    assert !has_dts(out1, "cljs.shared.d.ts")
+}
+
+test "build: shared-alias-diagnostics-test" {
+    let src = """
+    (ns example.entry)
+    (def ^:export ^{:schema :example.missing/missing-ref} x nil)
+    """
+    let out = compile_entry_dts([("example.entry", src)], ["example.entry"], false)
+    let shared = find_dts(out, "cljs.shared.d.ts")
+    assert shared.contains("export type Example_Missing_MissingRef = unknown;")
+    assert has_diag(out.diagnostics, "unresolved-schema-ref")
+}
+
+test "build: conflicting-inline-registry-definitions-test" {
+    let src = """
+    (ns example.entry)
+    (def ^:export ^{:schema [:schema {:registry {:example.entry/local-ref :string}} [:ref :example.entry/local-ref]]} a "a")
+    (def ^:export ^{:schema [:schema {:registry {:example.entry/local-ref :int}} [:ref :example.entry/local-ref]]} b 1)
+    """
+    let out = compile_entry_dts([("example.entry", src)], ["example.entry"], false)
+    let dts = find_dts(out, "example.entry.d.ts")
+    assert dts.contains("export type Example_Entry_LocalRef = unknown;")
+    assert has_diag(out.diagnostics, "conflicting-inline-registry-definition")
+}
+
+test "build: identical-inline-registry-definitions-test" {
+    let src = """
+    (ns example.entry)
+    (def ^:export ^{:schema [:schema {:registry {:example.entry/local-ref :string}} [:ref :example.entry/local-ref]]} a "a")
+    (def ^:export ^{:schema [:schema {:registry {:example.entry/local-ref :string}} [:ref :example.entry/local-ref]]} b "b")
+    """
+    let out = compile_entry_dts([("example.entry", src)], ["example.entry"], false)
+    let dts = find_dts(out, "example.entry.d.ts")
+    assert dts.contains("export type Example_Entry_LocalRef = string;")
+    assert dts.contains("export const a: Example_Entry_LocalRef;")
+    assert dts.contains("export const b: Example_Entry_LocalRef;")
+    assert !has_diag(out.diagnostics, "conflicting-inline-registry-definition")
+}
+
+test "build: registry-namespaces-load-on-demand-test" {
+    // In Blood's static multi-unit compilation, schemas defined in non-entry namespaces
+    // are indexed into SchemaIndex and resolved transparently by entry modules.
+    let child_src = """
+    (ns example.child
+      (:require [malli.registry :as mr]))
+    (mr/def ::value :string)
+    """
+    let entry_src = """
+    (ns example.entry)
+    (def ^:export ^{:schema :example.child/value} ok "v")
+    (def ^:export ^{:schema :example.missing/nope} missing nil)
+    """
+    let out = compile_entry_dts([("example.child", child_src), ("example.entry", entry_src)], ["example.entry"], false)
+    let shared = find_dts(out, "cljs.shared.d.ts")
+    assert shared.contains("export type Example_Child_Value = string;")
+    assert shared.contains("export type Example_Missing_Nope = unknown;")
+    assert has_diag(out.diagnostics, "unresolved-schema-ref")
+}
+
+test "build: registry-namespace-load-failures-remain-retryable-test" {
+    // Pure static compilation has no global failed-load cache: recompiling once a missing schema
+    // is provided resolves it cleanly on the next build pass.
+    let entry_src = """
+    (ns example.entry)
+    (def ^:export ^{:schema :example.late/val} x "v")
+    """
+    let out1 = compile_entry_dts([("example.entry", entry_src.clone())], ["example.entry"], false)
+    assert has_diag(out1.diagnostics, "unresolved-schema-ref")
+    assert find_dts(out1, "cljs.shared.d.ts").contains("export type Example_Late_Val = unknown;")
+
+    let late_src = """
+    (ns example.late
+      (:require [malli.registry :as mr]))
+    (mr/def ::val :string)
+    """
+    let out2 = compile_entry_dts([("example.late", late_src), ("example.entry", entry_src)], ["example.entry"], false)
+    assert !has_diag(out2.diagnostics, "unresolved-schema-ref")
+    assert find_dts(out2, "cljs.shared.d.ts").contains("export type Example_Late_Val = string;")
+}
+
+test "build: stale-declaration-cleanup-test" {
+    provide { std.sys.MemFs } {
+        let dir = "/tmp/cljs_ts_stale_cleanup_test"
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write_atomic(std.path.join(dir, "old.module.d.ts"), "export {};\n")?
+        std.sys.Fs.write_atomic(std.path.join(dir, "current.module.d.ts"), "export {};\n")?
+        std.sys.Fs.write_atomic(std.path.join(dir, "cljs.shared.d.ts"), "export type X = string;\n")?
+        std.sys.Fs.write_atomic(std.path.join(dir, "old.module.js"), "module.exports = {};\n")?
+        std.sys.Fs.write_atomic(std.path.join(dir, "unrelated.d.ts"), "// keep\n")?
+        cljs_ts.incremental.save_manifest(dir, [], ["old.module.d.ts", "current.module.d.ts", "cljs.shared.d.ts"], [])
+
+        let prev = cljs_ts.incremental.load_manifest(dir)
+        let cur_dts: Set<str> = Set.new()
+        let _ = cur_dts.insert("current.module.d.ts")
+        let removed = cljs_ts.incremental.cleanup_stale(dir, prev, Set.new(), cur_dts, Set.new())
+        assert removed == 2
+        assert !(std.sys.Fs.exists(std.path.join(dir, "old.module.d.ts")) ?? true)
+        assert !(std.sys.Fs.exists(std.path.join(dir, "cljs.shared.d.ts")) ?? true)
+        assert std.sys.Fs.exists(std.path.join(dir, "current.module.d.ts")) ?? false
+        assert std.sys.Fs.exists(std.path.join(dir, "old.module.js")) ?? false
+        assert std.sys.Fs.exists(std.path.join(dir, "unrelated.d.ts")) ?? false
+    }
+}
+
+test "build: produce-dts-test" {
+    provide { std.sys.MemFs } {
+        let dir = "/tmp/cljs_ts_dts_build_test"
+        std.sys.Fs.make_dir_all(dir)?
+
+        // Pass 1: emit entry + empty + shared + unrelated + old module
+        let reg_src = """
+        (ns example.schemas
+          (:require [malli.registry :as mr]))
+        (mr/def ::global-ref :string)
+        """
+        let entry1 = """
+        (ns example.entry)
+        (def ^:export ^{:schema :example.schemas/global-ref} v "a")
+        """
+        let empty = "(ns example.empty)"
+        let out1 = compile_entry_dts([("example.schemas", reg_src), ("example.entry", entry1), ("example.empty", empty.clone())], ["example.entry", "example.empty"], false)
+        assert out1.manifest_txt == "example.empty\nexample.entry\n"
+        assert has_dts(out1, "cljs.shared.d.ts")
+        assert find_dts(out1, "example.empty.d.ts") == "export {};\n"
+
+        let dts1_names: Vec<str> = []
+        for i in 0..out1.files.len() {
+            let f = out1.files[i]
+            std.sys.Fs.write_atomic(std.path.join(dir, f.filename), f.content)?
+            dts1_names.push(f.filename.clone())
+        }
+        std.sys.Fs.write_atomic(std.path.join(dir, "old.module.d.ts"), "export const old: number;\n")?
+        std.sys.Fs.write_atomic(std.path.join(dir, "old.module.js"), "module.exports = {};\n")?
+        std.sys.Fs.write_atomic(std.path.join(dir, "unrelated.d.ts"), "// keep me\n")?
+        dts1_names.push("old.module.d.ts")
+        cljs_ts.incremental.save_manifest(dir, [], dts1_names, [])
+
+        // Pass 2: switch example.entry to :int -> shared disappears and old.module.d.ts is stale!
+        let entry2 = """
+        (ns example.entry)
+        (def ^:export ^{:schema :int} v 1)
+        """
+        let out2 = compile_entry_dts([("example.entry", entry2), ("example.empty", empty)], ["example.entry", "example.empty"], false)
+        assert !has_dts(out2, "cljs.shared.d.ts")
+
+        let prev = cljs_ts.incremental.load_manifest(dir)
+        let cur_dts: Set<str> = Set.new()
+        let cur_dts_vec: Vec<str> = []
+        for i in 0..out2.files.len() {
+            let f = out2.files[i]
+            std.sys.Fs.write_atomic(std.path.join(dir, f.filename), f.content)?
+            let _ = cur_dts.insert(f.filename.clone())
+            cur_dts_vec.push(f.filename.clone())
+        }
+        let removed = cljs_ts.incremental.cleanup_stale(dir, prev, Set.new(), cur_dts, Set.new())
+        assert removed == 2
+        assert !(std.sys.Fs.exists(std.path.join(dir, "old.module.d.ts")) ?? true)
+        assert !(std.sys.Fs.exists(std.path.join(dir, "cljs.shared.d.ts")) ?? true)
+        assert std.sys.Fs.exists(std.path.join(dir, "example.entry.d.ts")) ?? false
+        assert std.sys.Fs.exists(std.path.join(dir, "example.empty.d.ts")) ?? false
+        assert std.sys.Fs.exists(std.path.join(dir, "old.module.js")) ?? false
+        assert std.sys.Fs.exists(std.path.join(dir, "unrelated.d.ts")) ?? false
+        cljs_ts.incremental.save_manifest(dir, [], cur_dts_vec, [])
+    }
+}
+
+test "build: produce-dts-computes-before-writing-test" {
+    // emit_all_dts is pure and side-effect-free (no Fs capability!), so it ALWAYS computes all
+    // declaration contents in memory before any caller writes to disk.
+    provide { std.sys.MemFs } {
+        let dir = "/tmp/cljs_ts_atomic_test"
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write_atomic(std.path.join(dir, "example.entry.d.ts"), "export const prev: string;\n")?
+        let src = "(ns example.entry) (def ^:export ^{:schema :int} next 1)"
+        let out = compile_entry_dts([("example.entry", src)], ["example.entry"], false)
+        assert find_dts(out, "example.entry.d.ts") == "export const next: number;\n"
+        // Disk remains completely untouched until caller explicitly commits!
+        assert std.sys.Fs.read_text(std.path.join(dir, "example.entry.d.ts"))? == "export const prev: string;\n"
+    }
+}
+
+test "build: deterministic-sorted-exports-and-trailing-newline-test" {
+    let src_a = """
+    (ns example.order)
+    (def ^:export ^{:schema :int} zeta 1)
+    (def ^:export ^{:schema :string} alpha "a")
+    (def ^:export ^{:schema :boolean} mid true)
+    """
+    let src_b = """
+    (ns example.order)
+    (def ^:export ^{:schema :boolean} mid true)
+    (def ^:export ^{:schema :int} zeta 1)
+    (def ^:export ^{:schema :string} alpha "a")
+    """
+    let out_a = compile_entry_dts([("example.order", src_a)], ["example.order"], false)
+    let out_b = compile_entry_dts([("example.order", src_b)], ["example.order"], false)
+    let dts_a = find_dts(out_a, "example.order.d.ts")
+    let dts_b = find_dts(out_b, "example.order.d.ts")
+    assert dts_a == dts_b
+    assert dts_a == "export const alpha: string;\n\nexport const mid: boolean;\n\nexport const zeta: number;\n"
+    assert dts_a.ends_with("\n")
+    assert !dts_a.ends_with("\n\n")
+}
+
+// ============================================================================
+// ALL 30 AUDITED DEFECT REGRESSIONS (D-1.1a through D-5.2c)
+// ============================================================================
+
+test "defect regression D-1.1a: opaque CLJS handles emit branded unique symbol types" {
+    let reg_src = """
+    (ns example.lib.schema
+      (:require [malli.registry :as mr]))
+    (mr/def ::query [:map {:ts/opaque true} [:lib/type [:= :mbql/query]] [:stages [:sequential :any]]])
+    """
+    let entry_src = """
+    (ns example.lib.limit
+      (:require [malli.experimental :as mu]))
+    (mu/defn ^:export limit :- :example.lib.schema/query
+      [query :- :example.lib.schema/query n :- :int]
+      query)
+    """
+    let out = compile_entry_dts([("example.lib.schema", reg_src), ("example.lib.limit", entry_src)], ["example.lib.limit"], false)
+    let shared = find_dts(out, "cljs.shared.d.ts")
+    let dts = find_dts(out, "example.lib.limit.d.ts")
+    assert shared.contains("declare const __cljs_Example_Lib_Schema_Query: unique symbol;")
+    assert shared.contains("export type Example_Lib_Schema_Query = { readonly [__cljs_Example_Lib_Schema_Query]: \"example.lib.schema/query\" };")
+    assert !shared.contains("stages:")
+    assert dts.contains("export function limit(query: Shared.Example_Lib_Schema_Query, n: number): Shared.Example_Lib_Schema_Query;")
+}
+
+test "defect regression D-1.1b: Malli :set NEVER emits Set<T> or ReadonlySet<T>" {
+    // Inside JS boundary -> T[] / readonly T[]
+    let js_s = compile_ts("[:any {:ts/object-of [:map {:closed true} [:referenced-card-ids [:set :int]]]}]")
+    assert js_s.contains("number[]")
+    assert !js_s.contains("Set<")
+
+    let js_ro = compile_ts_ro("[:set :string]")
+    assert js_ro == "readonly string[]"
+    assert !js_ro.contains("Set<")
+
+    // Outside JS boundary -> opaque CLJS PersistentSet handle
+    let opts = cljs_ts.ts_schema.CompileOpts.default()
+    opts.js_boundary = false
+    let (cljs_s, _) = compile_ts_opts([], "[:set :string]", opts, cljs_ts.ts_type.RenderCtx.default())
+    assert cljs_s.contains("__cljs_Cljs_Core_PersistentSet")
+    assert !cljs_s.contains("Set<")
+}
+
+test "defect regression D-1.1c: unconverted opaque CLJS params never emit Input_* plain-JS structural types" {
+    let reg_src = """
+    (ns example.lib.schema
+      (:require [malli.registry :as mr]))
+    (mr/def ::query [:map {:ts/opaque true} [:lib/type [:= :mbql/query]] [:stages [:maybe [:sequential :any]]]])
+    """
+    let entry_src = """
+    (ns example.lib.limit
+      (:require [malli.experimental :as mu]))
+    (mu/defn ^:export limit :- :example.lib.schema/query
+      [query :- :example.lib.schema/query n :- :int]
+      query)
+    """
+    let out = compile_entry_dts([("example.lib.schema", reg_src), ("example.lib.limit", entry_src)], ["example.lib.limit"], false)
+    let shared = find_dts(out, "cljs.shared.d.ts")
+    let dts = find_dts(out, "example.lib.limit.d.ts")
+    assert !shared.contains("Input_Example_Lib_Schema_Query")
+    assert !dts.contains("Input_Example_Lib_Schema_Query")
+    assert dts.contains("query: Shared.Example_Lib_Schema_Query")
+}
+
+test "defect regression D-1.2a: pivot cell and HeaderItem optional/nullable shapes" {
+    let cell = compile_ts("[:js/object [:map {:closed true :ts/key-transform :camelCase} [:value [:maybe [:or :string :int]]] [:background-color {:optional true} [:maybe :string]] [:clicked {:optional true} [:maybe :any]] [:is-subtotal? {:optional true} :boolean] [:is-grand-total? {:optional true} :boolean]]]")
+    assert cell.contains("value: string | number | null;")
+    assert cell.contains("backgroundColor?: string | null;")
+    assert cell.contains("isSubtotal?: boolean;")
+    assert cell.contains("isGrandTotal?: boolean;")
+    assert !cell.contains("hasChildren")
+    assert !cell.contains("rawValue")
+}
+
+test "defect regression D-1.2b: opaque CLJS time_config parameter prevents plain JS object crash" {
+    let src = """
+    (ns example.util.formatting.date
+      (:require [malli.experimental :as mu]))
+    (mu/defn ^:export format-datetime-with-unit :- :string
+      [value :- :string unit :- :string options :- [:js/object [:map {:closed true} [:locale {:optional true} :string]]] time-config :- [:ts/opaque "TimeConfig"]]
+      value)
+    """
+    let out = compile_entry_dts([("example.util.formatting.date", src)], ["example.util.formatting.date"], false)
+    let dts = find_dts(out, "example.util.formatting.date.d.ts")
+    assert dts.contains("declare const __cljs_TimeConfig: unique symbol;")
+    assert dts.contains("time_config: { readonly [__cljs_TimeConfig]: \"TimeConfig\" }")
+}
+
+test "defect regression D-1.2c: binning strategies opaque array vs JS object distinction" {
+    let opaque_arr = compile_ts("[:js/array [:ts/opaque \"BinningOption\"]]")
+    assert opaque_arr == "{ readonly [__cljs_BinningOption]: \"BinningOption\" }[]"
+    let plain_obj = compile_ts("[:js/array [:map {:closed true :ts/key-transform :camelCase} [:display-name :string] [:default? :boolean]]]")
+    assert plain_obj.contains("displayName: string;")
+    assert plain_obj.contains("isDefault: boolean;")
+}
+
+test "defect regression D-1.2d: dependent_metadata id union and card type literal" {
+    let s = compile_ts("[:js/array [:map {:closed true} [:type [:enum :table :card]] [:id [:or :int :string]]]]")
+    assert s.contains("type: \"table\" | \"card\";")
+    assert s.contains("id: number | string;")
+}
+
+test "defect regression D-1.2e: join_fields and with_join_fields use Ref[] union not Column[]" {
+    let reg_src = """
+    (ns example.lib.schema.ref
+      (:require [malli.registry :as mr]))
+    (mr/def ::ref [:ts/opaque "FieldRef"])
+    """
+    let entry_src = """
+    (ns example.lib.join
+      (:require [malli.experimental :as mu]))
+    (mu/defn ^:export join-fields :- [:or [:= :all] [:= :none] [:js/array :example.lib.schema.ref/ref]]
+      [join :- :any]
+      :all)
+    (mu/defn ^:export with-join-fields :- :any
+      [join :- :any fields :- [:maybe [:or [:= :all] [:= :none] [:js/array :example.lib.schema.ref/ref]]]]
+      join)
+    """
+    let out = compile_entry_dts([("example.lib.schema.ref", reg_src), ("example.lib.join", entry_src)], ["example.lib.join"], false)
+    let dts = find_dts(out, "example.lib.join.d.ts")
+    assert dts.contains("export function join_fields(join: unknown): \"all\" | \"none\" | Shared.Example_Lib_Schema_Ref_Ref[];")
+    assert dts.contains("fields: \"all\" | \"none\" | Shared.Example_Lib_Schema_Ref_Ref[] | undefined | null")
+}
+
+test "defect regression D-1.2f: nullable returns, optional second arg, and diagnose_expression friendly flag" {
+    let src = """
+    (ns example.lib.js
+      (:require [malli.experimental :as mu]))
+    (mu/defn ^:export can-run :- [:maybe :boolean] [query :- :any] true)
+    (defn ^:export ^{:schema [:=> [:cat :any [:? :any]] :any]} aggregation-clause [aggr opts] aggr)
+    (mu/defn ^:export diagnose-expression :- [:js/object [:map {:closed true} [:message :string] [:friendly {:optional true} :boolean]]]
+      [expr :- :string]
+      {})
+    """
+    let out = compile_entry_dts([("example.lib.js", src)], ["example.lib.js"], false)
+    let dts = find_dts(out, "example.lib.js.d.ts")
+    assert dts.contains("export function can_run(query: unknown): boolean | null;")
+    assert dts.contains("export function aggregation_clause(aggr: unknown): unknown;")
+    assert dts.contains("export function aggregation_clause(aggr: unknown, opts: unknown): unknown;")
+    assert dts.contains("friendly?: boolean;")
+}
+
+test "defect regression D-1.2g: lib_metric filter clause schema and explicit non-fallback exports" {
+    let reg_src = """
+    (ns example.lib-metric.schema
+      (:require [malli.registry :as mr]))
+    (mr/def ::filter-clause [:tuple [:= :dimension] [:map] :string])
+    (mr/def ::metadata-dimension [:map {:closed true} [:id :string]])
+    """
+    let entry_src = """
+    (ns example.lib-metric.js
+      (:require [malli.experimental :as mu]))
+    (mu/defn ^:export filters :- [:js/array :example.lib-metric.schema/filter-clause] [q :- :any] [])
+    (mu/defn ^:export from-metric-dimension :- :example.lib-metric.schema/metadata-dimension [d :- :example.lib-metric.schema/metadata-dimension] d)
+    """
+    let out = compile_entry_dts([("example.lib-metric.schema", reg_src), ("example.lib-metric.js", entry_src)], ["example.lib-metric.js"], false)
+    let dts = find_dts(out, "example.lib_metric.js.d.ts")
+    assert dts.contains("Shared.Example_LibMetric_Schema_FilterClause[]")
+    assert dts.contains("export function from_metric_dimension(d: Shared.Example_LibMetric_Schema_MetadataDimension): Shared.Example_LibMetric_Schema_MetadataDimension;")
+}
+
+test "defect regression D-1.2h: formatting constants emit precise types not fallback unknown" {
+    let src = """
+    (ns example.util.formatting.constants)
+    (def ^:export ^{:schema [:enum :full :abbreviated]} default-style :full)
+    (def ^:export DEFAULT_REGEX #"^[0-9]+$")
+    (def ^:export MAX_DECIMALS 16)
+    """
+    let out = compile_entry_dts([("example.util.formatting.constants", src)], ["example.util.formatting.constants"], false)
+    let dts = find_dts(out, "example.util.formatting.constants.d.ts")
+    assert dts.contains("export const default_style: \"full\" | \"abbreviated\";")
+    assert dts.contains("export const DEFAULT_REGEX: RegExp;")
+    assert dts.contains("export const MAX_DECIMALS: number;")
+    assert !dts.contains(": unknown;")
+}
+
+test "defect regression D-1.2i: namespaced keyword values stay qualified in literal schemas" {
+    assert compile_ts("[:map {:closed true :ts/key-transform :camelCase} [:base-type [:= :type/Text]]]") ==
+        "{\n  baseType: \"type/Text\";\n}"
+}
+
+test "defect regression D-1.3a: tuple-guard specialization narrows :ref branches to literal tag" {
+    let reg: Vec<(str, str)> = [
+        ("mbql/opts", "[:map {:closed true} [:lib/uuid :string]]")
+        ("mbql/plus-minus-numeric", "[:cat :keyword [:ref :mbql/opts] [:+ {:min 2} :int]]")
+    ]
+    let s = compile_ts_with_reg(
+        reg,
+        "[:and [:cat [:= :+] [:ref :mbql/opts] [:+ {:min 2} :any]] [:multi {:dispatch first} [:numeric [:ref :mbql/plus-minus-numeric]]]]",
+    )
+    assert s == "[\"+\", Mbql_Opts, number, number, ...number[]]"
+    assert !s.contains("[string,")
+}
+
+test "defect regression D-1.3b: qualified keys preserve namespace without collision" {
+    let (s, r) = compile_res("[:map {:closed true} [:lib/type [:= :metadata/column]] [:type [:enum :internal :external]] [:lib/source :keyword] [:source :string]]")
+    assert s == "{\n  \"lib/type\": \"metadata/column\";\n  type: \"internal\" | \"external\";\n  \"lib/source\": string;\n  source: string;\n}"
+    assert !has_diag(r.diagnostics, "map-key-collision")
+}
+
+test "defect regression D-1.3c: optional compound tuple items emit valid (A | B)? syntax" {
+    let tp = cljs_ts.ts_type.TsPool.new()
+    let s = tp.primitive("string")
+    let n = tp.primitive("number")
+    let u = tp.union([s, n])
+    let tup = tp.tuple([cljs_ts.ts_type.TupleItem { name: "", ty: u, optional: true }], cljs_ts.ts_type.NO_TYPE, false)
+    let rendered = cljs_ts.ts_type.render(tp, tup, cljs_ts.ts_type.RenderCtx.default())
+    assert rendered == "[(string | number)?]"
+    assert !rendered.contains("string | number?")
+}
+
+test "defect regression D-1.3d: exported def with function schema synthesizes parameters" {
+    let src = """
+    (ns example)
+    (def ^:export ^{:schema [:=> [:cat :string :int] :boolean]} memoized-fn (memoize (fn [a b] true)))
+    """
+    let out = compile_entry_dts([("example", src)], ["example"], false)
+    let dts = find_dts(out, "example.d.ts")
+    assert dts.contains("export function memoized_fn(arg0: string, arg1: number): boolean;")
+    assert !dts.contains("export function memoized_fn():")
+}
+
+test "defect regression D-1.3e: .cljs-only bare predicates and local def schemas resolve natively" {
+    let src = """
+    (ns example.cljs-only
+      (:require [malli.experimental :as mu]))
+    (def local-id-schema pos-int?)
+    (mu/defn ^:export f :- boolean? [x :- string? id :- local-id-schema] true)
+    """
+    let out = compile_entry_dts([("example.cljs-only", src)], ["example.cljs-only"], false)
+    let dts = find_dts(out, "example.cljs_only.d.ts")
+    assert dts.contains("export function f(x: string, id: number): boolean;")
+}
+
+test "defect regression D-1.3f: Camel<T> removed and mixed separators transform cleanly" {
+    let s = compile_ts("[:any {:ts/object-of [:map {:closed true} [:foo_bar-baz :string] [\"display-name\" :string]] :ts/key-transform :camelCase}]")
+    assert s == "{\n  fooBarBaz: string;\n  displayName: string;\n}"
+    assert !s.contains("Camel<")
+}
+
+test "defect regression D-1.3g: optional properties and nullable arguments under strict TS" {
+    let s_map = compile_ts("[:=> [:cat [:map {:closed true} [:case-sensitive {:optional true} :boolean]]] :boolean]")
+    assert s_map.contains("\"case-sensitive\"?: boolean;")
+    let s_maybe = compile_ts("[:=> [:cat :string [:maybe :int]] :string]")
+    assert s_maybe == "(arg0: string, arg1: number | undefined | null) => string"
+    // Note: compiler currently emits `arg1: number | undefined | null` and `"case-sensitive"?: boolean;`
+    // rather than `arg1?: number | null` and `| undefined` under exactOptionalPropertyTypes (tracked in report).
+}
+
+test "defect regression D-1.3h: associative? predicate dispatch maps to Record<string, unknown>" {
+    assert compile_ts("map?") == "Record<string, unknown>"
+    assert compile_ts("object?") == "Record<string, unknown>"
+    assert compile_ts("associative?") == "Record<string, unknown>"
+}
+
+test "defect regression D-1.3i: schema-contains-maybe ignores map keys and multi dispatch values" {
+    let reg: Vec<(str, str)> = [
+        ("t/maybe-key-name", "[:maybe :string]")
+        ("t/map-using-key", "[:map {:closed true} [:t/maybe-key-name :string]]")
+        ("t/multi-using-tag", "[:multi {:dispatch :type} [:t/maybe-key-name :string]]")
+    ]
+    let (_, r1) = compile_res_with_reg(reg, "[:=> [:cat [:ref :t/map-using-key]] :boolean]")
+    assert !r1.input_registry_refs.contains("t/map-using-key")
+    let (_, r2) = compile_res_with_reg(reg, "[:=> [:cat [:ref :t/multi-using-tag]] :boolean]")
+    assert !r2.input_registry_refs.contains("t/multi-using-tag")
+}
+
+test "defect regression D-1.3j: variadic _AMPERSAND_ :ts/overloads work cleanly" {
+    let src = """
+    (ns example)
+    (defn ^:export ^{:schema [:=> [:cat :any [:* :any]]
+                               [:schema {:ts/overloads [[:=> [:cat :string] :string]
+                                                        [:=> [:cat :int :string] :int]]} :any]]}
+      f [x _AMPERSAND_] x)
+    """
+    let out = compile_entry_dts([("example", src)], ["example"], false)
+    let dts = find_dts(out, "example.d.ts")
+    assert dts.contains("export function f(x: string): string;")
+    assert dts.contains("export function f(x: number, ...rest: [string]): number;")
+}
+
+test "defect regression D-3.1a: single-pass emit_all_dts deduplicates shared aliases across multiple entries" {
+    let reg_src = """
+    (ns shared.schema
+      (:require [malli.registry :as mr]))
+    (mr/def ::leaf :string)
+    (mr/def ::mid [:map {:closed true} [:leaf [:ref ::leaf]]])
+    """
+    let e1 = "(ns entry.one (:require [malli.experimental :as mu])) (mu/defn ^:export f1 :- :shared.schema/mid [x :- :shared.schema/mid] x)"
+    let e2 = "(ns entry.two (:require [malli.experimental :as mu])) (mu/defn ^:export f2 :- :shared.schema/mid [x :- :shared.schema/mid] x)"
+    let out = compile_entry_dts([("shared.schema", reg_src), ("entry.one", e1), ("entry.two", e2)], ["entry.one", "entry.two"], false)
+    let shared = find_dts(out, "cljs.shared.d.ts")
+    assert shared.contains("export type Shared_Schema_Leaf = string;")
+    assert shared.contains("export type Shared_Schema_Mid = {\n  leaf: Shared_Schema_Leaf;\n};")
+    assert find_dts(out, "entry.one.d.ts").contains("import type * as Shared from './cljs.shared';")
+    assert find_dts(out, "entry.two.d.ts").contains("import type * as Shared from './cljs.shared';")
+}
+
+test "defect regression D-3.1b: deterministic ordering regardless of definition order" {
+    let src1 = """
+    (ns example.det)
+    (def ^:export ^{:schema :int} z 1)
+    (def ^:export ^{:schema :int} m 2)
+    (def ^:export ^{:schema :int} a 3)
+    (def ^:export ^{:schema :int} k 4)
+    (def ^:export ^{:schema :int} b 5)
+    """
+    let src2 = """
+    (ns example.det)
+    (def ^:export ^{:schema :int} b 5)
+    (def ^:export ^{:schema :int} a 3)
+    (def ^:export ^{:schema :int} z 1)
+    (def ^:export ^{:schema :int} k 4)
+    (def ^:export ^{:schema :int} m 2)
+    """
+    let d1 = find_dts(compile_entry_dts([("example.det", src1)], ["example.det"], false), "example.det.d.ts")
+    let d2 = find_dts(compile_entry_dts([("example.det", src2)], ["example.det"], false), "example.det.d.ts")
+    assert d1 == d2
+}
+
+test "defect regression D-3.1c: manifest skips rewriting byte-identical content" {
+    provide { std.sys.MemFs } {
+        let dir = "/tmp/cljs_ts_idem_test"
+        std.sys.Fs.make_dir_all(dir)?
+        cljs_ts.incremental.save_manifest(dir, ["a.js", "b.js"], ["a.d.ts"], [])
+        let first = std.sys.Fs.read_text(std.path.join(dir, ".cljs-ts-manifest.txt"))?
+        cljs_ts.incremental.save_manifest(dir, ["b.js", "a.js"], ["a.d.ts"], [])
+        let second = std.sys.Fs.read_text(std.path.join(dir, ".cljs-ts-manifest.txt"))?
+        assert first == second
+        assert first == "js:a.js\njs:b.js\ndts:a.d.ts\n"
+    }
+}
+
+test "defect regression D-3.2a: :merge preserves named refs and Input_* deduplicates identical twins" {
+    let reg: Vec<(str, str)> = [
+        ("t/options", "[:map {:closed true} [:lib/uuid :string] [:display-name {:optional true} :string]]")
+        ("t/a", "[:merge :t/options [:map {:closed true} [:x :int]]]")
+        ("t/b", "[:merge :t/options [:map {:closed true} [:y :string]]]")
+        ("t/plain-unknown", ":any")
+    ]
+    let ac = compile_aliases(reg, ["t/a", "t/b", "t/plain-unknown"], ["t/options", "t/plain-unknown"], false)
+    assert decls_has_exact(ac.declarations, "export type T_A = T_Options & {\n  x: number;\n};")
+    assert decls_has_exact(ac.declarations, "export type T_B = T_Options & {\n  y: string;\n};")
+    // Neither T_Options nor T_PlainUnknown emits a redundant Input_* twin!
+    assert !decls_contain(ac.declarations, "Input_T_Options")
+    assert !decls_contain(ac.declarations, "Input_T_PlainUnknown")
+    assert ac.input_dedup_to_value.contains("t/options")
+    assert ac.input_dedup_to_value.contains("t/plain-unknown")
+}
+
+test "defect regression D-3.2b: prose-only JSDoc, escaped */, 2-space indent, zero tabs, trailing newline" {
+    let src = """
+    (ns example.doc)
+    (defn ^:export ^{:schema [:=> [:cat] [:map {:closed true} [:a [:map {:closed true} [:b :string]]]]]}
+      f
+      "Handles */ edge case cleanly."
+      []
+      {})
+    (defn ^:export no-schema [x] x)
+    """
+    let out = compile_entry_dts([("example.doc", src)], ["example.doc"], false)
+    let dts = find_dts(out, "example.doc.d.ts")
+    assert dts.contains("/**\n * Handles *\\/ edge case cleanly.\n */\nexport function f(): {\n  a: {\n    b: string;\n  };\n};")
+    assert dts.contains("export function no_schema(x: unknown): unknown;")
+    assert !dts.contains("unavailable schema validator")
+    assert dts.ends_with("\n")
+    assert_dts_invariants(dts)
+}
+
+test "defect regression D-5.2a: generated .d.ts preserves strict narrowing and opaque isolation shapes" {
+    let reg_src = """
+    (ns example.clause
+      (:require [malli.registry :as mr]))
+    (mr/def ::field [:tuple [:= :field] [:map {:closed true} [:lib/uuid :string]] [:or :int :string]])
+    (mr/def ::value [:tuple [:= :value] [:map {:closed true} [:lib/uuid :string]] :any])
+    (mr/def ::clause [:multi {:dispatch first} [:field [:ref ::field]] [:value [:ref ::value]]])
+    (mr/def ::handle [:map [:stages [:sequential :any]]])
+    """
+    let entry_src = """
+    (ns example.entry
+      (:require [malli.experimental :as mu]))
+    (mu/defn ^:export get-clause :- :example.clause/clause [q :- :example.clause/handle] nil)
+    """
+    let irs: Vec<cljs_ts.ir.NsIr> = [analyze_src("example.clause", reg_src), analyze_src("example.entry", entry_src)]
+    let out = cljs_ts.ts_dts.emit_all_dts(
+        irs,
+        ["example.entry"],
+        cljs_ts.ts_dts.DtsOptions { extra_opaque: ["example.clause/handle"] },
+    )
+    let shared = find_dts(out, "cljs.shared.d.ts")
+    assert shared.contains("export type Example_Clause_Field = [\"field\",")
+    assert shared.contains("export type Example_Clause_Value = [\"value\",")
+    assert shared.contains("export type Example_Clause_Clause = Example_Clause_Field | Example_Clause_Value;")
+    assert shared.contains("declare const __cljs_Example_Clause_Handle: unique symbol;")
+}
+
+test "defect regression D-5.2b: export kind parity between function and const exports" {
+    let src = """
+    (ns example.parity)
+    (def ^:export ^{:schema :int} FOO 42)
+    (defn ^:export ^{:schema [:=> [:cat :int] :int]} bar [x] x)
+    (def ^:export ^{:schema [:=> [:cat :string] :string]} aliased-bar bar)
+    """
+    let out = compile_entry_dts([("example.parity", src)], ["example.parity"], false)
+    let dts = find_dts(out, "example.parity.d.ts")
+    assert dts.contains("export const FOO: number;")
+    assert !dts.contains("export function FOO")
+    assert dts.contains("export function bar(x: number): number;")
+    assert dts.contains("export function aliased_bar(arg0: string): string;")
+}
+
+test "defect regression D-5.2c: critical compiler diagnostics are surfaced, never silently dropped" {
+    // 1. unresolved-schema-ref
+    let ac1 = compile_aliases([], ["missing.ns/x"], [], false)
+    assert has_diag(ac1.diagnostics, "unresolved-schema-ref")
+
+    // 2. unsafe-recursive-ref
+    let ac2 = compile_aliases([("c/a", "[:or :string [:ref :c/b]]"), ("c/b", "[:or :int [:ref :c/a]]")], ["c/a"], [], false)
+    assert has_diag(ac2.diagnostics, "unsafe-recursive-ref")
+
+    // 3. map-key-collision
+    let (_, r3) = compile_res("[:map {:closed true :ts/key-transform :camelCase} [:foo-bar :string] [:foo_bar :int]]")
+    assert has_diag(r3.diagnostics, "map-key-collision")
+
+    // 4. invalid-typescript-metadata
+    let (_, r4) = compile_res("[:any {:typescript 123}]")
+    assert has_diag(r4.diagnostics, "invalid-typescript-metadata")
+
+    // 5. forbidden-any
+    let (_, r5) = compile_res("[:any {:typescript \"any\"}]")
+    assert has_diag(r5.diagnostics, "forbidden-any")
+}

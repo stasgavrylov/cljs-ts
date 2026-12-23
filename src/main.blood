@@ -1,0 +1,305 @@
+namespace cljs_ts
+
+priv fn write_if_changed(path: str, content: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path) ?? false {
+        let existing_opt: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch {
+            std.sys.IoError { .. } => .None
+            Malformed { .. } => .None
+        }
+        if existing_opt is .Some(existing) && existing == content {
+            return false
+        }
+    }
+    std.sys.Fs.write_atomic(path, content)?
+    true
+}
+
+priv fn println_out(s: str) needs { std.sys.Stdio } {
+    let line = "$s\n"
+    let ok = try {
+        std.sys.Stdio.write_out(line)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !ok {
+        std.sys.Stdio.eprintln("warning: failed to write stdout")
+    }
+}
+
+pub struct CompileOptions {
+    emit_source_maps: bool = false
+    print_timings: bool = false
+    readonly_dts: bool = false
+    shared_dts_name: str = "cljs.shared.d.ts"
+    extra_opaque: Vec<str> = []
+}
+
+pub fn compile_project(
+    project_dir: str,
+    cp_file: str,
+    out_dir: str,
+    features: Vec<str>,
+    opts: CompileOptions,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let t0 = std.perf.now_ns()
+
+    let shadow_path = std.path.join(project_dir, "shadow-cljs.edn")
+    let shadow_txt = std.sys.Fs.read_text(shadow_path) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("error: cannot read $shadow_path")
+            return 1u8
+        }
+        Malformed { .. } => {
+            std.sys.Stdio.eprintln("error: invalid UTF-8 in $shadow_path")
+            return 1u8
+        }
+    }
+    let entries = cljs_ts.ns_graph.read_shadow_entries(shadow_txt) catch {
+        cljs_ts.reader.ReadError { message, .. } => {
+            std.sys.Stdio.eprintln("error reading shadow-cljs.edn: $message")
+            return 1u8
+        }
+    }
+    let aliases: Vec<str> = cljs_ts.ns_graph.read_shadow_aliases(shadow_txt) catch {
+        cljs_ts.reader.ReadError { .. } => {
+            let fallback: Vec<str> = ["cljs"]
+            fallback
+        }
+    }
+
+    let t1 = std.perf.now_ns()
+    let cp = if cp_file.is_empty() {
+        cljs_ts.classpath.Classpath.auto_resolve(project_dir, aliases) catch {
+            cljs_ts.classpath.CpError { message } => {
+                std.sys.Stdio.eprintln("error resolving classpath: $message")
+                return 1u8
+            }
+        }
+    } else {
+        cljs_ts.classpath.Classpath.from_cp_file(project_dir, cp_file) catch {
+            cljs_ts.classpath.CpError { message } => {
+                std.sys.Stdio.eprintln("error indexing classpath: $message")
+                return 1u8
+            }
+        }
+    }
+    let t2 = std.perf.now_ns()
+
+    let units = cljs_ts.ns_graph.load_reachable_graph(cp, entries, features) catch {
+        cljs_ts.ns_graph.GraphError { message } => {
+            std.sys.Stdio.eprintln("error loading namespace graph: $message")
+            return 1u8
+        }
+    }
+    let t3 = std.perf.now_ns()
+
+    // Analyze all units into shared Semantic IR
+    let available_ns: Set<str> = Set.new()
+    for i in 0..units.len() {
+        let _ = available_ns.insert(units[i].ns.clone())
+    }
+
+    let irs: Vec<cljs_ts.ir.NsIr> = Vec.with_capacity<cljs_ts.ir.NsIr>(units.len())
+    for u in move units {
+        irs.push(cljs_ts.analyzer.analyze_unit(move u))
+    }
+    let t4 = std.perf.now_ns()
+
+    // Ensure output directory exists
+    let _ = try { std.sys.Fs.make_dir_all(out_dir)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("error creating output directory: $out_dir")
+            return 1u8
+        }
+    }
+
+    // Load previous manifest for stale artifact cleanup
+    let prev_manifest = cljs_ts.incremental.load_manifest(out_dir)
+
+    // Emit runtime cljs_rt.js
+    let files_written: u64 = 0
+    let files_skipped: u64 = 0
+    let map_written: u64 = 0
+    let map_skipped: u64 = 0
+    let current_js: Set<str> = Set.new()
+    let current_js_list: Vec<str> = []
+    let current_maps: Set<str> = Set.new()
+    let current_maps_list: Vec<str> = []
+
+    let rt_path = std.path.join(out_dir, "cljs_rt.js")
+    let rt_js = cljs_ts.cljs_rt_js.emit_runtime_js()
+    let rt_wrote = try { write_if_changed(rt_path, rt_js)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("error: failed to write $rt_path")
+            return 1u8
+        }
+    }
+    if rt_wrote { files_written += 1 } else { files_skipped += 1 }
+    let _ = current_js.insert("cljs_rt.js")
+    current_js_list.push("cljs_rt.js")
+
+    // Emit all compiled JS modules (and optional .js.map source maps)
+    for i in 0..irs.len() {
+        let mfile = cljs_ts.munge.munge_ns(irs[i].ns)
+        let js_name = "$mfile.js"
+        let js_path = std.path.join(out_dir, js_name)
+        let emitted = cljs_ts.js_codegen.emit_module_js(irs[i], available_ns, js_name, opts.emit_source_maps)
+        let wrote = try { write_if_changed(js_path, emitted.js)? } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("error: failed to write $js_path")
+                return 1u8
+            }
+        }
+        if wrote { files_written += 1 } else { files_skipped += 1 }
+        let _ = current_js.insert(js_name.clone())
+        current_js_list.push(js_name.clone())
+
+        if emitted.source_map is .Some(map_json) {
+            let map_name = "${js_name}.map"
+            let map_path = std.path.join(out_dir, map_name)
+            let mwrote = try { write_if_changed(map_path, map_json)? } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("error: failed to write $map_path")
+                    return 1u8
+                }
+            }
+            if mwrote { map_written += 1 } else { map_skipped += 1 }
+            let _ = current_maps.insert(map_name.clone())
+            current_maps_list.push(map_name)
+        }
+    }
+    let t5 = std.perf.now_ns()
+
+    // Emit TypeScript declarations (.d.ts) + shared types + cljs-dts-modules.txt
+    let readonly_dts = opts.readonly_dts || (std.sys.Env.var("CLJS_TS_READONLY") ?? "") != ""
+    let dts_out = cljs_ts.ts_dts.emit_all_dts(
+        irs,
+        entries,
+        cljs_ts.ts_dts.DtsOptions {
+            readonly: readonly_dts
+            shared_dts_name: opts.shared_dts_name.clone()
+            extra_opaque: opts.extra_opaque.clone()
+        },
+    )
+    let current_dts: Set<str> = Set.new()
+    let current_dts_list: Vec<str> = []
+    let dts_written: u64 = 0
+    let dts_skipped: u64 = 0
+    for i in 0..dts_out.files.len() {
+        let f = dts_out.files[i]
+        let p = std.path.join(out_dir, f.filename)
+        let wrote = try { write_if_changed(p, f.content)? } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("error: failed to write $p")
+                return 1u8
+            }
+        }
+        if wrote { dts_written += 1 } else { dts_skipped += 1 }
+        let _ = current_dts.insert(f.filename.clone())
+        current_dts_list.push(f.filename.clone())
+    }
+    let manifest_path = std.path.join(out_dir, "cljs-dts-modules.txt")
+    let m_wrote = try { write_if_changed(manifest_path, dts_out.manifest_txt)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("error: failed to write $manifest_path")
+            return 1u8
+        }
+    }
+    if m_wrote { dts_written += 1 } else { dts_skipped += 1 }
+
+    let stale_removed = cljs_ts.incremental.cleanup_stale(
+        out_dir,
+        prev_manifest,
+        current_js,
+        current_dts,
+        current_maps,
+    )
+    cljs_ts.incremental.save_manifest(out_dir, current_js_list, current_dts_list, current_maps_list)
+    let t6 = std.perf.now_ns()
+
+    if opts.print_timings {
+        let ms_cp = (t2 - t1) / 1_000_000
+        let ms_read = (t3 - t2) / 1_000_000
+        let ms_ana = (t4 - t3) / 1_000_000
+        let ms_js = (t5 - t4) / 1_000_000
+        let ms_dts = (t6 - t5) / 1_000_000
+        let ms_tot = (t6 - t0) / 1_000_000
+        println_out("compiled ${irs.len()} namespaces (js_written=$files_written js_skipped=$files_skipped map_written=$map_written map_skipped=$map_skipped dts_written=$dts_written dts_skipped=$dts_skipped stale_removed=$stale_removed) in ${ms_tot}ms [cp=${ms_cp}ms read=${ms_read}ms analyze=${ms_ana}ms js_emit=${ms_js}ms dts_emit=${ms_dts}ms]")
+    }
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() == 0 {
+            println_out("usage: cljs_ts compile --project DIR [--cp FILE] --out DIR [--shared-dts FILE] [--opaque SCHEMA]... [--readonly-dts] [--source-map | --no-source-map] [--timings]")
+            return 0u8
+        }
+        let cmd = args[0]
+        if cmd == "compile" {
+            let project_dir = "."
+            let cp_file = ""
+            let out_dir = "./out"
+            let emit_source_maps = false
+            let print_timings = false
+            let readonly_dts = false
+            let shared_dts_name = "cljs.shared.d.ts"
+            let extra_opaque: Vec<str> = []
+            let i: u64 = 1
+            while i < args.len() {
+                let a = args[i]
+                if (a == "--project" || a == "--root" || a == "--worktree") && i + 1 < args.len() {
+                    project_dir = args[i + 1].clone()
+                    i += 2
+                } else if a == "--cp" && i + 1 < args.len() {
+                    cp_file = args[i + 1].clone()
+                    i += 2
+                } else if a == "--out" && i + 1 < args.len() {
+                    out_dir = args[i + 1].clone()
+                    i += 2
+                } else if a == "--shared-dts" && i + 1 < args.len() {
+                    shared_dts_name = args[i + 1].clone()
+                    i += 2
+                } else if a == "--opaque" && i + 1 < args.len() {
+                    extra_opaque.push(args[i + 1].clone())
+                    i += 2
+                } else if a == "--readonly-dts" {
+                    readonly_dts = true
+                    i += 1
+                } else if a == "--source-map" {
+                    emit_source_maps = true
+                    i += 1
+                } else if a == "--no-source-map" {
+                    emit_source_maps = false
+                    i += 1
+                } else if a == "--timings" {
+                    print_timings = true
+                    i += 1
+                } else {
+                    i += 1
+                }
+            }
+            return compile_project(
+                project_dir,
+                cp_file,
+                out_dir,
+                ["cljs", "cljs-release"],
+                CompileOptions {
+                    emit_source_maps
+                    print_timings
+                    readonly_dts
+                    shared_dts_name
+                    extra_opaque
+                },
+            )
+        }
+        std.sys.Stdio.eprintln("unknown command: $cmd")
+        1u8
+    }
+}
+
+test "smoke" {
+    assert 1u64 + 1u64 == 2u64
+}

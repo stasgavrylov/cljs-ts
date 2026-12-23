@@ -1,0 +1,336 @@
+namespace cljs_ts.edn
+
+pub const NO_FORM: u32 = 0xFFFF_FFFFu32
+
+pub enum FormKind {
+    Nil
+    Bool { val: bool }
+    Int { raw: str }
+    Float { raw: str }
+    Ratio { num: str, den: str }
+    Char { val: str }
+    Str { val: str }
+    Regex { pattern: str }
+    Keyword { ns: str, name: str, auto_resolve: bool }
+    Symbol { ns: str, name: str }
+    List { items: Vec<u32> }
+    Vector { items: Vec<u32> }
+    /// Flat alternating [k0, v0, k1, v1, ...]
+    Map { entries: Vec<u32> }
+    Set { items: Vec<u32> }
+    Tagged { tag: str, val: u32 }
+}
+
+pub struct FormNode {
+    kind: FormKind
+    span: cljs_ts.span.Span
+    meta: u32
+}
+
+pub struct FormPool {
+    nodes: Vec<FormNode>
+}
+
+pub fn FormPool.new() -> FormPool {
+    FormPool { nodes: Vec.with_capacity<FormNode>(256) }
+}
+
+pub fn FormPool.add(mut pool: FormPool, move kind: FormKind, span: cljs_ts.span.Span) -> u32 {
+    let id = pool.nodes.len().to_u32()
+    pool.nodes.push(FormNode { kind: move kind, span, meta: NO_FORM })
+    id
+}
+
+pub fn FormPool.add_with_meta(
+    mut pool: FormPool,
+    move kind: FormKind,
+    span: cljs_ts.span.Span,
+    meta: u32,
+) -> u32 {
+    let id = pool.nodes.len().to_u32()
+    pool.nodes.push(FormNode { kind: move kind, span, meta })
+    id
+}
+
+pub fn FormPool.set_meta(mut pool: FormPool, id: u32, meta_id: u32) {
+    let idx = id.to_u64()
+    if idx < pool.nodes.len() {
+        pool.nodes[idx].meta = meta_id
+    }
+}
+
+pub fn FormPool.meta_of(pool: FormPool, id: u32) -> u32 {
+    let idx = id.to_u64()
+    if idx < pool.nodes.len() { pool.nodes[idx].meta } else { NO_FORM }
+}
+
+pub fn FormPool.span_of(pool: FormPool, id: u32) -> cljs_ts.span.Span {
+    let idx = id.to_u64()
+    if idx < pool.nodes.len() { pool.nodes[idx].span } else { cljs_ts.span.Span.empty() }
+}
+
+pub fn FormPool.sym(mut pool: FormPool, ns: str, name: str, span: cljs_ts.span.Span) -> u32 {
+    pool.add(FormKind.Symbol { ns: ns.clone(), name: name.clone() }, span)
+}
+
+pub fn FormPool.kw(mut pool: FormPool, ns: str, name: str, span: cljs_ts.span.Span) -> u32 {
+    pool.add(FormKind.Keyword { ns: ns.clone(), name: name.clone(), auto_resolve: false }, span)
+}
+
+pub fn FormPool.list(mut pool: FormPool, move items: Vec<u32>, span: cljs_ts.span.Span) -> u32 {
+    pool.add(FormKind.List { items: move items }, span)
+}
+
+pub fn FormPool.vec(mut pool: FormPool, move items: Vec<u32>, span: cljs_ts.span.Span) -> u32 {
+    pool.add(FormKind.Vector { items: move items }, span)
+}
+
+pub fn FormPool.map(mut pool: FormPool, move entries: Vec<u32>, span: cljs_ts.span.Span) -> u32 {
+    pool.add(FormKind.Map { entries: move entries }, span)
+}
+
+pub fn FormPool.is_sym(pool: FormPool, id: u32, want_name: str) -> bool {
+    let idx = id.to_u64()
+    if idx >= pool.nodes.len() { return false }
+    match pool.nodes[idx].kind {
+        .Symbol { ns, name } => ns.is_empty() && name == want_name
+        _ => false
+    }
+}
+
+pub fn FormPool.is_sym_any_ns(pool: FormPool, id: u32, want_ns: str, want_name: str) -> bool {
+    let idx = id.to_u64()
+    if idx >= pool.nodes.len() { return false }
+    match pool.nodes[idx].kind {
+        .Symbol { ns, name } => ns == want_ns && name == want_name
+        _ => false
+    }
+}
+
+pub fn FormPool.is_kw(pool: FormPool, id: u32, want_ns: str, want_name: str) -> bool {
+    let idx = id.to_u64()
+    if idx >= pool.nodes.len() { return false }
+    match pool.nodes[idx].kind {
+        .Keyword { ns, name, .. } => ns == want_ns && name == want_name
+        _ => false
+    }
+}
+
+pub fn FormPool.sym_full_name(pool: FormPool, id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx >= pool.nodes.len() { return .None }
+    match pool.nodes[idx].kind {
+        .Symbol { ns, name } => {
+            if ns.is_empty() { .Some(name.clone()) } else { .Some("$ns/$name") }
+        }
+        _ => .None
+    }
+}
+
+pub fn FormPool.kw_full_name(pool: FormPool, id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx >= pool.nodes.len() { return .None }
+    match pool.nodes[idx].kind {
+        .Keyword { ns, name, .. } => {
+            if ns.is_empty() { .Some(name.clone()) } else { .Some("$ns/$name") }
+        }
+        _ => .None
+    }
+}
+
+pub fn FormPool.str_val(pool: FormPool, id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx >= pool.nodes.len() { return .None }
+    match pool.nodes[idx].kind {
+        .Str { val } => .Some(val.clone())
+        _ => .None
+    }
+}
+
+/// Looks up a simple keyword key in a Map form.
+pub fn FormPool.map_get_kw(pool: FormPool, map_id: u32, key_ns: str, key_name: str) -> Option<u32> {
+    let idx = map_id.to_u64()
+    if idx >= pool.nodes.len() { return .None }
+    match pool.nodes[idx].kind {
+        .Map { entries } => {
+            let i: u64 = 0
+            while i + 1 < entries.len() {
+                if pool.is_kw(entries[i], key_ns, key_name) {
+                    return .Some(entries[i + 1])
+                }
+                i += 2
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+/// Checks if a form's metadata has a truthy keyword flag (e.g. `^:export` or `^{:export true}`).
+pub fn FormPool.has_meta_flag(pool: FormPool, id: u32, flag_name: str) -> bool {
+    let m = pool.meta_of(id)
+    if m == NO_FORM { return false }
+    let .Some(val_id) = pool.map_get_kw(m, "", flag_name) else { return false }
+    let vidx = val_id.to_u64()
+    if vidx >= pool.nodes.len() { return false }
+    match pool.nodes[vidx].kind {
+        .Bool { val } => val
+        .Nil => false
+        _ => true
+    }
+}
+
+/// Merges `extra_meta` (must be a Map form) on top of any existing metadata on `target_id`.
+pub fn FormPool.attach_meta(mut pool: FormPool, target_id: u32, extra_meta: u32, span: cljs_ts.span.Span) {
+    let existing = pool.meta_of(target_id)
+    if existing == NO_FORM {
+        pool.set_meta(target_id, extra_meta)
+        return
+    }
+    let merged: Vec<u32> = []
+    let eidx = existing.to_u64()
+    match pool.nodes[eidx].kind {
+        .Map { entries } => {
+            for i in 0..entries.len() {
+                merged.push(entries[i])
+            }
+        }
+        _ => ()
+    }
+    let xidx = extra_meta.to_u64()
+    match pool.nodes[xidx].kind {
+        .Map { entries } => {
+            for i in 0..entries.len() {
+                merged.push(entries[i])
+            }
+        }
+        _ => ()
+    }
+    let new_meta = pool.map(move merged, span)
+    pool.set_meta(target_id, new_meta)
+}
+
+/// Resolves auto-resolved keywords (`::foo` -> `:current_ns/foo`, `::alias/foo` -> `:resolved_ns/foo`) in place.
+pub fn FormPool.resolve_auto_keywords(
+    mut pool: FormPool,
+    current_ns: str,
+    aliases: Map<str, str>,
+) {
+    for i in 0..pool.nodes.len() {
+        let needs_fix = match pool.nodes[i].kind {
+            .Keyword { auto_resolve, .. } => auto_resolve
+            _ => false
+        }
+        if needs_fix {
+            let (raw_ns, raw_name) = match pool.nodes[i].kind {
+                .Keyword { ns, name, .. } => (ns.clone(), name.clone())
+                _ => ("", "")
+            }
+            let resolved_ns: str = if raw_ns.is_empty() {
+                current_ns.clone()
+            } else {
+                aliases.lookup(raw_ns) ?? raw_ns
+            }
+            pool.nodes[i].kind = FormKind.Keyword {
+                ns: resolved_ns
+                name: raw_name
+                auto_resolve: false
+            }
+        }
+    }
+}
+
+priv fn pr_str_into(pool: FormPool, id: u32, mut out: std.bytes.Bytes, depth: u32) {
+    if depth > 64 {
+        out.push_str("...")
+        return
+    }
+    let idx = id.to_u64()
+    if idx >= pool.nodes.len() {
+        out.push_str("nil")
+        return
+    }
+    match pool.nodes[idx].kind {
+        .Nil => out.push_str("nil")
+        .Bool { val } => out.push_str(if val { "true" } else { "false" })
+        .Int { raw } => out.push_str(raw)
+        .Float { raw } => out.push_str(raw)
+        .Ratio { num, den } => { out.push_str(num); out.push_byte('/'); out.push_str(den) }
+        .Char { val } => { out.push_byte('\\'); out.push_str(val) }
+        .Str { val } => {
+            out.push_byte('"')
+            let raw: [u8] = val
+            for i in 0..raw.len() {
+                let c = raw[i]
+                if c == '"' { out.push_str("\\\"") }
+                else if c == '\\' { out.push_str("\\\\") }
+                else if c == '\n' { out.push_str("\\n") }
+                else if c == '\r' { out.push_str("\\r") }
+                else if c == '\t' { out.push_str("\\t") }
+                else { out.push_byte(c) }
+            }
+            out.push_byte('"')
+        }
+        .Regex { pattern } => { out.push_str("#\""); out.push_str(pattern); out.push_byte('"') }
+        .Keyword { ns, name, auto_resolve } => {
+            out.push_byte(':')
+            if auto_resolve { out.push_byte(':') }
+            if !ns.is_empty() { out.push_str(ns); out.push_byte('/') }
+            out.push_str(name)
+        }
+        .Symbol { ns, name } => {
+            if !ns.is_empty() { out.push_str(ns); out.push_byte('/') }
+            out.push_str(name)
+        }
+        .List { items } => {
+            out.push_byte('(')
+            for i in 0..items.len() {
+                if i > 0 { out.push_byte(' ') }
+                pr_str_into(pool, items[i], mut out, depth + 1)
+            }
+            out.push_byte(')')
+        }
+        .Vector { items } => {
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_byte(' ') }
+                pr_str_into(pool, items[i], mut out, depth + 1)
+            }
+            out.push_byte(']')
+        }
+        .Map { entries } => {
+            out.push_byte('{')
+            let i: u64 = 0
+            while i < entries.len() {
+                if i > 0 { out.push_byte(' ') }
+                pr_str_into(pool, entries[i], mut out, depth + 1)
+                if i + 1 < entries.len() {
+                    out.push_byte(' ')
+                    pr_str_into(pool, entries[i + 1], mut out, depth + 1)
+                }
+                i += 2
+            }
+            out.push_byte('}')
+        }
+        .Set { items } => {
+            out.push_str("#{")
+            for i in 0..items.len() {
+                if i > 0 { out.push_byte(' ') }
+                pr_str_into(pool, items[i], mut out, depth + 1)
+            }
+            out.push_byte('}')
+        }
+        .Tagged { tag, val } => {
+            out.push_byte('#')
+            out.push_str(tag)
+            out.push_byte(' ')
+            pr_str_into(pool, val, mut out, depth + 1)
+        }
+    }
+}
+
+pub fn FormPool.pr_str(pool: FormPool, id: u32) -> str {
+    let out = std.bytes.Bytes.with_capacity(64)
+    pr_str_into(pool, id, mut out, 0)
+    out.to_str() ?? ""
+}
