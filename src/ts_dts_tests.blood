@@ -2441,3 +2441,83 @@ test "defect regression D-5.2c: critical compiler diagnostics are surfaced, neve
     let (_, r5) = compile_res("[:any {:typescript \"any\"}]")
     assert has_diag(r5.diagnostics, "forbidden-any")
 }
+
+test "var-level :ts/overloads on multi-arity defn emits overloads once without duplication" {
+    let src = """
+    (ns example.overloads)
+    (defn ^:export
+      ^{:schema [:function
+                 [:=> [:cat [:maybe :string] :int] [:maybe :string]]
+                 [:=> [:cat [:maybe :string] :int :boolean] [:maybe :string]]]
+        :ts/overloads [[:=> [:cat :string :int] :string]
+                       [:=> [:cat [:maybe :string] :int] [:maybe :string]]
+                       [:=> [:cat :string :int :boolean] :string]
+                       [:=> [:cat [:maybe :string] :int :boolean] [:maybe :string]]]}
+      sub
+      ([text n] text)
+      ([text n esc] (if esc text nil)))
+
+    (defn ^:export
+      ^{:ts/overloads [[:=> [:cat :string] :string]
+                       [:=> [:cat :string :int] :string]]}
+      no-schema-ov
+      ([s] s)
+      ([s k] s))
+    """
+    let out = compile_entry_dts([("example.overloads", src)], ["example.overloads"], false)
+    let dts = find_dts(out, "example.overloads.d.ts")
+    let expected = "export function no_schema_ov(s: string): string;\nexport function no_schema_ov(s: string, k: number): string;\n\nexport function sub(text: string, n: number): string;\nexport function sub(text: string | undefined | null, n: number): string | null;\nexport function sub(text: string, n: number, esc: boolean): string;\nexport function sub(text: string | undefined | null, n: number, esc: boolean): string | null;\n"
+    assert dts == expected
+}
+
+test "overload arglist selection matches expanded seqex fragments with distinct parameter names" {
+    let reg_src = """
+    (ns seq.reg
+      (:require [malli.registry :as mr]))
+    (mr/def ::two-args [:cat :string :boolean])
+    """
+    let src = """
+    (ns example.frag.overloads
+      (:require [seq.reg :as sr]))
+
+    (defn ^:export
+      ^{:ts/overloads [[:=> [:cat :string [:? :int]] :string]]}
+      opt-fn
+      ([text] text)
+      ([source limit] source))
+
+    (defn ^:export
+      ^{:schema [:function
+                 [:=> [:cat :any] :string]
+                 [:=> [:cat :any :any] :string]
+                 [:=> [:cat :any :any :any [:* :any]] :string]]
+        :ts/overloads [[:=> [:cat [:alt [:cat :int] ::sr/two-args]] :string]
+                       [:=> [:cat :string :int :boolean [:* :string]] :string]]}
+      alt-and-var
+      ([single] (str single))
+      ([label flag] label)
+      ([prefix count exact & extras] prefix))
+    """
+    let out = compile_entry_dts([("seq.reg", reg_src), ("example.frag.overloads", src)], ["example.frag.overloads"], false)
+    let dts = find_dts(out, "example.frag.overloads.d.ts")
+    let expected = "export function alt_and_var(single: number): string;\nexport function alt_and_var(label: string, flag: boolean): string;\nexport function alt_and_var(prefix: string, count: number, exact: boolean, ...extras: string[]): string;\n\nexport function opt_fn(text: string): string;\nexport function opt_fn(source: string, limit: number): string;\n"
+    assert dts == expected
+}
+
+test "shared return-schema :ts/overloads on multi-arity mx/defn deduplicates across arities" {
+    let src = """
+    (ns example.shared.ret.overloads
+      (:require [malli.experimental :as mx]))
+
+    (mx/defn ^:export f
+      :- [:schema {:ts/overloads [[:=> [:cat :string] :string]
+                                  [:=> [:cat :string :int] :string]]}
+          :string]
+      ([first-arg :- :string] first-arg)
+      ([text :- :string count :- :int] text))
+    """
+    let out = compile_entry_dts([("example.shared.ret.overloads", src)], ["example.shared.ret.overloads"], false)
+    let dts = find_dts(out, "example.shared.ret.overloads.d.ts")
+    let expected = "export function f(first_arg: string): string;\nexport function f(text: string, count: number): string;\n"
+    assert dts == expected
+}

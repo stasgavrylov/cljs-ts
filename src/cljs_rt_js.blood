@@ -1942,14 +1942,18 @@ const goog = {
       return res;
     },
     create: (...args) => { const o = {}; for (let i = 0; i < args.length; i += 2) o[args[i]] = args[i + 1]; return o; },
+    setWithReturnValueIfNotSet: (obj, k, f) => (obj != null && k in obj) ? obj[k] : (obj[k] = f()),
   },
   string: {
     StringBuffer,
     format: googFormat,
     isEmptyOrWhitespace: (s) => s == null || /^\s*$/.test(String(s)),
     isEmptySafe: (s) => s == null || String(s).length === 0,
+    isNumeric: (s) => /^[0-9]+$/.test(String(s)),
     makeSafe: (s) => s == null ? "" : String(s),
     trim: (s) => String(s).trim(),
+    trimLeft: (s) => String(s).trimStart(),
+    trimRight: (s) => String(s).trimEnd(),
     startsWith: (s, p) => String(s).startsWith(String(p)),
     endsWith: (s, p) => String(s).endsWith(String(p)),
     contains: (s, p) => String(s).includes(String(p)),
@@ -1965,12 +1969,87 @@ const goog = {
     clone: (a) => a.slice(),
     contains: (a, x) => a.includes(x),
     indexOf: (a, x) => a.indexOf(x),
+    isEmpty: (a) => a == null || a.length === 0,
     insertAt: (a, x, i) => { a.splice(i, 0, x); },
+    insertArrayAt: (a, xs, i) => { a.splice(i ?? 0, 0, ...xs); },
     removeAt: (a, i) => a.splice(i, 1).length > 0,
+    stableSort: (a, cmp) => { a.sort(cmp); },
     forEach: (a, f) => a.forEach(f),
     extend: (a, ...more) => { for (const m of more) Array.isArray(m) ? a.push(...m) : a.push(m); },
   },
+  // Closure event/XHR compatibility shims: each listener registration wraps the callback
+  // in a distinct per-key closure with active lifecycle tracking so expired/removed keys
+  // never touch subsequent registrations; browser-only XhrIoPool fails explicitly in Node.
+  events: {
+    listen: (src, type, listener, opt_capt) => {
+      if (src && typeof src.addEventListener === "function" && typeof listener === "function") {
+        const capture = typeof opt_capt === "boolean" ? opt_capt : false;
+        const key = { active: true, src, type, capture, wrapped: null };
+        key.wrapped = function(ev) {
+          if (!key.active) return;
+          return listener.call(src, ev);
+        };
+        src.addEventListener(type, key.wrapped, capture);
+        return key;
+      }
+      return null;
+    },
+    listenOnce: (src, type, listener, opt_capt) => {
+      if (src && typeof src.addEventListener === "function" && typeof listener === "function") {
+        const capture = typeof opt_capt === "boolean" ? opt_capt : false;
+        const key = { active: true, src, type, capture, wrapped: null };
+        key.wrapped = function(ev) {
+          if (!key.active) return;
+          key.active = false;
+          return listener.call(src, ev);
+        };
+        src.addEventListener(type, key.wrapped, { capture, once: true });
+        return key;
+      }
+      return null;
+    },
+    unlistenByKey: (key) => {
+      if (key && key.active === true && key.src && typeof key.src.removeEventListener === "function" && typeof key.wrapped === "function") {
+        key.active = false;
+        key.src.removeEventListener(key.type, key.wrapped, key.capture);
+        return true;
+      }
+      return false;
+    },
+  },
+  net: {
+    ErrorCode: {
+      NO_ERROR: 0,
+      ACCESS_DENIED: 1,
+      FILE_NOT_FOUND: 2,
+      FF_SILENT_ERROR: 3,
+      CUSTOM_ERROR: 4,
+      EXCEPTION: 5,
+      HTTP_ERROR: 6,
+      ABORT: 7,
+      TIMEOUT: 8,
+      OFFLINE: 9,
+    },
+    EventType: {
+      COMPLETE: "complete",
+      SUCCESS: "success",
+      ERROR: "error",
+      ABORT: "abort",
+      READY: "ready",
+      READY_STATE_CHANGE: "readystatechange",
+      TIMEOUT: "timeout",
+      INCREMENTAL_DATA: "incrementaldata",
+      PROGRESS: "progress",
+    },
+    XhrIoPool: class {
+      getObject() {
+        throw new Error("goog.net.XhrIoPool is not supported in Node cljs_rt");
+      }
+      releaseObject() {}
+    },
+  },
   log: {
+    ENABLED: false,
     Level: {
       OFF: { name: "OFF", value: Infinity },
       SHOUT: { name: "SHOUT", value: 1200 },
@@ -1984,7 +2063,16 @@ const goog = {
       ALL: { name: "ALL", value: 0 },
       getPredefinedLevel: (name) => goog.log.Level[String(name).toUpperCase()] || goog.log.Level.INFO,
     },
+    LogRecord: class {
+      constructor(level, msg, loggerName) {
+        this.level_ = level;
+        this.msg_ = msg;
+        this.loggerName_ = loggerName;
+      }
+    },
     getLogger: (name) => ({ name, level: null, getLevel: function() { return this.level; }, setLevel: function(l) { this.level = l; }, isLoggable: () => false }),
+    setLevel: (logger, level) => { if (logger && logger.setLevel) logger.setLevel(level); },
+    publishLogRecord: () => {},
     log: () => {},
     isLoggable: () => false,
     addHandler: () => {},
@@ -1994,6 +2082,8 @@ const goog = {
     Console: class { setCapturing() {} },
     DivConsole: class {},
     FancyWindow: class {},
+    LogRecord: class {},
+    logger: {},
     LOGGING_ENABLED: false,
   },
   date: {

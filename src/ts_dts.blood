@@ -311,11 +311,65 @@ priv fn form_uses_plain_clj_to_js(pool: cljs_ts.edn.FormPool, form_id: u32) -> b
     }
 }
 
+priv fn select_fragment_arglist_idx(
+    arglists: Vec<Vec<str>>,
+    preferred_ai: Option<u64>,
+    frag_items_len: u64,
+    frag_has_rest: bool,
+) -> Option<u64> {
+    if arglists.len() == 0 { return .None }
+    if preferred_ai is .Some(ai) {
+        if ai < arglists.len() {
+            if arglists.len() == 1 { return .Some(ai) }
+            let (fixed, rest_nm) = split_arglist(arglists[ai])
+            if (!frag_has_rest && rest_nm.is_empty() && fixed.len() == frag_items_len) ||
+               (!rest_nm.is_empty() && fixed.len() <= frag_items_len) {
+                return .Some(ai)
+            }
+        }
+    }
+    if !frag_has_rest {
+        for i in 0..arglists.len() {
+            let (fixed, rest_nm) = split_arglist(arglists[i])
+            if rest_nm.is_empty() && fixed.len() == frag_items_len {
+                return .Some(i)
+            }
+        }
+    } else {
+        for i in 0..arglists.len() {
+            let (fixed, rest_nm) = split_arglist(arglists[i])
+            if !rest_nm.is_empty() && fixed.len() == frag_items_len {
+                return .Some(i)
+            }
+        }
+    }
+    for i in 0..arglists.len() {
+        let (fixed, rest_nm) = split_arglist(arglists[i])
+        if !rest_nm.is_empty() && fixed.len() <= frag_items_len {
+            return .Some(i)
+        }
+    }
+    if preferred_ai is .Some(ai) {
+        if ai < arglists.len() { return .Some(ai) }
+    }
+    let best_idx: u64 = 0
+    let best_len: u64 = 0
+    for i in 0..arglists.len() {
+        let (fixed, _) = split_arglist(arglists[i])
+        if fixed.len() > best_len {
+            best_len = fixed.len()
+            best_idx = i
+        }
+    }
+    .Some(best_idx)
+}
+
 priv fn emit_single_fn_overload(
     mut idx: cljs_ts.ts_schema.SchemaIndex,
     mut tp: cljs_ts.ts_type.TsPool,
     js_name: str,
-    arglist: Vec<str>,
+    arglists: Vec<Vec<str>>,
+    preferred_ai: Option<u64>,
     args_s: u32,
     ret_s: u32,
     preserves_kind: bool,
@@ -393,12 +447,17 @@ priv fn emit_single_fn_overload(
         pred_target_str = cljs_ts.ts_type.render(tp, pr.ty, rctx)
     }
 
-    let (fixed_names, rest_name) = split_arglist(arglist)
     let sigs: Vec<str> = []
-    let seen_sigs: Set<str> = Set.new()
 
     for a in 0..sr.alts.len() {
         let frag = sr.alts[a]
+        let frag_has_rest = frag.rest != cljs_ts.ts_type.NO_TYPE
+        let sel = select_fragment_arglist_idx(arglists, preferred_ai, frag.items.len(), frag_has_rest)
+        let (fixed_names, rest_name): (Vec<str>, str) = if sel is .Some(ai_idx) {
+            split_arglist(arglists[ai_idx])
+        } else {
+            ([], "")
+        }
         let pparts: Vec<str> = []
         let used: Set<str> = Set.new()
         let param_names: Vec<str> = []
@@ -479,10 +538,7 @@ priv fn emit_single_fn_overload(
         } else {
             "export function $js_name$gen_decl($params_joined): $ret_type_str;"
         }
-        if !seen_sigs.contains(sig) {
-            let _ = seen_sigs.insert(sig.clone())
-            sigs.push(sig)
-        }
+        sigs.push(sig)
     }
     sigs
 }
@@ -555,31 +611,53 @@ priv fn compile_exported_def(
 
     if is_rt_fn {
         let arities = schema_arities(idx.pool, imported_schema)
-        let lines: Vec<str> = []
-        if arities.len() > 0 {
+        let eff_arities: Vec<(u32, u32, Option<u64>)> = []
+        let def_ovs = extract_overloads(idx.pool, cljs_ts.edn.NO_FORM, imported_overloads)
+        if def_ovs.len() > 0 {
+            for oi in 0..def_ovs.len() {
+                let o_arities = schema_arities(idx.pool, def_ovs[oi])
+                for oai in 0..o_arities.len() {
+                    let no_pref: Option<u64> = .None
+                    eff_arities.push((o_arities[oai].0, o_arities[oai].1, no_pref))
+                }
+            }
+        } else if arities.len() > 0 {
             for ai in 0..arities.len() {
                 let (args_s, ret_s) = arities[ai]
-                let arglist: Vec<str> = if ai < d.arglists.len() { d.arglists[ai].clone() } else { [] }
-                let ovs = extract_overloads(idx.pool, ret_s, imported_overloads)
+                let ovs = extract_overloads(idx.pool, ret_s, cljs_ts.edn.NO_FORM)
                 if ovs.len() > 0 {
+                    let pref: Option<u64> = if d.arglists.len() == 1 && ai < d.arglists.len() {
+                        .Some(ai)
+                    } else {
+                        .None
+                    }
                     for oi in 0..ovs.len() {
                         let o_arities = schema_arities(idx.pool, ovs[oi])
                         for oai in 0..o_arities.len() {
-                            let sigs = emit_single_fn_overload(
-                                mut idx, mut tp, js_name, arglist,
-                                o_arities[oai].0, o_arities[oai].1, preserves_kind, clj_to_js_ret, rctx, readonly,
-                                mut agg_refs, mut agg_in_refs, mut agg_local, mut agg_brands, mut agg_diags,
-                            )
-                            for s in 0..sigs.len() { lines.push(sigs[s].clone()) }
+                            eff_arities.push((o_arities[oai].0, o_arities[oai].1, pref))
                         }
                     }
                 } else {
-                    let sigs = emit_single_fn_overload(
-                        mut idx, mut tp, js_name, arglist,
-                        args_s, ret_s, preserves_kind, clj_to_js_ret, rctx, readonly,
-                        mut agg_refs, mut agg_in_refs, mut agg_local, mut agg_brands, mut agg_diags,
-                    )
-                    for s in 0..sigs.len() { lines.push(sigs[s].clone()) }
+                    let pref: Option<u64> = if ai < d.arglists.len() { .Some(ai) } else { .None }
+                    eff_arities.push((args_s, ret_s, pref))
+                }
+            }
+        }
+
+        let lines: Vec<str> = []
+        if eff_arities.len() > 0 {
+            let seen_sigs: Set<str> = Set.new()
+            for ei in 0..eff_arities.len() {
+                let sigs = emit_single_fn_overload(
+                    mut idx, mut tp, js_name, d.arglists, eff_arities[ei].2,
+                    eff_arities[ei].0, eff_arities[ei].1, preserves_kind, clj_to_js_ret, rctx, readonly,
+                    mut agg_refs, mut agg_in_refs, mut agg_local, mut agg_brands, mut agg_diags,
+                )
+                for sig in move sigs {
+                    if !seen_sigs.contains(sig) {
+                        let _ = seen_sigs.insert(sig.clone())
+                        lines.push(move sig)
+                    }
                 }
             }
         } else if d.arglists.len() > 0 {
