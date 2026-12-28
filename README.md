@@ -123,32 +123,34 @@ See [docs/malli-typescript.md](docs/malli-typescript.md) for the complete Malli-
 
 ### Verification helpers
 
-The `verify/` directory contains two standalone Node scripts for checking compiled output (requires `typescript` installed in `--node-modules` or resolvable from the project):
+The `verify/` directory contains standalone Node scripts for checking compiled output (requires TypeScript `7.x` installed as `typescript` or `typescript7` in `--node-modules` or `<project>/node_modules`):
 
 ```bash
 # Check runtime JS exports against emitted .d.ts declarations (names and function vs const kinds)
 node verify/check_exports.mjs ./out --node-modules /path/to/project/node_modules
 
-# Check .d.ts formatting, zero explicit `any` / `Set<`, and strict `tsc` compilation
+# Check .d.ts formatting, zero explicit `any` / `Set<`, and strict TS 7 `tsc` compilation
 node verify/check_dts.mjs ./out --project /path/to/project
 ```
 
 Pass `--shared-dts <file>` to `check_exports.mjs` if you used a custom `--shared-dts` name, and `--consumer <file.ts>` to `check_dts.mjs` to type-check a consumer test file (including `@ts-expect-error [TSxxxx]` assertions).
 
+`cljs_ts` also passes all runnable ClojureScript tests and standalone build targets in [`thheller/shadow-cljs`](https://github.com/thheller/shadow-cljs), including `test-project --build test-node` (`cljs.test` sync/async tests, `:once`/`:each` fixtures, local CJS/ES6 bridging, `"goog:*"` imports, and `$default` / `$nested` property-path requires), `test-project --build reagent`, all 13 self-contained root builds, and all negative compile, syntax, and circular-dependency fixtures.
+
 ## Benchmarks
 
-Measured on an Apple M3 Max compiling a 251-namespace ClojureScript application (18 entry modules, 346 exports, 19 `.d.ts` files) with `blood build --release --opt 3` (`blood 0.0.19`).
+Measured on an Apple M3 Max compiling a 249-namespace ClojureScript application (18 entry modules, 349 exports, 19 `.d.ts` files, 448-JAR / 393 MB classpath) with `blood build --release --opt 3`.
 
 ### Cold and warm compile benchmarks (wall-clock time)
 
 | Scenario | `shadow-cljs compile app` | Blood `cljs_ts` (`--release --opt 3`) | Speedup |
 |---|---:|---:|---:|
-| **True cold** *(no daemon, no `.shadow-cljs` cache, empty output dir)* | **20,529 ms** *(20.53 s; build 11.77 s + JVM ~8.76 s)* | **250 ms** *(median of 5: 247-267 ms)* | **82.0x** *(47.0x ex-JVM)* |
-| **Cold JVM + warm cache** *(no daemon, `.shadow-cljs` cached, empty output dir)* | **14,167 ms** *(14.17 s; build 8.30 s + JVM ~5.87 s)* | **250 ms** *(fresh process, no disk cache)* | **56.6x** |
-| **Warm daemon, empty output dir** *(after 6.33 s daemon startup)* | **3,320 ms** *(3.32 s; build 3.26 s)* | **250 ms** *(no daemon)* | **13.3x** |
-| **Warm, no-change (populated dir)** | **3,219 ms** *(median of 3: 3.11-3.37 s; build 3.06 s)* | **206 ms** *(0 files rewritten; 7-sample median: 199 ms)* | **15.6x** |
+| **True cold** *(no daemon, no `.shadow-cljs` cache, empty output dir)* | **20,529 ms** *(20.53 s; build 11.77 s + JVM ~8.76 s)* | **205 ms** *(median of 10: 198-217 ms)* | **100.1x** *(57.4x ex-JVM)* |
+| **Cold JVM + warm cache** *(no daemon, `.shadow-cljs` cached, empty output dir)* | **14,167 ms** *(14.17 s; build 8.30 s + JVM ~5.87 s)* | **205 ms** *(fresh process, no disk cache)* | **69.1x** |
+| **Warm daemon, empty output dir** *(after 6.33 s daemon startup)* | **3,320 ms** *(3.32 s; build 3.26 s)* | **205 ms** *(no daemon)* | **16.2x** |
+| **Warm, no-change (populated dir)** | **3,219 ms** *(median of 3: 3.11-3.37 s; build 3.06 s)* | **151 ms** *(0 files rewritten; median of 10: 145-154 ms)* | **21.3x** |
 
-Enabling `--source-map` (251 `.js.map` files with embedded `sourcesContent`) adds about `47.5 ms` (`+17.2%`) on a clean build and `31.2 ms` (`+13.9%`) on a no-change incremental build. Resolving the classpath from `deps.edn` and `~/.m2/repository` without a `.cpcache` file adds about `30 ms` (`101 ms` vs `71 ms`) and produces byte-identical output.
+Enabling `--source-map` (250 `.js.map` files with embedded `sourcesContent`) takes `250 ms` (`+45 ms`) on a clean build and `175 ms` (`+24 ms`) on a no-change incremental build. Resolving the classpath directly from `deps.edn`, `~/.m2/repository`, and `~/.gitlibs/libs` without a `.cpcache` file takes `201 ms` (median of 10: `198-205 ms`) and produces byte-identical output.
 
 To measure timings on your own project, pass `--timings` (or wrap the command in `hyperfine`):
 

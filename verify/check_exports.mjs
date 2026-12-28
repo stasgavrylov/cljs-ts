@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Runtime <-> .d.ts export parity & declaration-kind verification.
+ * Runtime <-> .d.ts export parity & declaration-kind verification (TypeScript 7+).
  *
  * Usage:
  *   node verify/check_exports.mjs <out-dir> [--node-modules <dir>] [--shared-dts <file>]
@@ -10,13 +10,15 @@
  *  2. Exact .d.ts module set (excluding the shared `.d.ts` file) matches cljs-dts-modules.txt.
  *  3. For every entry module, declared value export names match Object.keys(require(module.js)).
  *  4. For every export across all entry modules, runtime `typeof runtime[name] === "function"`
- *     vs non-function ("const") matches `.d.ts` `export function <name>` vs `export const <name>`.
+ *     vs non-function ("const") matches `.d.ts` `export function <name>` vs `export const <name>`
+ *     (including `export { local as exported }` alias declarations).
  */
 
-import Module, { createRequire } from "node:module";
 import { readdir, readFile } from "node:fs/promises";
+import Module, { createRequire } from "node:module";
 import path from "node:path";
 import process from "node:process";
+import { importTs7Submodule, resolveTypeScript7 } from "./ts7_loader.mjs";
 
 function parseArgs(argv) {
   let outDir = null;
@@ -60,97 +62,103 @@ function configureNodePath(nodeModulesDir) {
   }
 }
 
-function loadTypeScript(nodeModulesDir) {
-  const req = createRequire(import.meta.url);
-  return nodeModulesDir
-    ? req(path.join(nodeModulesDir, "typescript"))
-    : req("typescript");
+async function loadTypeScript7(explicitNodeModulesDir, fallbackDirs) {
+  const info = resolveTypeScript7(explicitNodeModulesDir, fallbackDirs);
+  const [syncMod, astMod, isMod] = await Promise.all([
+    importTs7Submodule(info.pkgDir, "dist/api/sync/api.js"),
+    importTs7Submodule(info.pkgDir, "dist/ast/index.js"),
+    importTs7Submodule(info.pkgDir, "dist/ast/is.js"),
+  ]);
+  return {
+    version: info.version,
+    API: syncMod.API,
+    SyntaxKind: astMod.SyntaxKind,
+    isClassDeclaration: isMod.isClassDeclaration,
+    isExportDeclaration: isMod.isExportDeclaration,
+    isFunctionDeclaration: isMod.isFunctionDeclaration,
+    isIdentifier: isMod.isIdentifier,
+    isNamedExports: isMod.isNamedExports,
+    isVariableStatement: isMod.isVariableStatement,
+  };
 }
 
-function hasExportModifier(ts, node) {
-  const modifiers = ts.canHaveModifiers(node) ? ts.getModifiers(node) : undefined;
+function hasExportModifier(ts7, node) {
   return Boolean(
-    modifiers?.some((mod) => mod.kind === ts.SyntaxKind.ExportKeyword),
+    node.modifiers?.some((mod) => mod.kind === ts7.SyntaxKind.ExportKeyword),
   );
 }
 
 /**
  * Extracts exported value declarations and their kinds ("function" | "const")
- * from a `.d.ts` file using the TypeScript AST.
+ * from a `.d.ts` file using the TypeScript 7 AST.
  */
-function declaredValueKinds(ts, declarationPath, sourceText) {
-  const sourceFile = ts.createSourceFile(
-    declarationPath,
-    sourceText,
-    ts.ScriptTarget.Latest,
-    true,
-  );
-  const kinds = new Map();
-  const localKinds = new Map();
-  const conflicts = [];
+function declaredValueKinds(api, ts7, declarationPath, sourceText) {
+  const retained = api.createSourceFile(declarationPath, sourceText);
+  try {
+    const sourceFile = retained.sourceFile;
+    const kinds = new Map();
+    const localKinds = new Map();
+    const conflicts = [];
 
-  const record = (name, kind) => {
-    const prev = kinds.get(name);
-    if (prev && prev !== kind) {
-      conflicts.push(`${name} (declared as both ${prev} and ${kind})`);
-      return;
-    }
-    kinds.set(name, kind);
-  };
-
-  for (const stmt of sourceFile.statements) {
-    const isExported = hasExportModifier(ts, stmt);
-    if (ts.isFunctionDeclaration(stmt) && stmt.name) {
-      localKinds.set(stmt.name.text, "function");
-      if (isExported) {
-        record(stmt.name.text, "function");
+    const record = (name, kind) => {
+      const prev = kinds.get(name);
+      if (prev && prev !== kind) {
+        conflicts.push(`${name} (declared as both ${prev} and ${kind})`);
+        return;
       }
-    } else if (ts.isVariableStatement(stmt)) {
-      for (const decl of stmt.declarationList.declarations) {
-        if (ts.isIdentifier(decl.name)) {
-          localKinds.set(decl.name.text, "const");
-          if (isExported) {
-            record(decl.name.text, "const");
+      kinds.set(name, kind);
+    };
+
+    for (const stmt of sourceFile.statements) {
+      const isExported = hasExportModifier(ts7, stmt);
+      if (ts7.isFunctionDeclaration(stmt) && stmt.name) {
+        localKinds.set(stmt.name.text, "function");
+        if (isExported) {
+          record(stmt.name.text, "function");
+        }
+      } else if (ts7.isVariableStatement(stmt)) {
+        for (const decl of stmt.declarationList.declarations) {
+          if (ts7.isIdentifier(decl.name)) {
+            localKinds.set(decl.name.text, "const");
+            if (isExported) {
+              record(decl.name.text, "const");
+            }
+          }
+        }
+      } else if (ts7.isClassDeclaration(stmt) && stmt.name) {
+        // Classes have typeof === "function" at runtime.
+        localKinds.set(stmt.name.text, "function");
+        if (isExported) {
+          record(stmt.name.text, "function");
+        }
+      }
+    }
+
+    for (const stmt of sourceFile.statements) {
+      if (
+        ts7.isExportDeclaration(stmt) &&
+        !stmt.isTypeOnly &&
+        stmt.exportClause &&
+        ts7.isNamedExports(stmt.exportClause)
+      ) {
+        for (const el of stmt.exportClause.elements) {
+          if (el.isTypeOnly) {
+            continue;
+          }
+          const exportedName = el.name.text;
+          const localName = el.propertyName?.text ?? exportedName;
+          const kind = localKinds.get(localName) ?? kinds.get(localName);
+          if (kind) {
+            record(exportedName, kind);
           }
         }
       }
-    } else if (ts.isClassDeclaration(stmt) && stmt.name) {
-      // Classes have typeof === "function" at runtime.
-      localKinds.set(stmt.name.text, "function");
-      if (isExported) {
-        record(stmt.name.text, "function");
-      }
     }
-  }
 
-  for (const stmt of sourceFile.statements) {
-    if (
-      ts.isExportDeclaration(stmt) &&
-      !stmt.isTypeOnly &&
-      stmt.exportClause &&
-      ts.isNamedExports(stmt.exportClause)
-    ) {
-      for (const el of stmt.exportClause.elements) {
-        if (el.isTypeOnly) {
-          continue;
-        }
-        const exportedName = ts.isStringLiteral(el.name)
-          ? el.name.text
-          : el.name.text;
-        const localName = el.propertyName
-          ? ts.isStringLiteral(el.propertyName)
-            ? el.propertyName.text
-            : el.propertyName.text
-          : exportedName;
-        const kind = localKinds.get(localName) ?? kinds.get(localName);
-        if (kind) {
-          record(exportedName, kind);
-        }
-      }
-    }
+    return { kinds, conflicts };
+  } finally {
+    retained.dispose();
   }
-
-  return { kinds, conflicts };
 }
 
 function difference(left, right) {
@@ -175,12 +183,13 @@ async function declarationModules(outputDirectory, sharedDts) {
     .sort();
 }
 
-async function checkModule(ts, req, outputDirectory, moduleName, stats) {
+async function checkModule(api, ts7, req, outputDirectory, moduleName, stats) {
   const declarationPath = path.join(outputDirectory, `${moduleName}.d.ts`);
   const runtimePath = path.join(outputDirectory, `${moduleName}.js`);
   const declarationSource = await readFile(declarationPath, "utf8");
   const { kinds: declaredKinds, conflicts } = declaredValueKinds(
-    ts,
+    api,
+    ts7,
     declarationPath,
     declarationSource,
   );
@@ -264,7 +273,10 @@ let exitCode = 0;
 try {
   const { outDir, nodeModulesDir, sharedDts } = parseArgs(process.argv.slice(2));
   configureNodePath(nodeModulesDir);
-  const ts = loadTypeScript(nodeModulesDir);
+  const ts7 = await loadTypeScript7(nodeModulesDir, [
+    path.join(outDir, "node_modules"),
+    path.join(process.cwd(), "node_modules"),
+  ]);
   const req = createRequire(import.meta.url);
 
   const expectedList = await expectedModules(outDir);
@@ -304,13 +316,18 @@ try {
     totalConflicts: 0,
   };
 
-  for (const moduleName of expectedList) {
-    if (actual.has(moduleName)) {
-      const ok = await checkModule(ts, req, outDir, moduleName, stats);
-      if (!ok) {
-        exitCode = 1;
+  const api = new ts7.API({ cwd: process.cwd() });
+  try {
+    for (const moduleName of expectedList) {
+      if (actual.has(moduleName)) {
+        const ok = await checkModule(api, ts7, req, outDir, moduleName, stats);
+        if (!ok) {
+          exitCode = 1;
+        }
       }
     }
+  } finally {
+    api.close();
   }
 
   console.log(

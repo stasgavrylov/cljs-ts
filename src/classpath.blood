@@ -139,12 +139,36 @@ pub fn discover_cp_file(project_dir: str) -> str needs { std.sys.Fs } fails { Cp
     best_path
 }
 
+priv fn index_jar_into_cp(mut cp: Classpath, move full: str) needs { std.sys.Fs } {
+    if cp.jar_paths.contains(full) {
+        return
+    }
+    let arch = try { cljs_ts.zip_reader.ZipArchive.from_file(full)? } catch {
+        cljs_ts.zip_reader.ZipError { .. } => return
+    }
+    cp.jar_paths.push(move full)
+    if arch.entries.is_empty() {
+        return
+    }
+    let jar_idx = cp.jars.len()
+    let keys = arch.entries.keys_view()
+    for k in keys {
+        if !cp.files.contains(k) {
+            cp.files.insert(k.clone(), SourceLoc.Jar { jar_index: jar_idx, entry_name: k.clone() })
+        }
+    }
+    cp.jars.push(move arch)
+}
+
 /// Builds a Classpath index from a project root and a list of directory/JAR entries.
 pub fn Classpath.from_entries(root_dir: str, entries: Vec<str>) -> Classpath needs { std.sys.Fs } {
     let norm_root = std.path.normalize(root_dir)
-    let jars: Vec<cljs_ts.zip_reader.ZipArchive> = []
-    let jar_paths: Vec<str> = []
-    let files: Map<str, SourceLoc> = Map.new()
+    let cp = Classpath {
+        root_dir: norm_root.clone()
+        jars: []
+        jar_paths: []
+        files: Map.new()
+    }
 
     for i in 0..entries.len() {
         let raw = entries[i].trim()
@@ -152,28 +176,13 @@ pub fn Classpath.from_entries(root_dir: str, entries: Vec<str>) -> Classpath nee
             continue
         }
         let full = if raw.starts_with("/") { std.path.normalize(raw) } else { std.path.normalize(std.path.join(norm_root, raw)) }
-        if !(std.sys.Fs.exists(full) ?? false) {
-            continue
-        }
         if full.ends_with(".jar") {
-            let bytes = try { std.sys.Fs.read(full)? } catch { std.sys.IoError { .. } => continue }
-            let arch = try { cljs_ts.zip_reader.ZipArchive.from_bytes(move bytes)? } catch {
-                cljs_ts.zip_reader.ZipError { .. } => continue
-            }
-            let jar_idx = jars.len()
-            let keys = arch.entries.keys_view()
-            for k in keys {
-                if !files.contains(k) {
-                    files.insert(k.clone(), SourceLoc.Jar { jar_index: jar_idx, entry_name: k.clone() })
-                }
-            }
-            jars.push(move arch)
-            jar_paths.push(move full)
-        } else {
-            index_dir(full, "", mut files)
+            index_jar_into_cp(mut cp, move full)
+        } else if std.sys.Fs.exists(full) ?? false {
+            index_dir(full, "", mut cp.files)
         }
     }
-    Classpath { root_dir: move norm_root, jars: move jars, jar_paths: move jar_paths, files: move files }
+    cp
 }
 
 /// Builds a Classpath index from a project root and a `.cp` file (colon-separated dirs & JARs).
@@ -405,21 +414,31 @@ priv fn push_unique_str(mut xs: Vec<str>, s: str) {
     xs.push(trimmed)
 }
 
+priv struct GitCoord {
+    group: str
+    artifact: str
+    sha: str
+    deps_root: str
+}
+
 priv fn collect_edn_deps(
     pool: cljs_ts.edn.FormPool,
     map_id: u32,
-    gitlibs_root: str,
+    mut claimed_coords: Set<str>,
     mut coords: Vec<MvnCoord>,
-    mut extra_dirs: Vec<str>,
+    mut git_coords: Vec<GitCoord>,
 ) {
-    let entries: Vec<u32> = match pool.nodes[map_id.to_u64()].kind {
+    let uid = unwrap_cp_form(pool, map_id)
+    let idx = uid.to_u64()
+    if idx >= pool.nodes.len() { return }
+    let entries: Vec<u32> = match pool.nodes[idx].kind {
         .Map { entries } => entries.clone()
         _ => return
     }
     let i: u64 = 0
     while i + 1 < entries.len() {
-        let k_id = entries[i]
-        let v_id = entries[i + 1]
+        let k_id = unwrap_cp_form(pool, entries[i])
+        let v_id = unwrap_cp_form(pool, entries[i + 1])
         i += 2
         let (group, artifact) = match pool.nodes[k_id.to_u64()].kind {
             .Symbol { ns, name } => {
@@ -427,20 +446,115 @@ priv fn collect_edn_deps(
             }
             _ => continue
         }
+        let lib_key = "$group/$artifact"
+        if claimed_coords.contains(lib_key) {
+            continue
+        }
         let git_sha_opt: Option<u32> = if pool.map_get_kw(v_id, "git", "sha") is .Some(sid) {
             .Some(sid)
         } else {
             pool.map_get_kw(v_id, "", "sha")
         }
         if pool.map_get_kw(v_id, "mvn", "version") is .Some(ver_id) {
-            if pool.str_val(ver_id) is .Some(ver) {
+            if pool.str_val(unwrap_cp_form(pool, ver_id)) is .Some(ver) {
+                let _ = claimed_coords.insert(lib_key)
                 coords.push(MvnCoord { group, artifact, version: ver })
             }
         } else if git_sha_opt is .Some(sha_id) {
-            if pool.str_val(sha_id) is .Some(sha) {
-                if !gitlibs_root.is_empty() {
-                    extra_dirs.push(std.path.join(gitlibs_root, "$group/$artifact/$sha/src"))
+            if pool.str_val(unwrap_cp_form(pool, sha_id)) is .Some(sha) {
+                let trimmed_sha = sha.trim()
+                if !trimmed_sha.is_empty() {
+                    let deps_root = if pool.map_get_kw(v_id, "deps", "root") is .Some(dr_id) {
+                        (pool.str_val(unwrap_cp_form(pool, dr_id)) ?? "").trim()
+                    } else {
+                        ""
+                    }
+                    let _ = claimed_coords.insert(lib_key)
+                    git_coords.push(GitCoord {
+                        group
+                        artifact
+                        sha: trimmed_sha
+                        deps_root
+                    })
                 }
+            }
+        }
+    }
+}
+
+priv fn resolve_gitlibs_bfs(
+    gitlibs_root: str,
+    mut claimed_coords: Set<str>,
+    mut git_queue: Vec<GitCoord>,
+    mut mvn_queue: Vec<MvnCoord>,
+    mut git_dirs: Vec<str>,
+) needs { std.sys.Fs } fails { CpError } {
+    if gitlibs_root.is_empty() { return }
+    let seen_gitlibs: Set<str> = Set.new()
+    let qi: u64 = 0
+    while qi < git_queue.len() {
+        let group = git_queue[qi].group.clone()
+        let artifact = git_queue[qi].artifact.clone()
+        let sha = git_queue[qi].sha.clone()
+        let deps_root = git_queue[qi].deps_root.clone()
+        qi += 1
+
+        let coord_key = if deps_root.is_empty() {
+            "$group/$artifact"
+        } else {
+            "$group/$artifact#$deps_root"
+        }
+        if seen_gitlibs.contains(coord_key) {
+            continue
+        }
+        let _ = seen_gitlibs.insert(coord_key)
+
+        let base_rel = std.path.join(std.path.join(group, artifact), sha)
+        let rel_dir = if deps_root.is_empty() {
+            base_rel
+        } else {
+            std.path.join(base_rel, deps_root)
+        }
+        let gitlib_dir = std.path.normalize(std.path.join(gitlibs_root, rel_dir))
+        if seen_gitlibs.contains(gitlib_dir) {
+            continue
+        }
+        let _ = seen_gitlibs.insert(gitlib_dir.clone())
+
+        let g_deps_path = std.path.join(gitlib_dir, "deps.edn")
+        let g_paths: Vec<str> = []
+        if std.sys.Fs.exists(g_deps_path) ?? false {
+            let g_txt = std.sys.Fs.read_text(g_deps_path) catch {
+                std.sys.IoError { .. } => fail CpError { message: "failed to read $g_deps_path" }
+                Malformed { .. } => fail CpError { message: "invalid UTF-8 in $g_deps_path" }
+            }
+            let g_pool = cljs_ts.edn.FormPool.new()
+            let g_forms = cljs_ts.reader.read_all(g_txt, 0, ["clj"], mut g_pool) catch {
+                cljs_ts.reader.ReadError { message, .. } => fail CpError { message: "failed to parse $g_deps_path: $message" }
+            }
+            if g_forms.is_empty() {
+                fail CpError { message: "empty deps.edn: $g_deps_path" }
+            }
+            let g_root = unwrap_cp_form(g_pool, g_forms[0])
+            if !(g_pool.nodes[g_root.to_u64()].kind is .Map { .. }) {
+                fail CpError { message: "expected top-level map in $g_deps_path" }
+            }
+            if g_pool.map_get_kw(g_root, "", "paths") is .Some(gp_id) {
+                collect_edn_str_vec(g_pool, gp_id, mut g_paths)
+            } else {
+                g_paths.push("src")
+            }
+            if g_pool.map_get_kw(g_root, "", "deps") is .Some(gd_id) {
+                collect_edn_deps(g_pool, gd_id, mut claimed_coords, mut mvn_queue, mut git_queue)
+            }
+        } else {
+            g_paths.push("src")
+        }
+
+        for pi in 0..g_paths.len() {
+            let rel_p = g_paths[pi].trim()
+            if !rel_p.is_empty() {
+                push_unique_str(mut git_dirs, std.path.join(gitlib_dir, rel_p))
             }
         }
     }
@@ -539,8 +653,20 @@ priv fn resolve_maven_bfs(
     mut queue: Vec<MvnCoord>,
     mut cp_entries: Vec<str>,
 ) needs { std.sys.Fs } {
+    resolve_maven_bfs_with_excluded(m2_repo, Set.new(), mut queue, mut cp_entries)
+}
+
+priv fn resolve_maven_bfs_with_excluded(
+    m2_repo: str,
+    excluded: Set<str>,
+    mut queue: Vec<MvnCoord>,
+    mut cp_entries: Vec<str>,
+) needs { std.sys.Fs } {
     if m2_repo.is_empty() { return }
     let seen: Set<str> = Set.new()
+    for ex in excluded.items_view() {
+        let _ = seen.insert(ex.clone())
+    }
     let qi: u64 = 0
     while qi < queue.len() {
         let coord = queue[qi]
@@ -795,28 +921,15 @@ priv fn index_dir_prefer_disk(
 
 priv fn append_jar_paths_to_cp(mut cp: Classpath, jar_paths_to_add: Vec<str>) needs { std.sys.Fs } {
     for i in 0..jar_paths_to_add.len() {
-        let full = jar_paths_to_add[i].trim()
-        if full.is_empty() || !full.ends_with(".jar") { continue }
-        if cp.jar_paths.contains(full) { continue }
-        if !(std.sys.Fs.exists(full) ?? false) { continue }
-        let bytes = try { std.sys.Fs.read(full)? } catch { std.sys.IoError { .. } => continue }
-        let arch = try { cljs_ts.zip_reader.ZipArchive.from_bytes(move bytes)? } catch {
-            cljs_ts.zip_reader.ZipError { .. } => continue
-        }
-        let jar_idx = cp.jars.len()
-        let keys = arch.entries.keys_view()
-        for k in keys {
-            if !cp.files.contains(k) {
-                cp.files.insert(k.clone(), SourceLoc.Jar { jar_index: jar_idx, entry_name: k.clone() })
-            }
-        }
-        cp.jars.push(move arch)
-        cp.jar_paths.push(move full)
+        let raw = jar_paths_to_add[i].trim()
+        if raw.is_empty() || !raw.ends_with(".jar") { continue }
+        let full = if raw.starts_with("/") { std.path.normalize(raw) } else { std.path.normalize(std.path.join(cp.root_dir, raw)) }
+        index_jar_into_cp(mut cp, move full)
     }
 }
 
 /// Pure-Blood fallback classpath resolver reading `<project_dir>/deps.edn` and local `~/.m2/repository`
-/// (with transitive Maven POM traversal) without invoking the JVM or `clojure`.
+/// (with transitive Maven POM and `~/.gitlibs` traversal) without invoking the JVM or `clojure`.
 pub fn Classpath.from_deps_edn(
     project_dir: str,
     aliases: Vec<str>,
@@ -833,27 +946,33 @@ pub fn Classpath.from_deps_edn(
     if forms.len() == 0 {
         fail CpError { message: "empty deps.edn: $deps_path" }
     }
-    let root_map = forms[0]
+    let root_map = unwrap_cp_form(pool, forms[0])
     let home = std.sys.Env.var("HOME") ?? ""
     let m2_repo = resolve_m2_repo()
     let gitlibs_root = if home.is_empty() { "" } else { "$home/.gitlibs/libs" }
 
     let cp_entries: Vec<str> = []
+    let claimed_coords: Set<str> = Set.new()
     let queue: Vec<MvnCoord> = []
+    let git_queue: Vec<GitCoord> = []
     let git_dirs: Vec<str> = []
 
-    // Alias :extra-paths first (matching Clojure CLI precedence), then base :paths
+    // Alias :extra-paths and :override-deps first, then alias :extra-deps, then root :paths and :deps
     if pool.map_get_kw(root_map, "", "aliases") is .Some(aliases_map) {
         for ai in 0..aliases.len() {
             if pool.map_get_kw(aliases_map, "", aliases[ai]) is .Some(al_map) {
                 if pool.map_get_kw(al_map, "", "extra-paths") is .Some(ep) {
                     collect_edn_str_vec(pool, ep, mut cp_entries)
                 }
-                if pool.map_get_kw(al_map, "", "extra-deps") is .Some(ed) {
-                    collect_edn_deps(pool, ed, gitlibs_root, mut queue, mut git_dirs)
-                }
                 if pool.map_get_kw(al_map, "", "override-deps") is .Some(od) {
-                    collect_edn_deps(pool, od, gitlibs_root, mut queue, mut git_dirs)
+                    collect_edn_deps(pool, od, mut claimed_coords, mut queue, mut git_queue)
+                }
+            }
+        }
+        for ai in 0..aliases.len() {
+            if pool.map_get_kw(aliases_map, "", aliases[ai]) is .Some(al_map) {
+                if pool.map_get_kw(al_map, "", "extra-deps") is .Some(ed) {
+                    collect_edn_deps(pool, ed, mut claimed_coords, mut queue, mut git_queue)
                 }
             }
         }
@@ -870,13 +989,20 @@ pub fn Classpath.from_deps_edn(
         cp_entries.push(base_paths[i].clone())
     }
     if pool.map_get_kw(root_map, "", "deps") is .Some(d_id) {
-        collect_edn_deps(pool, d_id, gitlibs_root, mut queue, mut git_dirs)
+        collect_edn_deps(pool, d_id, mut claimed_coords, mut queue, mut git_queue)
     }
+
+    resolve_gitlibs_bfs(gitlibs_root, mut claimed_coords, mut git_queue, mut queue, mut git_dirs)?
     for i in 0..git_dirs.len() {
         cp_entries.push(git_dirs[i].clone())
     }
 
-    resolve_maven_bfs(m2_repo, mut queue, mut cp_entries)
+    // Seed Maven visited set with selected gitlib coordinates so transitive Maven POMs cannot pull stale JARs for git-selected libs
+    let git_selected: Set<str> = Set.new()
+    for gi in 0..git_queue.len() {
+        let _ = git_selected.insert("${git_queue[gi].group}/${git_queue[gi].artifact}")
+    }
+    resolve_maven_bfs_with_excluded(m2_repo, git_selected, mut queue, mut cp_entries)
     Classpath.from_entries(project_dir, cp_entries)
 }
 
@@ -1589,5 +1715,218 @@ test "Classpath normalizes dirty root_dir and relative entries for disk_dir_of a
         assert cp.root_dir == "/proj_norm/sub"
         assert cp.disk_dir_of("demo/core.cljs") == "/proj_norm/sub/src/demo"
         assert cp.source_display_path("demo/core.cljs") == "src/demo/core.cljs"
+    }
+}
+
+test "from_entries and append_jar_paths_to_cp skip pure-Java JARs from retained jars and read CLJS JARs lazily" {
+    provide { std.sys.MemFs } {
+        let root = "/proj_lazy_jars"
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.write(
+            "$root/java1.jar",
+            build_test_jar([
+                ("META-INF/MANIFEST.MF", "Manifest-Version: 1.0\n"),
+                ("org/foo/Bar.class", "CAFEBABE"),
+            ]),
+        )?
+        std.sys.Fs.write(
+            "$root/java2.jar",
+            build_test_jar([("com/baz/Qux.class", "CAFEBABE")]),
+        )?
+        std.sys.Fs.write(
+            "$root/java3.jar",
+            build_test_jar([("com/baz/Extra.class", "CAFEBABE")]),
+        )?
+        std.sys.Fs.write(
+            "$root/cljs_a.jar",
+            build_test_jar([("alpha/core.cljs", "(ns alpha.core)\n(def a 1)\n")]),
+        )?
+        std.sys.Fs.write(
+            "$root/cljs_b.jar",
+            build_test_jar([("beta/util.cljc", "(ns beta.util)\n(def b 2)\n")]),
+        )?
+        std.sys.Fs.write(
+            "$root/cljs_c.jar",
+            build_test_jar([("gamma/ext.js", "export const g = 3;\n")]),
+        )?
+
+        let cp_java = Classpath.from_entries(root, ["java1.jar", "java2.jar", "java1.jar"])
+        assert cp_java.jars.len() == 0
+        assert cp_java.jar_paths.len() == 2
+        assert cp_java.file_count() == 0
+
+        let cp_mixed = Classpath.from_entries(root, ["java1.jar", "cljs_a.jar", "java2.jar", "cljs_b.jar"])
+        assert cp_mixed.jars.len() == 2
+        assert cp_mixed.jar_paths.len() == 4
+        assert cp_mixed.jars[0].data.len() == 0
+        assert cp_mixed.jars[1].data.len() == 0
+        assert cp_mixed.read_source("alpha/core.cljs")? == "(ns alpha.core)\n(def a 1)\n"
+        assert cp_mixed.read_source("beta/util.cljc")? == "(ns beta.util)\n(def b 2)\n"
+
+        append_jar_paths_to_cp(mut cp_mixed, ["$root/java2.jar", "$root/java3.jar", "$root/cljs_c.jar"])
+        assert cp_mixed.jars.len() == 3
+        assert cp_mixed.jar_paths.len() == 6
+        assert cp_mixed.jars[2].data.len() == 0
+        assert cp_mixed.read_source("gamma/ext.js")? == "export const g = 3;\n"
+    }
+}
+
+test "from_deps_edn resolves gitlibs with :sha, :deps/root, custom :paths, transitive Maven and nested gitlib :deps, and cycles" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home_git")
+        std.sys.Env.Test.set("M2_REPO", "/m2_git")
+
+        // Root project deps.edn
+        std.sys.Fs.make_dir_all("/proj_gitlibs/src/app")?
+        std.sys.Fs.write_atomic("/proj_gitlibs/src/app/main.cljs", "(ns app.main)\n")?
+        std.sys.Fs.write_atomic(
+            "/proj_gitlibs/deps.edn",
+            """
+            {:paths ["src"]
+             :deps {io.github.acme/monolib {:git/url "https://example.invalid/acme.git"
+                                            :sha "111aaa"
+                                            :deps/root "packages/cljs-ui"}
+                    io.github.acme/plainlib {:git/sha "222bbb"}}
+             :aliases {:extra {:extra-deps {io.github.acme/cycle-a {:git/sha "333ccc"}}}}}
+            """,
+        )?
+
+        // 1. Monorepo gitlib with :deps/root, custom :paths, transitive Maven dep, and nested gitlib dep
+        let mono_dir = "/home_git/.gitlibs/libs/io.github.acme/monolib/111aaa/packages/cljs-ui"
+        std.sys.Fs.make_dir_all("$mono_dir/src/cljs/acme")?
+        std.sys.Fs.make_dir_all("$mono_dir/src/shared/acme")?
+        std.sys.Fs.write_atomic("$mono_dir/src/cljs/acme/ui.cljs", "(ns acme.ui)\n")?
+        std.sys.Fs.write_atomic("$mono_dir/src/shared/acme/common.cljc", "(ns acme.common)\n")?
+        std.sys.Fs.write_atomic(
+            "$mono_dir/deps.edn",
+            """
+            {:paths ["src/cljs" "src/shared"]
+             :deps {org.acme/trans-mvn {:mvn/version "1.0.0"}
+                    io.github.acme/nested-git {:git/sha "444ddd" :deps/root "sub"}}}
+            """,
+        )?
+
+        // 2. Plain gitlib without deps.edn on disk (defaults to ["src"])
+        let plain_dir = "/home_git/.gitlibs/libs/io.github.acme/plainlib/222bbb"
+        std.sys.Fs.make_dir_all("$plain_dir/src/acme")?
+        std.sys.Fs.write_atomic("$plain_dir/src/acme/plain.cljs", "(ns acme.plain)\n")?
+
+        // 3. Nested gitlib whose deps.edn omits :paths (defaults to ["src"]) and adds another transitive Maven dep
+        let nested_dir = "/home_git/.gitlibs/libs/io.github.acme/nested-git/444ddd/sub"
+        std.sys.Fs.make_dir_all("$nested_dir/src/acme")?
+        std.sys.Fs.write_atomic("$nested_dir/src/acme/nested.cljs", "(ns acme.nested)\n")?
+        std.sys.Fs.write_atomic(
+            "$nested_dir/deps.edn",
+            "{:deps {org.acme/deep-mvn {:mvn/version \"2.0.0\"}}}\n",
+        )?
+
+        // 4. Cyclic gitlibs cycle-a <-> cycle-b
+        let ca_dir = "/home_git/.gitlibs/libs/io.github.acme/cycle-a/333ccc"
+        std.sys.Fs.make_dir_all("$ca_dir/src/acme")?
+        std.sys.Fs.write_atomic("$ca_dir/src/acme/cycle_a.cljs", "(ns acme.cycle-a)\n")?
+        std.sys.Fs.write_atomic(
+            "$ca_dir/deps.edn",
+            "{:deps {io.github.acme/cycle-b {:sha \"555eee\"}}}\n",
+        )?
+        let cb_dir = "/home_git/.gitlibs/libs/io.github.acme/cycle-b/555eee"
+        std.sys.Fs.make_dir_all("$cb_dir/src/acme")?
+        std.sys.Fs.write_atomic("$cb_dir/src/acme/cycle_b.cljs", "(ns acme.cycle-b)\n")?
+        std.sys.Fs.write_atomic(
+            "$cb_dir/deps.edn",
+            "{:deps {io.github.acme/cycle-a {:git/sha \"333ccc\"}}}\n",
+        )?
+
+        // 5. Transitive Maven JARs pulled in by gitlib deps.edn files
+        std.sys.Fs.make_dir_all("/m2_git/org/acme/trans-mvn/1.0.0")?
+        std.sys.Fs.write(
+            "/m2_git/org/acme/trans-mvn/1.0.0/trans-mvn-1.0.0.jar",
+            build_test_jar([("acme/trans_mvn.cljc", "(ns acme.trans-mvn)\n")]),
+        )?
+        std.sys.Fs.make_dir_all("/m2_git/org/acme/deep-mvn/2.0.0")?
+        std.sys.Fs.write(
+            "/m2_git/org/acme/deep-mvn/2.0.0/deep-mvn-2.0.0.jar",
+            build_test_jar([("acme/deep_mvn.cljs", "(ns acme.deep-mvn)\n")]),
+        )?
+
+        let cp = Classpath.from_deps_edn("/proj_gitlibs", ["extra"])?
+        assert cp.resolve_cljs("app.main") == .Some("app/main.cljs")
+        assert cp.resolve_cljs("acme.ui") == .Some("acme/ui.cljs")
+        assert cp.resolve_cljs("acme.common") == .Some("acme/common.cljc")
+        assert cp.resolve_cljs("acme.plain") == .Some("acme/plain.cljs")
+        assert cp.resolve_cljs("acme.nested") == .Some("acme/nested.cljs")
+        assert cp.resolve_cljs("acme.cycle-a") == .Some("acme/cycle_a.cljs")
+        assert cp.resolve_cljs("acme.cycle-b") == .Some("acme/cycle_b.cljs")
+        assert cp.resolve_cljs("acme.trans-mvn") == .Some("acme/trans_mvn.cljc")
+        assert cp.resolve_cljs("acme.deep-mvn") == .Some("acme/deep_mvn.cljs")
+    }
+}
+
+test "from_deps_edn preserves cross-coordinate precedence and rejects malformed gitlib deps.edn" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home_prec")
+        std.sys.Env.Test.set("M2_REPO", "/m2_prec")
+
+        // 1. Direct Maven org.acme/shared 2.0.0 vs transitive gitlib org.acme/shared,
+        //    plus :override-deps Maven org.acme/over 3.0.0 overriding root :deps Git org.acme/over
+        std.sys.Fs.make_dir_all("/proj_prec/src/app")?
+        std.sys.Fs.write_atomic("/proj_prec/src/app/core.cljs", "(ns app.core)\n")?
+        std.sys.Fs.write_atomic(
+            "/proj_prec/deps.edn",
+            """
+            {:paths ["src"]
+             :deps {org.acme/shared {:mvn/version "2.0.0"}
+                    org.acme/over {:git/sha "git333"}
+                    io.github.acme/wrapper {:git/sha "wrap111"}}
+             :aliases {:ovr {:override-deps {org.acme/over {:mvn/version "3.0.0"}}}}}
+            """,
+        )?
+
+        let wrap_dir = "/home_prec/.gitlibs/libs/io.github.acme/wrapper/wrap111"
+        std.sys.Fs.make_dir_all(std.path.join(wrap_dir, "src/acme"))?
+        std.sys.Fs.write_atomic(std.path.join(wrap_dir, "src/acme/wrap.cljs"), "(ns acme.wrap)\n")?
+        std.sys.Fs.write_atomic(
+            std.path.join(wrap_dir, "deps.edn"),
+            "{:deps {org.acme/shared {:git/sha \"old111\"}}}\n",
+        )?
+
+        let old_git_shared = "/home_prec/.gitlibs/libs/org.acme/shared/old111"
+        std.sys.Fs.make_dir_all(std.path.join(old_git_shared, "src/acme"))?
+        std.sys.Fs.write_atomic(std.path.join(old_git_shared, "src/acme/shared.cljs"), "(ns acme.shared)\n(def ver \"git-old\")\n")?
+
+        let git_over = "/home_prec/.gitlibs/libs/org.acme/over/git333"
+        std.sys.Fs.make_dir_all(std.path.join(git_over, "src/acme"))?
+        std.sys.Fs.write_atomic(std.path.join(git_over, "src/acme/over.cljs"), "(ns acme.over)\n(def ver \"git-over\")\n")?
+
+        std.sys.Fs.make_dir_all("/m2_prec/org/acme/shared/2.0.0")?
+        std.sys.Fs.write(
+            "/m2_prec/org/acme/shared/2.0.0/shared-2.0.0.jar",
+            build_test_jar([("acme/shared.cljs", "(ns acme.shared)\n(def ver \"mvn-2.0\")\n")]),
+        )?
+        std.sys.Fs.make_dir_all("/m2_prec/org/acme/over/3.0.0")?
+        std.sys.Fs.write(
+            "/m2_prec/org/acme/over/3.0.0/over-3.0.0.jar",
+            build_test_jar([("acme/over.cljs", "(ns acme.over)\n(def ver \"mvn-3.0\")\n")]),
+        )?
+
+        let cp = Classpath.from_deps_edn("/proj_prec", ["ovr"])?
+        assert cp.read_source("acme/shared.cljs")?.contains("mvn-2.0")
+        assert cp.read_source("acme/over.cljs")?.contains("mvn-3.0")
+
+        // 2. Malformed gitlib deps.edn must fail with CpError naming the broken manifest
+        std.sys.Fs.make_dir_all("/proj_bad_git/src")?
+        std.sys.Fs.write_atomic(
+            "/proj_bad_git/deps.edn",
+            "{:deps {io.github.acme/broken {:git/sha \"bad999\"}}}\n",
+        )?
+        let bad_dir = "/home_prec/.gitlibs/libs/io.github.acme/broken/bad999"
+        std.sys.Fs.make_dir_all(std.path.join(bad_dir, "src/acme"))?
+        std.sys.Fs.write_atomic(std.path.join(bad_dir, "src/acme/broken.cljs"), "(ns acme.broken)\n")?
+        std.sys.Fs.write_atomic(std.path.join(bad_dir, "deps.edn"), "{:paths [\"custom\"\n")?
+
+        let bad_res = try Classpath.from_deps_edn("/proj_bad_git", [])
+        assert bad_res.is_err()
+        if move bad_res.err() is .Some(err) {
+            assert err.message.contains("broken/bad999/deps.edn")
+        }
     }
 }

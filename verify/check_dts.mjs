@@ -1,37 +1,37 @@
 #!/usr/bin/env node
 /**
- * TypeScript declaration & optional consumer verification suite.
+ * TypeScript 7 declaration & optional consumer verification suite.
  *
  * Usage:
  *   node verify/check_dts.mjs <out-dir> [--project <dir>] [--consumer <path>]
  *
  * Checks:
- *  1. Zero explicit `any` keywords across all generated `.d.ts` files (TS AST).
- *  2. Zero `Set<` / `ReadonlySet<` across all generated `.d.ts` files (TS AST + token check).
+ *  1. Zero explicit `any` keywords across all generated `.d.ts` files (TS 7 AST).
+ *  2. Zero `Set<` / `ReadonlySet<` across all generated `.d.ts` files (TS 7 AST).
  *  3. Formatting invariants on every `.d.ts` file:
  *     - No tab characters (`\t`)
  *     - Trailing newline (`\n`)
- *     - No unescaped `* /` inside JSDoc (parse diagnostics + stray comment-close scan)
+ *     - No unescaped `* /` inside JSDoc (syntactic diagnostics + scanner trivia check)
  *     - No redundant JSDoc type tags (`@param {`, `@returns {`, `@type {`)
- *  4. Type-check `<out-dir>/**\/*.d.ts` with `tsc`
+ *  4. Type-check `<out-dir>/**\/*.d.ts` with TS 7 `tsc`
  *     (`strict: true`, `exactOptionalPropertyTypes: true`, `skipLibCheck: false`, `noEmit: true`).
- *  5. If `--consumer <path>` is supplied, compile it against `<out-dir>` with both TS Compiler API
- *     (Pass A + Pass B `@ts-expect-error [TSxxxx]` verification) and `tsc`.
+ *  5. If `--consumer <path>` is supplied, compile it against `<out-dir>` with both TS 7 Compiler API
+ *     (Pass A + Pass B `@ts-expect-error [TSxxxx]` verification) and TS 7 `tsc`.
  */
 
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
-import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import process from "node:process";
+import { importTs7Submodule, resolveTypeScript7 } from "./ts7_loader.mjs";
 
 const MAX_REPORTED_PER_CHECK = 25;
 
 function parseArgs(argv) {
   let outDir = null;
-  let projectDir = process.cwd();
+  let projectDir = null;
   let consumerPath = null;
 
   for (let i = 0; i < argv.length; i++) {
@@ -52,7 +52,38 @@ function parseArgs(argv) {
       "Usage: node verify/check_dts.mjs <out-dir> [--project <dir>] [--consumer <path>]",
     );
   }
-  return { outDir, projectDir, consumerPath };
+  return {
+    outDir,
+    projectDir: projectDir ?? process.cwd(),
+    explicitProjectDir: projectDir,
+    consumerPath,
+  };
+}
+
+async function loadTypeScript7(explicitProjectDir, fallbackDirs) {
+  const explicitNmDir = explicitProjectDir
+    ? path.join(explicitProjectDir, "node_modules")
+    : null;
+  const info = resolveTypeScript7(explicitNmDir, fallbackDirs);
+  const [syncMod, astMod, isMod, scanMod] = await Promise.all([
+    importTs7Submodule(info.pkgDir, "dist/api/sync/api.js"),
+    importTs7Submodule(info.pkgDir, "dist/ast/index.js"),
+    importTs7Submodule(info.pkgDir, "dist/ast/is.js"),
+    importTs7Submodule(info.pkgDir, "dist/ast/scanner.js"),
+  ]);
+  return {
+    version: info.version,
+    tscBin: info.tscBin,
+    API: syncMod.API,
+    flattenDiagnosticMessage: syncMod.flattenDiagnosticMessage,
+    LanguageVariant: astMod.LanguageVariant,
+    SyntaxKind: astMod.SyntaxKind,
+    createScanner: scanMod.createScanner,
+    isExpressionWithTypeArguments: isMod.isExpressionWithTypeArguments,
+    isIdentifier: isMod.isIdentifier,
+    isQualifiedName: isMod.isQualifiedName,
+    isTypeReferenceNode: isMod.isTypeReferenceNode,
+  };
 }
 
 async function collectDtsFiles(directory) {
@@ -104,17 +135,27 @@ function getLineAndCol(text, index) {
   return { line, col: index - lastNl };
 }
 
-function typeNameText(ts, entityName) {
-  if (ts.isIdentifier(entityName)) {
+function typeNameText(ts7, entityName) {
+  if (ts7.isIdentifier(entityName)) {
     return entityName.text;
   }
-  if (ts.isQualifiedName(entityName)) {
+  if (ts7.isQualifiedName(entityName)) {
     return entityName.right.text;
   }
   return "";
 }
 
-async function runStaticChecks(ts, dtsFiles) {
+function diagMessageText(ts7, diag) {
+  if (typeof diag.text === "string") {
+    return diag.text;
+  }
+  if (diag.messageText !== undefined) {
+    return ts7.flattenDiagnosticMessage(diag.messageText, " ");
+  }
+  return String(diag);
+}
+
+async function runStaticChecks(api, ts7, dtsFiles) {
   const anyViolations = [];
   const setViolations = [];
   const tabViolations = [];
@@ -140,46 +181,24 @@ async function runStaticChecks(ts, dtsFiles) {
       }
     }
 
-    // Parse with TypeScript AST
-    const sourceFile = ts.createSourceFile(
-      filePath,
-      content,
-      ts.ScriptTarget.Latest,
-      true,
-      ts.ScriptKind.TS,
-    );
-
-    // Check parse diagnostics (catches premature `*/` inside JSDoc breaking TS syntax)
-    const parseDiagnostics = sourceFile.parseDiagnostics ?? [];
-    for (const diag of parseDiagnostics) {
-      const pos = diag.start ?? 0;
-      const { line, character } = sourceFile.getLineAndCharacterOfPosition(pos);
-      const msg = ts.flattenDiagnosticMessageText(diag.messageText, " ");
-      jsdocCloseViolations.push(
-        `${relName}:${line + 1}:${character + 1}: parse error (${msg})`,
-      );
-    }
-
     // Scan trivia/comments for JSDoc invariants:
     //  - No redundant `@param {`, `@returns {`, `@type {`
     //  - No unescaped `*/` prematurely terminating a JSDoc comment
-    const scanner = ts.createScanner(
-      ts.ScriptTarget.Latest,
+    const scanner = ts7.createScanner(
       /* skipTrivia */ false,
-      sourceFile.languageVariant,
+      ts7.LanguageVariant.Standard,
       content,
     );
     let prevWasJsdoc = false;
     while (true) {
       const token = scanner.scan();
-      if (token === ts.SyntaxKind.EndOfFileToken) {
+      if (token === ts7.SyntaxKind.EndOfFile) {
         break;
       }
-      if (token === ts.SyntaxKind.MultiLineCommentTrivia) {
-        const startPos = scanner.getTokenPos();
+      if (token === ts7.SyntaxKind.MultiLineCommentTrivia) {
+        const startPos = scanner.getTokenStart();
         const text = scanner.getTokenText();
         if (text.startsWith("/**")) {
-          // Check redundant JSDoc type blocks
           const tagPattern = /@(param|returns|type)\s*\{/g;
           let m;
           while ((m = tagPattern.exec(text)) !== null) {
@@ -188,7 +207,6 @@ async function runStaticChecks(ts, dtsFiles) {
               `${relName}:${line}:${col}: redundant JSDoc @${m[1]} {type} tag`,
             );
           }
-          // Check for multiple `*/` inside the scanned comment range (defensive)
           const firstClose = text.indexOf("*/");
           if (firstClose !== -1 && firstClose < text.length - 2) {
             const { line, col } = getLineAndCol(content, startPos + firstClose);
@@ -201,19 +219,17 @@ async function runStaticChecks(ts, dtsFiles) {
           prevWasJsdoc = false;
         }
       } else if (
-        token === ts.SyntaxKind.WhitespaceTrivia ||
-        token === ts.SyntaxKind.NewLineTrivia
+        token === ts7.SyntaxKind.WhitespaceTrivia ||
+        token === ts7.SyntaxKind.NewLineTrivia
       ) {
         // Keep prevWasJsdoc state across whitespace/newlines
       } else {
-        // If a JSDoc comment was prematurely closed by an unescaped `*/`,
-        // the next non-trivia token is often `*` (leading doc bullet) or `/`
         if (
           prevWasJsdoc &&
-          (token === ts.SyntaxKind.AsteriskToken ||
-            token === ts.SyntaxKind.SlashToken)
+          (token === ts7.SyntaxKind.AsteriskToken ||
+            token === ts7.SyntaxKind.SlashToken)
         ) {
-          const pos = scanner.getTokenPos();
+          const pos = scanner.getTokenStart();
           const { line, col } = getLineAndCol(content, pos);
           jsdocCloseViolations.push(
             `${relName}:${line}:${col}: stray '${scanner.getTokenText()}' immediately after JSDoc (possible unescaped '*/')`,
@@ -223,42 +239,66 @@ async function runStaticChecks(ts, dtsFiles) {
       }
     }
 
-    // AST walk for explicit `any` and `Set<...>` / `ReadonlySet<...>`
-    const seenSetPositions = new Set();
-    const visit = (node) => {
-      if (node.kind === ts.SyntaxKind.AnyKeyword) {
-        const { line, character } = sourceFile.getLineAndCharacterOfPosition(
-          node.getStart(sourceFile),
-        );
-        anyViolations.push(`${relName}:${line + 1}:${character + 1}`);
-      } else if (ts.isTypeReferenceNode(node)) {
-        const name = typeNameText(ts, node.typeName);
-        if (name === "Set" || name === "ReadonlySet") {
-          const start = node.getStart(sourceFile);
-          seenSetPositions.add(start);
-          const { line, character } =
-            sourceFile.getLineAndCharacterOfPosition(start);
-          setViolations.push(
-            `${relName}:${line + 1}:${character + 1}: forbidden ${name}<...> type`,
+    // Parse with TypeScript 7 AST and walk for explicit `any` and `Set<...>` / `ReadonlySet<...>`
+    const retained = api.createSourceFile(filePath, content);
+    try {
+      const sourceFile = retained.sourceFile;
+      const seenSetPositions = new Set();
+      const visit = (node) => {
+        if (node.kind === ts7.SyntaxKind.AnyKeyword) {
+          const { line, character } = sourceFile.getLineAndCharacterOfPosition(
+            node.getStart(sourceFile),
           );
-        }
-      } else if (ts.isExpressionWithTypeArguments(node)) {
-        const expr = node.expression;
-        const name = ts.isIdentifier(expr) ? expr.text : "";
-        if (name === "Set" || name === "ReadonlySet") {
-          const start = node.getStart(sourceFile);
-          if (!seenSetPositions.has(start)) {
+          anyViolations.push(`${relName}:${line + 1}:${character + 1}`);
+        } else if (ts7.isTypeReferenceNode(node)) {
+          const name = typeNameText(ts7, node.typeName);
+          if (name === "Set" || name === "ReadonlySet") {
+            const start = node.getStart(sourceFile);
+            seenSetPositions.add(start);
             const { line, character } =
               sourceFile.getLineAndCharacterOfPosition(start);
             setViolations.push(
-              `${relName}:${line + 1}:${character + 1}: forbidden ${name}<...> heritage type`,
+              `${relName}:${line + 1}:${character + 1}: forbidden ${name}<...> type`,
             );
           }
+        } else if (ts7.isExpressionWithTypeArguments(node)) {
+          const expr = node.expression;
+          const name = ts7.isIdentifier(expr) ? expr.text : "";
+          if (name === "Set" || name === "ReadonlySet") {
+            const start = node.getStart(sourceFile);
+            if (!seenSetPositions.has(start)) {
+              const { line, character } =
+                sourceFile.getLineAndCharacterOfPosition(start);
+              setViolations.push(
+                `${relName}:${line + 1}:${character + 1}: forbidden ${name}<...> heritage type`,
+              );
+            }
+          }
         }
-      }
-      ts.forEachChild(node, visit);
-    };
-    visit(sourceFile);
+        node.forEachChild(visit);
+      };
+      sourceFile.forEachChild(visit);
+    } finally {
+      retained.dispose();
+    }
+  }
+
+  // Syntactic diagnostic pass over all .d.ts files (catches premature `*/` breaking TS syntax)
+  const synProg = api.createProgram(dtsFiles, {
+    noEmit: true,
+    skipLibCheck: false,
+  });
+  try {
+    for (const diag of synProg.getSyntacticDiagnostics()) {
+      const relName = diag.fileName ? path.basename(diag.fileName) : "<dts>";
+      const line = (diag.startPosition?.line ?? 0) + 1;
+      const col = (diag.startPosition?.character ?? 0) + 1;
+      jsdocCloseViolations.push(
+        `${relName}:${line}:${col}: parse error (${diagMessageText(ts7, diag)})`,
+      );
+    }
+  } finally {
+    synProg.dispose();
   }
 
   let allOk = true;
@@ -271,14 +311,7 @@ async function runStaticChecks(ts, dtsFiles) {
   return allOk;
 }
 
-async function runTsc(projectDir, outDir, includeFiles, label) {
-  const tsc7Path = path.join(projectDir, "node_modules/typescript7/bin/tsc");
-  const tscStdPath = path.join(projectDir, "node_modules/typescript/bin/tsc");
-  const tscBin = existsSync(tsc7Path)
-    ? tsc7Path
-    : existsSync(tscStdPath)
-      ? tscStdPath
-      : "tsc";
+async function withTempTsconfig(projectDir, outDir, includeFiles, fn) {
   const baseConfigPath = path.join(projectDir, "tsconfig.base.json");
   const tempDir = await mkdtemp(path.join(tmpdir(), "blood-cljs-dts-"));
   const configPath = path.join(tempDir, "tsconfig.json");
@@ -306,33 +339,40 @@ async function runTsc(projectDir, outDir, includeFiles, label) {
       tsconfig.compilerOptions.paths.dayjs = [dayjsPath];
     }
     await writeFile(configPath, JSON.stringify(tsconfig, null, 2));
-    const result = spawnSync(tscBin, ["-p", configPath], {
-      encoding: "utf8",
-      maxBuffer: 20 * 1024 * 1024,
-    });
-    if (result.status === 0) {
-      console.log(`✓ ${label}: 0 errors`);
-      return true;
-    }
-    console.error(`✗ ${label}: exited with status ${result.status}`);
-    if (result.stdout) {
-      console.error(result.stdout.trimEnd());
-    }
-    if (result.stderr) {
-      console.error(result.stderr.trimEnd());
-    }
-    return false;
+    return await fn(configPath);
   } finally {
     await rm(tempDir, { recursive: true, force: true });
   }
 }
 
+async function runTsc(tscBin, projectDir, outDir, includeFiles, label) {
+  return await withTempTsconfig(
+    projectDir,
+    outDir,
+    includeFiles,
+    async (configPath) => {
+      const result = spawnSync(tscBin, ["-p", configPath], {
+        encoding: "utf8",
+        maxBuffer: 20 * 1024 * 1024,
+      });
+      if (result.status === 0) {
+        console.log(`✓ ${label}: 0 errors`);
+        return true;
+      }
+      console.error(`✗ ${label}: exited with status ${result.status}`);
+      if (result.stdout) {
+        console.error(result.stdout.trimEnd());
+      }
+      if (result.stderr) {
+        console.error(result.stderr.trimEnd());
+      }
+      return false;
+    },
+  );
+}
+
 /**
- * Parses `// @ts-expect-error [TSxxxx|TSyyyy] ...` directives from `consumer_tests.ts`.
- * Returns:
- *   - directives: Array<{ directiveLine: number, targetLine: number, expectedCodes: number[], raw: string }>
- *   - malformed: Array<string>
- *   - strippedSource: source with every `@ts-expect-error` line replaced by a benign comment on the same line
+ * Parses `// @ts-expect-error [TSxxxx|TSyyyy] ...` directives from a consumer `.ts` fixture.
  */
 function parseExpectErrorDirectives(sourceText) {
   const lines = sourceText.split("\n");
@@ -376,18 +416,38 @@ function parseExpectErrorDirectives(sourceText) {
   };
 }
 
-function formatDiagnostic(ts, diag) {
-  const msg = ts.flattenDiagnosticMessageText(diag.messageText, " ");
-  if (diag.file && diag.start !== undefined) {
-    const { line, character } = diag.file.getLineAndCharacterOfPosition(
-      diag.start,
-    );
-    return `${path.basename(diag.file.fileName)}:${line + 1}:${character + 1} TS${diag.code}: ${msg}`;
+function formatDiagnostic(ts7, diag) {
+  const msg = diagMessageText(ts7, diag);
+  if (diag.fileName && diag.startPosition) {
+    const line = diag.startPosition.line + 1;
+    const col = diag.startPosition.character + 1;
+    return `${path.basename(diag.fileName)}:${line}:${col} TS${diag.code}: ${msg}`;
   }
   return `TS${diag.code}: ${msg}`;
 }
 
-async function runConsumerCompilerApiCheck(ts, worktree, outDir, consumerPath) {
+function collectPreEmitDiagnostics(program, targetFile) {
+  if (targetFile) {
+    return [
+      ...program.getSyntacticDiagnostics(targetFile),
+      ...program.getSemanticDiagnostics(targetFile),
+    ];
+  }
+  return [
+    ...program.getConfigFileParsingDiagnostics(),
+    ...program.getSyntacticDiagnostics(),
+    ...program.getGlobalDiagnostics(),
+    ...program.getSemanticDiagnostics(),
+  ];
+}
+
+async function runConsumerCompilerApiCheck(
+  api,
+  ts7,
+  worktree,
+  outDir,
+  consumerPath,
+) {
   const consumerSource = await readFile(consumerPath, "utf8");
   const { directives, malformed, strippedSource } =
     parseExpectErrorDirectives(consumerSource);
@@ -403,166 +463,161 @@ async function runConsumerCompilerApiCheck(ts, worktree, outDir, consumerPath) {
     return false;
   }
 
-  const baseConfigPath = path.join(worktree, "tsconfig.base.json");
-  const baseConfigRaw = JSON.parse(await readFile(baseConfigPath, "utf8"));
-  const parsed = ts.parseJsonConfigFileContent(
-    {
-      ...baseConfigRaw,
-      compilerOptions: {
-        ...(baseConfigRaw.compilerOptions ?? {}),
-        allowJs: false,
-        incremental: false,
-        noEmit: true,
-        exactOptionalPropertyTypes: true,
-        skipLibCheck: false,
-        strict: true,
-        paths: {
-          "cljs/*": [path.join(outDir, "*")],
-          dayjs: [path.join(worktree, "node_modules/dayjs")],
-        },
-      },
-    },
-    ts.sys,
+  const normalizedConsumer = path.resolve(consumerPath);
+  return await withTempTsconfig(
     worktree,
-  );
-  const compilerOptions = parsed.options;
-
-  function createProgramWithConsumerText(text) {
-    const baseHost = ts.createCompilerHost(compilerOptions, true);
-    const normalizedConsumer = path.resolve(consumerPath);
-    const origGetSourceFile = baseHost.getSourceFile.bind(baseHost);
-    baseHost.getSourceFile = (
-      fileName,
-      languageVersionOrOptions,
-      onError,
-      shouldCreateNewSourceFile,
-    ) => {
-      if (path.resolve(fileName) === normalizedConsumer) {
-        return ts.createSourceFile(
-          fileName,
-          text,
-          languageVersionOrOptions,
-          true,
-          ts.ScriptKind.TS,
+    outDir,
+    [path.join(outDir, "**/*.d.ts"), normalizedConsumer],
+    async (configPath) => {
+      let snapA = null;
+      try {
+        // Pass A: Original consumer file (directives active) -> must have 0 diagnostics
+        snapA = api.createSnapshot({
+          openProjects: [configPath],
+        });
+        const projectA = snapA.getConfiguredProject(configPath);
+        if (!projectA) {
+          throw new Error(`Failed to open TS 7 project ${configPath}`);
+        }
+        const diagsA = collectPreEmitDiagnostics(projectA.program);
+        const passAOk = reportViolations(
+          "TS 7 Compiler API Pass A (positive consumer code + active @ts-expect-error)",
+          diagsA.map((d) => formatDiagnostic(ts7, d)),
         );
-      }
-      return origGetSourceFile(
-        fileName,
-        languageVersionOrOptions,
-        onError,
-        shouldCreateNewSourceFile,
-      );
-    };
-    return ts.createProgram([normalizedConsumer], compilerOptions, baseHost);
-  }
 
-  // Pass A: Original consumer_tests.ts (directives active) -> must have 0 diagnostics
-  const programA = createProgramWithConsumerText(consumerSource);
-  const diagsA = ts.getPreEmitDiagnostics(programA);
-  const passAOk = reportViolations(
-    "TS 6 Compiler API Pass A (positive consumer code + active @ts-expect-error)",
-    diagsA.map((d) => formatDiagnostic(ts, d)),
-  );
-
-  // Pass B: Directives stripped -> every directive target line must emit an expected TS code
-  const programB = createProgramWithConsumerText(strippedSource);
-  const consumerFileB = programB.getSourceFile(path.resolve(consumerPath));
-  const diagsB = ts.getPreEmitDiagnostics(programB, consumerFileB);
-
-  const diagsByLine = new Map();
-  for (const diag of diagsB) {
-    if (!diag.file || diag.start === undefined) {
-      continue;
-    }
-    const { line } = diag.file.getLineAndCharacterOfPosition(diag.start);
-    const lineNum = line + 1;
-    if (!diagsByLine.has(lineNum)) {
-      diagsByLine.set(lineNum, []);
-    }
-    diagsByLine.get(lineNum).push(diag);
-  }
-
-  const passBViolations = [];
-  const expectedTargetLines = new Set();
-
-  for (const dir of directives) {
-    expectedTargetLines.add(dir.targetLine);
-    const lineDiags = diagsByLine.get(dir.targetLine) ?? [];
-    if (lineDiags.length === 0) {
-      passBViolations.push(
-        `line ${dir.directiveLine} -> target line ${dir.targetLine}: expected [${dir.expectedCodes.map((c) => `TS${c}`).join("|")}], but got 0 diagnostics`,
-      );
-      continue;
-    }
-    for (const diag of lineDiags) {
-      if (!dir.expectedCodes.includes(diag.code)) {
-        const msg = ts.flattenDiagnosticMessageText(diag.messageText, " ");
-        passBViolations.push(
-          `line ${dir.directiveLine} -> target line ${dir.targetLine}: expected [${dir.expectedCodes.map((c) => `TS${c}`).join("|")}], got unexpected TS${diag.code}: ${msg}`,
+        // Pass B: Directives stripped via runWithTemporaryFileUpdate -> every directive target line must emit an expected TS code
+        let diagsB = [];
+        api.runWithTemporaryFileUpdate(
+          snapA,
+          normalizedConsumer,
+          strippedSource,
+          (snapB) => {
+            const projectB = snapB.getConfiguredProject(configPath);
+            if (!projectB) {
+              throw new Error(
+                `Failed to open TS 7 updated project ${configPath}`,
+              );
+            }
+            diagsB = collectPreEmitDiagnostics(
+              projectB.program,
+              normalizedConsumer,
+            );
+          },
         );
-      }
-    }
-  }
 
-  // Ensure no unguarded line in Pass B produced a diagnostic
-  for (const [lineNum, lineDiags] of diagsByLine.entries()) {
-    if (!expectedTargetLines.has(lineNum)) {
-      for (const diag of lineDiags) {
-        passBViolations.push(
-          `unguarded line ${lineNum}: ${formatDiagnostic(ts, diag)}`,
+        const diagsByLine = new Map();
+        for (const diag of diagsB) {
+          if (!diag.startPosition) {
+            continue;
+          }
+          const lineNum = diag.startPosition.line + 1;
+          if (!diagsByLine.has(lineNum)) {
+            diagsByLine.set(lineNum, []);
+          }
+          diagsByLine.get(lineNum).push(diag);
+        }
+
+        const passBViolations = [];
+        const expectedTargetLines = new Set();
+
+        for (const dir of directives) {
+          expectedTargetLines.add(dir.targetLine);
+          const lineDiags = diagsByLine.get(dir.targetLine) ?? [];
+          if (lineDiags.length === 0) {
+            passBViolations.push(
+              `line ${dir.directiveLine} -> target line ${dir.targetLine}: expected [${dir.expectedCodes.map((c) => `TS${c}`).join("|")}], but got 0 diagnostics`,
+            );
+            continue;
+          }
+          for (const diag of lineDiags) {
+            if (!dir.expectedCodes.includes(diag.code)) {
+              const msg = diagMessageText(ts7, diag);
+              passBViolations.push(
+                `line ${dir.directiveLine} -> target line ${dir.targetLine}: expected [${dir.expectedCodes.map((c) => `TS${c}`).join("|")}], got unexpected TS${diag.code}: ${msg}`,
+              );
+            }
+          }
+        }
+
+        for (const [lineNum, lineDiags] of diagsByLine.entries()) {
+          if (!expectedTargetLines.has(lineNum)) {
+            for (const diag of lineDiags) {
+              passBViolations.push(
+                `unguarded line ${lineNum}: ${formatDiagnostic(ts7, diag)}`,
+              );
+            }
+          }
+        }
+
+        const passBOk = reportViolations(
+          `TS 7 Compiler API Pass B (${directives.length} @ts-expect-error codes verified)`,
+          passBViolations,
         );
+
+        return passAOk && passBOk;
+      } finally {
+        snapA?.dispose();
       }
-    }
-  }
-
-  const passBOk = reportViolations(
-    `TS 6 Compiler API Pass B (${directives.length} @ts-expect-error codes verified)`,
-    passBViolations,
+    },
   );
-
-  return passAOk && passBOk;
 }
 
 let exitCode = 0;
 try {
-  const { outDir, projectDir, consumerPath } = parseArgs(process.argv.slice(2));
-  const req = createRequire(import.meta.url);
-  const projectTs = path.join(projectDir, "node_modules/typescript");
-  const ts = existsSync(projectTs) ? req(projectTs) : req("typescript");
+  const { outDir, projectDir, explicitProjectDir, consumerPath } = parseArgs(
+    process.argv.slice(2),
+  );
+  const ts7 = await loadTypeScript7(explicitProjectDir, [
+    path.join(projectDir, "node_modules"),
+    path.join(process.cwd(), "node_modules"),
+  ]);
 
   const dtsFiles = await collectDtsFiles(outDir);
   if (dtsFiles.length === 0) {
     throw new Error(`No .d.ts files found in ${outDir}`);
   }
   console.log(
-    `Checking ${dtsFiles.length} declaration file(s) in ${outDir} (TS ${ts.version})`,
+    `Checking ${dtsFiles.length} declaration file(s) in ${outDir} (TS ${ts7.version})`,
   );
 
-  const staticOk = await runStaticChecks(ts, dtsFiles);
+  let staticOk = false;
+  let consumerApiOk = true;
+  const api = new ts7.API({ cwd: projectDir });
+  try {
+    staticOk = await runStaticChecks(api, ts7, dtsFiles);
+    if (consumerPath) {
+      consumerApiOk = await runConsumerCompilerApiCheck(
+        api,
+        ts7,
+        projectDir,
+        outDir,
+        consumerPath,
+      );
+    }
+  } finally {
+    // Close the TS 7 API server process before spawning `tsc` so only one native TS 7 process runs at a time.
+    api.close();
+  }
+
   const tscDtsOk = await runTsc(
+    ts7.tscBin,
     projectDir,
     outDir,
     [path.join(outDir, "**/*.d.ts")],
     "tsc on <out-dir>/**/*.d.ts",
   );
-  let consumerOk = true;
+  let tscConsumerOk = true;
   if (consumerPath) {
-    const consumerApiOk = await runConsumerCompilerApiCheck(
-      ts,
-      projectDir,
-      outDir,
-      consumerPath,
-    );
-    const tscConsumerOk = await runTsc(
+    tscConsumerOk = await runTsc(
+      ts7.tscBin,
       projectDir,
       outDir,
       [path.join(outDir, "**/*.d.ts"), consumerPath],
       `tsc on ${path.basename(consumerPath)}`,
     );
-    consumerOk = consumerApiOk && tscConsumerOk;
   }
 
-  if (!staticOk || !tscDtsOk || !consumerOk) {
+  if (!staticOk || !tscDtsOk || !consumerApiOk || !tscConsumerOk) {
     exitCode = 1;
   } else {
     console.log("ALL .d.ts CHECKS PASSED.");
