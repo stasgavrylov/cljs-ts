@@ -1,0 +1,1325 @@
+namespace cljs_ts.shadow_config
+
+pub struct ConfigError {
+    message: str
+}
+
+pub struct ExportSpec {
+    export_name: str
+    ns: str
+    fn_name: str
+}
+
+pub struct BuildPlan {
+    build_id: str
+    target: str
+    entries: Vec<str>
+    is_test_target: bool
+    explicit_test_namespaces: Vec<str>
+    ns_regexp: str
+    excludes: Set<str>
+    extra_paths: Vec<str>
+    output_to: str
+    main_fn: Option<(str, str)>
+    exports: Vec<ExportSpec>
+    exports_var: Option<(str, str)>
+}
+
+priv fn unwrap_cfg_form(pool: cljs_ts.edn.FormPool, id: u32) -> u32 {
+    let cur = id
+    for _ in 0..8 {
+        let idx = cur.to_u64()
+        if idx >= pool.nodes.len() { return cur }
+        match pool.nodes[idx].kind {
+            .Tagged { tag, val } => {
+                if tag == "shadow/env" {
+                    let vidx = val.to_u64()
+                    if vidx < pool.nodes.len() {
+                        let picked: Option<u32> = match pool.nodes[vidx].kind {
+                            .Vector { items } => {
+                                let found: Option<u32> = .None
+                                let k: u64 = 1
+                                while k + 1 < items.len() {
+                                    if pool.is_kw(items[k], "", "default") {
+                                        found = .Some(items[k + 1])
+                                        break
+                                    }
+                                    k += 1
+                                }
+                                if found is .None && items.len() == 2 && !pool.is_kw(items[1], "", "as") {
+                                    found = .Some(items[1])
+                                }
+                                found
+                            }
+                            _ => .None
+                        }
+                        if picked is .Some(d) {
+                            cur = d
+                            continue
+                        }
+                        return cljs_ts.edn.NO_FORM
+                    }
+                }
+                cur = val
+            }
+            .List { items } => {
+                if items.len() == 2 && pool.is_sym(items[0], "quote") {
+                    cur = items[1]
+                } else {
+                    return cur
+                }
+            }
+            _ => return cur
+        }
+    }
+    cur
+}
+
+priv fn cfg_map_get_kw(pool: cljs_ts.edn.FormPool, map_id: u32, key_name: str) -> Option<u32> {
+    let uid = unwrap_cfg_form(pool, map_id)
+    let idx = uid.to_u64()
+    if idx >= pool.nodes.len() { return .None }
+    match pool.nodes[idx].kind {
+        .Map { entries } => {
+            let i: u64 = 0
+            while i + 1 < entries.len() {
+                let kid = unwrap_cfg_form(pool, entries[i])
+                if pool.is_kw(kid, "", key_name) {
+                    return .Some(unwrap_cfg_form(pool, entries[i + 1]))
+                }
+                i += 2
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn cfg_key_name(pool: cljs_ts.edn.FormPool, id: u32) -> Option<str> {
+    let uid = unwrap_cfg_form(pool, id)
+    let idx = uid.to_u64()
+    if idx >= pool.nodes.len() { return .None }
+    match pool.nodes[idx].kind {
+        .Keyword { ns, name, .. } => {
+            if ns.is_empty() { .Some(name.clone()) } else { .Some("$ns/$name") }
+        }
+        .Symbol { ns, name } => {
+            if ns.is_empty() { .Some(name.clone()) } else { .Some("$ns/$name") }
+        }
+        .Str { val } => .Some(val.clone())
+        _ => .None
+    }
+}
+
+priv fn cfg_str_or_regex(pool: cljs_ts.edn.FormPool, id: u32) -> Option<str> {
+    let uid = unwrap_cfg_form(pool, id)
+    let idx = uid.to_u64()
+    if idx >= pool.nodes.len() { return .None }
+    match pool.nodes[idx].kind {
+        .Str { val } => .Some(val.clone())
+        .Regex { pattern } => .Some(pattern.clone())
+        _ => .None
+    }
+}
+
+priv fn cfg_ns_fn(pool: cljs_ts.edn.FormPool, id: u32) -> Option<(str, str)> {
+    let uid = unwrap_cfg_form(pool, id)
+    let idx = uid.to_u64()
+    if idx >= pool.nodes.len() { return .None }
+    match pool.nodes[idx].kind {
+        .Symbol { ns, name } => {
+            if !ns.is_empty() && !name.is_empty() {
+                .Some((ns.clone(), name.clone()))
+            } else {
+                .None
+            }
+        }
+        .Keyword { ns, name, .. } => {
+            if !ns.is_empty() && !name.is_empty() {
+                .Some((ns.clone(), name.clone()))
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn cfg_ns_sym(pool: cljs_ts.edn.FormPool, id: u32) -> Option<str> {
+    let uid = unwrap_cfg_form(pool, id)
+    let idx = uid.to_u64()
+    if idx >= pool.nodes.len() { return .None }
+    match pool.nodes[idx].kind {
+        .Symbol { ns, name } => {
+            if ns.is_empty() { .Some(name.clone()) } else { .Some(ns.clone()) }
+        }
+        .Keyword { ns, name, .. } => {
+            if ns.is_empty() { .Some(name.clone()) } else { .Some(ns.clone()) }
+        }
+        _ => .None
+    }
+}
+
+priv fn push_unique_item(mut xs: Vec<str>, val: str) {
+    if val.is_empty() { return }
+    for i in 0..xs.len() {
+        if xs[i] == val { return }
+    }
+    xs.push(val.clone())
+}
+
+priv fn collect_ns_coll(pool: cljs_ts.edn.FormPool, id: u32, mut out: Vec<str>) {
+    let uid = unwrap_cfg_form(pool, id)
+    let idx = uid.to_u64()
+    if idx >= pool.nodes.len() { return }
+    let items: Vec<u32> = match pool.nodes[idx].kind {
+        .Vector { items } | .List { items } | .Set { items } => items.clone()
+        _ => return
+    }
+    for i in 0..items.len() {
+        if cfg_ns_sym(pool, items[i]) is .Some(ns) {
+            push_unique_item(mut out, ns)
+        }
+    }
+}
+
+priv fn collect_str_coll(pool: cljs_ts.edn.FormPool, id: u32, mut out: Vec<str>) {
+    let uid = unwrap_cfg_form(pool, id)
+    let idx = uid.to_u64()
+    if idx >= pool.nodes.len() { return }
+    let items: Vec<u32> = match pool.nodes[idx].kind {
+        .Vector { items } | .List { items } | .Set { items } => items.clone()
+        _ => return
+    }
+    for i in 0..items.len() {
+        let it_id = unwrap_cfg_form(pool, items[i])
+        if pool.str_val(it_id) is .Some(s) {
+            push_unique_item(mut out, s)
+        }
+    }
+}
+
+priv fn collect_exports_map(
+    pool: cljs_ts.edn.FormPool,
+    map_id: u32,
+    mut exports: Vec<ExportSpec>,
+    mut entries: Vec<str>,
+) {
+    let uid = unwrap_cfg_form(pool, map_id)
+    let idx = uid.to_u64()
+    if idx >= pool.nodes.len() { return }
+    let pairs: Vec<u32> = match pool.nodes[idx].kind {
+        .Map { entries: es } => es.clone()
+        _ => return
+    }
+    let i: u64 = 0
+    while i + 1 < pairs.len() {
+        let k_opt = cfg_key_name(pool, pairs[i])
+        let v_opt = cfg_ns_fn(pool, pairs[i + 1])
+        i += 2
+        if k_opt is .Some(export_name) {
+            if v_opt is .Some((ns, fn_name)) {
+                push_unique_item(mut entries, ns)
+                exports.push(ExportSpec { export_name, ns, fn_name })
+            }
+        }
+    }
+}
+
+priv fn collect_sub_module_map(
+    pool: cljs_ts.edn.FormPool,
+    mod_map_id: u32,
+    mut entries: Vec<str>,
+    mut exports: Vec<ExportSpec>,
+    mut exports_var: Option<(str, str)>,
+    mut main_fn: Option<(str, str)>,
+) {
+    if cfg_map_get_kw(pool, mod_map_id, "preloads") is .Some(pl_id) {
+        collect_ns_coll(pool, pl_id, mut entries)
+    }
+    if cfg_map_get_kw(pool, mod_map_id, "entries") is .Some(ent_id) {
+        collect_ns_coll(pool, ent_id, mut entries)
+    }
+    if cfg_map_get_kw(pool, mod_map_id, "init-fn") is .Some(init_id) {
+        if cfg_ns_fn(pool, init_id) is .Some((ns, _)) {
+            push_unique_item(mut entries, ns)
+        }
+    }
+    if cfg_map_get_kw(pool, mod_map_id, "main") is .Some(main_id) {
+        if cfg_ns_fn(pool, main_id) is .Some((ns, fn_name)) {
+            push_unique_item(mut entries, ns)
+            if main_fn is .None {
+                main_fn = .Some((ns, fn_name))
+            }
+        } else if cfg_ns_sym(pool, main_id) is .Some(ns) {
+            push_unique_item(mut entries, ns)
+        }
+    }
+    if cfg_map_get_kw(pool, mod_map_id, "exports") is .Some(exp_id) {
+        collect_exports_map(pool, exp_id, mut exports, mut entries)
+    }
+    if cfg_map_get_kw(pool, mod_map_id, "exports-var") is .Some(ev_id) {
+        if cfg_ns_fn(pool, ev_id) is .Some((ns, fn_name)) {
+            push_unique_item(mut entries, ns)
+            if exports_var is .None {
+                exports_var = .Some((ns, fn_name))
+            }
+        }
+    }
+}
+
+/// Parses `shadow-cljs.edn` and resolves the build configuration plan for `requested_build`
+/// (or defaults to `:app` / sole build when `requested_build` is empty).
+pub fn resolve_build_plan(shadow_edn_text: str, requested_build: str) -> BuildPlan fails { ConfigError } {
+    let pool = cljs_ts.edn.FormPool.new()
+    let forms = cljs_ts.reader.read_all(shadow_edn_text, 0, ["clj"], mut pool) catch {
+        cljs_ts.reader.ReadError { message, .. } => {
+            fail ConfigError { message: "failed to parse shadow-cljs.edn: $message" }
+        }
+    }
+    if forms.len() == 0 {
+        fail ConfigError { message: "empty shadow-cljs.edn" }
+    }
+    let root_id = unwrap_cfg_form(pool, forms[0])
+    let .Some(builds_id) = cfg_map_get_kw(pool, root_id, "builds") else {
+        fail ConfigError { message: "missing :builds map in shadow-cljs.edn" }
+    }
+    let bidx = builds_id.to_u64()
+    if bidx >= pool.nodes.len() {
+        fail ConfigError { message: "invalid :builds map in shadow-cljs.edn" }
+    }
+    let build_pairs: Vec<u32> = match pool.nodes[bidx].kind {
+        .Map { entries } => entries.clone()
+        _ => fail ConfigError { message: ":builds in shadow-cljs.edn is not a map" }
+    }
+
+    let build_ids: Vec<str> = []
+    let build_vals: Vec<u32> = []
+    let bi: u64 = 0
+    while bi + 1 < build_pairs.len() {
+        if cfg_key_name(pool, build_pairs[bi]) is .Some(bid) {
+            build_ids.push(bid)
+            build_vals.push(unwrap_cfg_form(pool, build_pairs[bi + 1]))
+        }
+        bi += 2
+    }
+    if build_ids.len() == 0 {
+        fail ConfigError { message: "no builds defined under :builds in shadow-cljs.edn" }
+    }
+
+    let avail = std.text.join(build_ids, ", ")
+    let raw_req = requested_build.trim()
+    let req = if raw_req.starts_with(":") {
+        let v: view str = raw_req[1..raw_req.len()]
+        v.to_owned()
+    } else {
+        raw_req
+    }
+
+    let selected_idx: u64 = build_ids.len()
+    if !req.is_empty() {
+        for i in 0..build_ids.len() {
+            if build_ids[i] == req {
+                selected_idx = i
+                break
+            }
+        }
+        if selected_idx >= build_ids.len() {
+            fail ConfigError {
+                message: "build ':$req' not found in shadow-cljs.edn (available builds: $avail)",
+            }
+        }
+    } else {
+        for i in 0..build_ids.len() {
+            if build_ids[i] == "app" {
+                selected_idx = i
+                break
+            }
+        }
+        if selected_idx >= build_ids.len() {
+            if build_ids.len() == 1 {
+                selected_idx = 0
+            } else {
+                fail ConfigError {
+                    message: "multiple builds in shadow-cljs.edn ($avail); pass --build <id>",
+                }
+            }
+        }
+    }
+
+    let sel_id = build_ids[selected_idx].clone()
+    let bmap = build_vals[selected_idx]
+
+    let target = if cfg_map_get_kw(pool, bmap, "target") is .Some(tid) {
+        cfg_key_name(pool, tid) ?? ""
+    } else {
+        ""
+    }
+
+    let output_to = if cfg_map_get_kw(pool, bmap, "output-to") is .Some(oid) {
+        if oid.to_u64() < pool.nodes.len() {
+            pool.str_val(oid) ?? ""
+        } else {
+            ""
+        }
+    } else {
+        ""
+    }
+
+    let raw_entries: Vec<str> = []
+    let exports: Vec<ExportSpec> = []
+    let exports_var: Option<(str, str)> = .None
+    let main_fn: Option<(str, str)> = .None
+
+    collect_sub_module_map(
+        pool,
+        bmap,
+        mut raw_entries,
+        mut exports,
+        mut exports_var,
+        mut main_fn,
+    )
+
+    if cfg_map_get_kw(pool, bmap, "modules") is .Some(mods_id) {
+        let midx = mods_id.to_u64()
+        if midx < pool.nodes.len() {
+            let mpairs: Vec<u32> = match pool.nodes[midx].kind {
+                .Map { entries } => entries.clone()
+                _ => []
+            }
+            let mi: u64 = 0
+            while mi + 1 < mpairs.len() {
+                let mod_spec = unwrap_cfg_form(pool, mpairs[mi + 1])
+                collect_sub_module_map(
+                    pool,
+                    mod_spec,
+                    mut raw_entries,
+                    mut exports,
+                    mut exports_var,
+                    mut main_fn,
+                )
+                mi += 2
+            }
+        }
+    }
+
+    if cfg_map_get_kw(pool, bmap, "outputs") is .Some(outs_id) {
+        let oidx = outs_id.to_u64()
+        if oidx < pool.nodes.len() {
+            let opairs: Vec<u32> = match pool.nodes[oidx].kind {
+                .Map { entries } => entries.clone()
+                _ => []
+            }
+            let oi: u64 = 0
+            while oi + 1 < opairs.len() {
+                let out_spec = unwrap_cfg_form(pool, opairs[oi + 1])
+                collect_sub_module_map(
+                    pool,
+                    out_spec,
+                    mut raw_entries,
+                    mut exports,
+                    mut exports_var,
+                    mut main_fn,
+                )
+                oi += 2
+            }
+        }
+    }
+
+    if cfg_map_get_kw(pool, bmap, "chunks") is .Some(chunks_id) {
+        let cidx = chunks_id.to_u64()
+        if cidx < pool.nodes.len() {
+            let cpairs: Vec<u32> = match pool.nodes[cidx].kind {
+                .Map { entries } => entries.clone()
+                _ => []
+            }
+            let ci: u64 = 0
+            while ci + 1 < cpairs.len() {
+                if cfg_ns_sym(pool, cpairs[ci + 1]) is .Some(ns) {
+                    push_unique_item(mut raw_entries, ns)
+                }
+                ci += 2
+            }
+        }
+    }
+
+    let exclude_vec: Vec<str> = []
+    if cfg_map_get_kw(pool, bmap, "exclude") is .Some(excl_id) {
+        collect_ns_coll(pool, excl_id, mut exclude_vec)
+    }
+    let excludes: Set<str> = Set.new()
+    for i in 0..exclude_vec.len() {
+        let _ = excludes.insert(exclude_vec[i].clone())
+    }
+
+    let entries: Vec<str> = []
+    for i in 0..raw_entries.len() {
+        if !excludes.contains(raw_entries[i]) {
+            entries.push(raw_entries[i].clone())
+        }
+    }
+
+    let extra_paths: Vec<str> = []
+    if cfg_map_get_kw(pool, bmap, "source-paths") is .Some(sp_id) {
+        collect_str_coll(pool, sp_id, mut extra_paths)
+    }
+    if cfg_map_get_kw(pool, bmap, "test-paths") is .Some(tp_id) {
+        collect_str_coll(pool, tp_id, mut extra_paths)
+    }
+
+    let is_test_target = target == "node-test" || target == "browser-test" || target == "karma"
+    let explicit_test_namespaces: Vec<str> = []
+    let ns_regexp = ""
+    if is_test_target {
+        if cfg_map_get_kw(pool, bmap, "namespaces") is .Some(nss_id) {
+            collect_ns_coll(pool, nss_id, mut explicit_test_namespaces)
+        }
+        if cfg_map_get_kw(pool, bmap, "ns-regexp") is .Some(re_id) {
+            ns_regexp = cfg_str_or_regex(pool, re_id) ?? ""
+        }
+        if explicit_test_namespaces.is_empty() && ns_regexp.is_empty() {
+            ns_regexp = "-test$"
+        }
+    }
+
+    BuildPlan {
+        build_id: sel_id
+        target
+        entries
+        is_test_target
+        explicit_test_namespaces
+        ns_regexp
+        excludes
+        extra_paths
+        output_to
+        main_fn
+        exports
+        exports_var
+    }
+}
+
+@derive(Copy)
+priv struct CharRange {
+    lo: u8
+    hi: u8
+}
+
+priv enum ReNode {
+    Empty
+    AnchorStart
+    AnchorEnd
+    AnyChar
+    Lit { ch: u8 }
+    Class { negated: bool, ranges: Vec<CharRange> }
+    Seq { parts: Vec<u32> }
+    Alt { left: u32, right: u32 }
+    Repeat { inner: u32, min_rep: u32, max_rep: u32 }
+}
+
+priv struct ReParser {
+    pat: str
+    pos: u64
+    nodes: Vec<ReNode>
+}
+
+priv fn ReParser.add(mut p: ReParser, move node: ReNode) -> u32 {
+    let id = p.nodes.len().to_u32()
+    p.nodes.push(move node)
+    id
+}
+
+priv fn ReParser.eof(p: ReParser) -> bool {
+    p.pos >= p.pat.len()
+}
+
+priv fn ReParser.peek(p: ReParser) -> u8 {
+    let b: [u8] = p.pat
+    if p.pos < b.len() { b[p.pos] } else { 0u8 }
+}
+
+priv fn ReParser.peek_at(p: ReParser, off: u64) -> u8 {
+    let b: [u8] = p.pat
+    let idx = p.pos + off
+    if idx < b.len() { b[idx] } else { 0u8 }
+}
+
+priv fn ReParser.advance(mut p: ReParser) -> u8 {
+    let b: [u8] = p.pat
+    if p.pos >= b.len() { return 0u8 }
+    let c = b[p.pos]
+    p.pos += 1
+    c
+}
+
+priv fn push_escape_ranges(esc: u8, mut ranges: Vec<CharRange>) -> Option<bool> {
+    match esc {
+        'd' => {
+            ranges.push(CharRange { lo: '0', hi: '9' })
+            .Some(false)
+        }
+        'D' => {
+            ranges.push(CharRange { lo: '0', hi: '9' })
+            .Some(true)
+        }
+        'w' => {
+            ranges.push(CharRange { lo: 'a', hi: 'z' })
+            ranges.push(CharRange { lo: 'A', hi: 'Z' })
+            ranges.push(CharRange { lo: '0', hi: '9' })
+            ranges.push(CharRange { lo: '_', hi: '_' })
+            .Some(false)
+        }
+        'W' => {
+            ranges.push(CharRange { lo: 'a', hi: 'z' })
+            ranges.push(CharRange { lo: 'A', hi: 'Z' })
+            ranges.push(CharRange { lo: '0', hi: '9' })
+            ranges.push(CharRange { lo: '_', hi: '_' })
+            .Some(true)
+        }
+        's' => {
+            ranges.push(CharRange { lo: ' ', hi: ' ' })
+            ranges.push(CharRange { lo: '\t', hi: '\r' })
+            .Some(false)
+        }
+        'S' => {
+            ranges.push(CharRange { lo: ' ', hi: ' ' })
+            ranges.push(CharRange { lo: '\t', hi: '\r' })
+            .Some(true)
+        }
+        _ => .None
+    }
+}
+
+priv fn decode_escaped_literal(esc: u8) -> u8 {
+    match esc {
+        'n' => '\n'
+        'r' => '\r'
+        't' => '\t'
+        _ => esc
+    }
+}
+
+priv fn parse_re_class(mut p: ReParser) -> u32 {
+    let _ = p.advance() // '['
+    let negated = false
+    if !p.eof() && p.peek() == '^' {
+        let _ = p.advance()
+        negated = true
+    }
+    let ranges: Vec<CharRange> = []
+    let first = true
+    while !p.eof() {
+        let c = p.peek()
+        if c == ']' && !first {
+            let _ = p.advance()
+            break
+        }
+        first = false
+        if c == '\\' {
+            let _ = p.advance()
+            if p.eof() {
+                ranges.push(CharRange { lo: '\\', hi: '\\' })
+                break
+            }
+            let esc = p.advance()
+            let sub_ranges: Vec<CharRange> = []
+            if push_escape_ranges(esc, mut sub_ranges) is .Some(false) {
+                for i in 0..sub_ranges.len() {
+                    ranges.push(sub_ranges[i])
+                }
+                continue
+            }
+            let lit = decode_escaped_literal(esc)
+            if !p.eof() && p.peek() == '-' && p.peek_at(1) != ']' {
+                let _ = p.advance()
+                if !p.eof() {
+                    let hi = if p.peek() == '\\' {
+                        let _ = p.advance()
+                        if p.eof() { '\\' } else { decode_escaped_literal(p.advance()) }
+                    } else {
+                        p.advance()
+                    }
+                    ranges.push(CharRange { lo: lit, hi })
+                } else {
+                    ranges.push(CharRange { lo: lit, hi: lit })
+                    ranges.push(CharRange { lo: '-', hi: '-' })
+                }
+            } else {
+                ranges.push(CharRange { lo: lit, hi: lit })
+            }
+        } else {
+            let lo = p.advance()
+            if !p.eof() && p.peek() == '-' && p.peek_at(1) != ']' {
+                let _ = p.advance()
+                if !p.eof() {
+                    let hi = if p.peek() == '\\' {
+                        let _ = p.advance()
+                        if p.eof() { '\\' } else { decode_escaped_literal(p.advance()) }
+                    } else {
+                        p.advance()
+                    }
+                    ranges.push(CharRange { lo, hi })
+                } else {
+                    ranges.push(CharRange { lo, hi: lo })
+                    ranges.push(CharRange { lo: '-', hi: '-' })
+                }
+            } else {
+                ranges.push(CharRange { lo, hi: lo })
+            }
+        }
+    }
+    p.add(ReNode.Class { negated, ranges })
+}
+
+priv fn parse_re_atom(mut p: ReParser) -> u32 {
+    if p.eof() {
+        return p.add(ReNode.Empty)
+    }
+    let c = p.peek()
+    if c == '^' {
+        let _ = p.advance()
+        return p.add(ReNode.AnchorStart)
+    }
+    if c == '$' {
+        let _ = p.advance()
+        return p.add(ReNode.AnchorEnd)
+    }
+    if c == '.' {
+        let _ = p.advance()
+        return p.add(ReNode.AnyChar)
+    }
+    if c == '(' {
+        let _ = p.advance()
+        // Support non-capturing (?:...) groups
+        if !p.eof() && p.peek() == '?' && p.peek_at(1) == ':' {
+            let _ = p.advance()
+            let _ = p.advance()
+        }
+        let inner = parse_re_alt(mut p)
+        if !p.eof() && p.peek() == ')' {
+            let _ = p.advance()
+        }
+        return inner
+    }
+    if c == '[' {
+        return parse_re_class(mut p)
+    }
+    if c == '\\' {
+        let _ = p.advance()
+        if p.eof() {
+            return p.add(ReNode.Lit { ch: '\\' })
+        }
+        let esc = p.advance()
+        let ranges: Vec<CharRange> = []
+        if push_escape_ranges(esc, mut ranges) is .Some(negated) {
+            return p.add(ReNode.Class { negated, ranges })
+        }
+        return p.add(ReNode.Lit { ch: decode_escaped_literal(esc) })
+    }
+    let _ = p.advance()
+    p.add(ReNode.Lit { ch: c })
+}
+
+priv fn parse_re_quantified(mut p: ReParser) -> u32 {
+    let cur = parse_re_atom(mut p)
+    while !p.eof() {
+        let q = p.peek()
+        if q == '*' {
+            let _ = p.advance()
+            if !p.eof() && p.peek() == '?' { let _ = p.advance() }
+            cur = p.add(ReNode.Repeat { inner: cur, min_rep: 0, max_rep: 0xFFFF_FFFFu32 })
+        } else if q == '+' {
+            let _ = p.advance()
+            if !p.eof() && p.peek() == '?' { let _ = p.advance() }
+            cur = p.add(ReNode.Repeat { inner: cur, min_rep: 1, max_rep: 0xFFFF_FFFFu32 })
+        } else if q == '?' {
+            let _ = p.advance()
+            if !p.eof() && p.peek() == '?' { let _ = p.advance() }
+            cur = p.add(ReNode.Repeat { inner: cur, min_rep: 0, max_rep: 1 })
+        } else {
+            break
+        }
+    }
+    cur
+}
+
+priv fn parse_re_seq(mut p: ReParser) -> u32 {
+    let parts: Vec<u32> = []
+    while !p.eof() {
+        let c = p.peek()
+        if c == ')' || c == '|' {
+            break
+        }
+        parts.push(parse_re_quantified(mut p))
+    }
+    if parts.len() == 0 {
+        p.add(ReNode.Empty)
+    } else if parts.len() == 1 {
+        parts[0]
+    } else {
+        p.add(ReNode.Seq { parts })
+    }
+}
+
+priv fn parse_re_alt(mut p: ReParser) -> u32 {
+    let cur = parse_re_seq(mut p)
+    while !p.eof() && p.peek() == '|' {
+        let _ = p.advance()
+        let rhs = parse_re_seq(mut p)
+        cur = p.add(ReNode.Alt { left: cur, right: rhs })
+    }
+    cur
+}
+
+priv fn class_matches(negated: bool, ranges: Vec<CharRange>, ch: u8) -> bool {
+    let hit = for i in 0..ranges.len() {
+        if ch >= ranges[i].lo && ch <= ranges[i].hi {
+            break true
+        }
+    } else {
+        false
+    }
+    if negated { !hit } else { hit }
+}
+
+priv fn make_false_vec(len: u64) -> Vec<bool> {
+    let v: Vec<bool> = Vec.with_capacity(len)
+    for _ in 0..len {
+        v.push(false)
+    }
+    v
+}
+
+priv fn eval_re_node(
+    nodes: Vec<ReNode>,
+    node_id: u32,
+    text: [u8],
+    starts: Vec<bool>,
+) -> Vec<bool> {
+    let n = text.len()
+    let idx = node_id.to_u64()
+    if idx >= nodes.len() {
+        return make_false_vec(n + 1)
+    }
+    match nodes[idx] {
+        .Empty => starts.clone()
+        .AnchorStart => {
+            let out = make_false_vec(n + 1)
+            out[0] = starts[0]
+            out
+        }
+        .AnchorEnd => {
+            let out = make_false_vec(n + 1)
+            out[n] = starts[n]
+            out
+        }
+        .AnyChar => {
+            let out = make_false_vec(n + 1)
+            for pos in 0..n {
+                if starts[pos] && text[pos] != '\n' {
+                    out[pos + 1] = true
+                }
+            }
+            out
+        }
+        .Lit { ch } => {
+            let out = make_false_vec(n + 1)
+            for pos in 0..n {
+                if starts[pos] && text[pos] == ch {
+                    out[pos + 1] = true
+                }
+            }
+            out
+        }
+        .Class { negated, ranges } => {
+            let out = make_false_vec(n + 1)
+            for pos in 0..n {
+                if starts[pos] && class_matches(negated, ranges, text[pos]) {
+                    out[pos + 1] = true
+                }
+            }
+            out
+        }
+        .Seq { parts } => {
+            let cur = starts.clone()
+            for i in 0..parts.len() {
+                cur = eval_re_node(nodes, parts[i], text, cur)
+            }
+            cur
+        }
+        .Alt { left, right } => {
+            let l = eval_re_node(nodes, left, text, starts)
+            let r = eval_re_node(nodes, right, text, starts)
+            let out = make_false_vec(n + 1)
+            for pos in 0..=n {
+                out[pos] = l[pos] || r[pos]
+            }
+            out
+        }
+        .Repeat { inner, min_rep, max_rep } => {
+            let cur = starts.clone()
+            for _ in 0..min_rep {
+                cur = eval_re_node(nodes, inner, text, cur)
+            }
+            if max_rep == min_rep {
+                return cur
+            }
+            if max_rep == 1 {
+                let step1 = eval_re_node(nodes, inner, text, cur)
+                let out = make_false_vec(n + 1)
+                for pos in 0..=n {
+                    out[pos] = cur[pos] || step1[pos]
+                }
+                return out
+            }
+            let acc = cur
+            while true {
+                let next = eval_re_node(nodes, inner, text, acc)
+                let changed = false
+                for pos in 0..=n {
+                    if next[pos] && !acc[pos] {
+                        acc[pos] = true
+                        changed = true
+                    }
+                }
+                if !changed {
+                    break
+                }
+            }
+            acc
+        }
+    }
+}
+
+/// Pure-Blood regex matcher with unanchored `re-find` semantics (matching shadow-cljs `:ns-regexp`).
+pub fn match_ns_regexp(pattern: str, text: str) -> bool {
+    let parser = ReParser { pat: pattern.clone(), pos: 0, nodes: [] }
+    let root = parse_re_alt(mut parser)
+    let tb: [u8] = text
+    let n = tb.len()
+    let init: Vec<bool> = Vec.with_capacity(n + 1)
+    for _ in 0..=n {
+        init.push(true)
+    }
+    let ends = eval_re_node(parser.nodes, root, tb, init)
+    for pos in 0..=n {
+        if ends[pos] {
+            return true
+        }
+    }
+    false
+}
+
+/// Selects test namespaces for a test `BuildPlan`, preferring `:namespaces` over `:ns-regexp`
+/// and filtering out `:exclude` namespaces.
+pub fn select_test_namespaces(plan: BuildPlan, all_disk_namespaces: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    if plan.explicit_test_namespaces.len() > 0 {
+        for i in 0..plan.explicit_test_namespaces.len() {
+            let ns = plan.explicit_test_namespaces[i]
+            if !plan.excludes.contains(ns) {
+                out.push(ns.clone())
+            }
+        }
+        return out
+    }
+    let pat = if plan.ns_regexp.is_empty() { "-test$" } else { plan.ns_regexp.clone() }
+    for i in 0..all_disk_namespaces.len() {
+        let ns = all_disk_namespaces[i]
+        if !plan.excludes.contains(ns) && match_ns_regexp(pat, ns) {
+            out.push(ns.clone())
+        }
+    }
+    out
+}
+
+priv fn push_runner_js_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    let b: [u8] = s
+    for i in 0..b.len() {
+        let c = b[i]
+        match c {
+            '"' => out.push_str("\\\"")
+            '\\' => out.push_str("\\\\")
+            '\n' => out.push_str("\\n")
+            '\r' => out.push_str("\\r")
+            '\t' => out.push_str("\\t")
+            _ => out.push_byte(c)
+        }
+    }
+    out.push_byte('"')
+}
+
+/// Emits a self-contained CommonJS Node test runner for `cljs.test` over `test_namespaces`.
+pub fn emit_node_test_runner_js(rel_out_prefix: str, test_namespaces: Vec<str>) -> str {
+    let raw_p = rel_out_prefix.trim()
+    let prefix = if raw_p.is_empty() {
+        "."
+    } else if raw_p.ends_with("/") && raw_p.len() > 1 {
+        let v: view str = raw_p[0..(raw_p.len() - 1)]
+        v.to_owned()
+    } else {
+        raw_p
+    }
+
+    let out = std.bytes.Bytes.with_capacity(3072)
+    out.push_str("// Generated by cljs_ts (Blood) — node-test runner\n\"use strict\";\n")
+    out.push_str(r##"process.exitCode = 1;
+let __testsFinished = false;
+const __asyncTimeoutMs = Number(process.env.CLJS_TS_ASYNC_TIMEOUT_MS) > 0
+  ? Number(process.env.CLJS_TS_ASYNC_TIMEOUT_MS)
+  : 5000;
+process.on("beforeExit", function() {
+  if (!__testsFinished) {
+    console.error("ERROR: Async cljs.test run exited before completion (an async test never called done).");
+    process.exitCode = 1;
+  }
+});
+"##)
+    out.push_str("const $$RT = require(")
+    push_runner_js_str(mut out, "$prefix/cljs_rt.js")
+    out.push_str(");\nconst $$C = $$RT.core;\nrequire(")
+    push_runner_js_str(mut out, "$prefix/cljs.test.js")
+    out.push_str(");\nconst $$T = $$RT.ensureNs(\"cljs.test\");\n")
+
+    for i in 0..test_namespaces.len() {
+        let mfile = cljs_ts.munge.munge_ns(test_namespaces[i])
+        out.push_str("require(")
+        push_runner_js_str(mut out, "$prefix/$mfile.js")
+        out.push_str(");\n")
+    }
+
+    out.push_str(r##"
+const __endDispatch = $RT.vecLit([$RT.kw("cljs.test", "default"), $RT.kw(null, "end-run-tests")]);
+const __prevEndReport = $T.report.getMethod(__endDispatch);
+$T.report.addMethod(__endDispatch, function(m) {
+  if (__prevEndReport) $RT.invoke(__prevEndReport, m);
+  const fail = $C.get(m, $RT.kw(null, "fail"), 0) || 0;
+  const error = $C.get(m, $RT.kw(null, "error"), 0) || 0;
+  __testsFinished = true;
+  process.exitCode = (fail > 0 || error > 0) ? 1 : 0;
+  return null;
+});
+
+function __wrapAsyncTestVar(v) {
+  const m = $C.meta(v);
+  const origTest = $C.get(m, $RT.kw(null, "test"));
+  if (!origTest) return v;
+  const wrapped = function() {
+    const res = $RT.invoke(origTest);
+    if (!$RT.truth($RT.invoke($T.async_QMARK_, res))) return res;
+    return $RT.makeReify({
+      "cljs.test/IAsyncTest": {},
+      "cljs.core/IFn": {
+        _invoke: function(_self, done) {
+          let finished = false;
+          let timer = null;
+          const finishOnce = function() {
+            if (finished) return null;
+            finished = true;
+            if (timer !== null) clearTimeout(timer);
+            return $RT.invoke(done);
+          };
+          timer = setTimeout(function() {
+            if (finished) return;
+            finished = true;
+            $RT.invoke($T.do_report, $RT.mapLit([
+              $RT.kw(null, "type"), $RT.kw(null, "error"),
+              $RT.kw(null, "message"), "Async test timed out after " + __asyncTimeoutMs + "ms",
+              $RT.kw(null, "expected"), null,
+              $RT.kw(null, "actual"), null
+            ]));
+            $RT.invoke(done);
+          }, __asyncTimeoutMs);
+          try {
+            $RT.invoke(res, finishOnce);
+          } catch (err) {
+            if (!finished) {
+              finished = true;
+              if (timer !== null) clearTimeout(timer);
+              $RT.invoke($T.do_report, $RT.mapLit([
+                $RT.kw(null, "type"), $RT.kw(null, "error"),
+                $RT.kw(null, "message"), "Uncaught exception in async test",
+                $RT.kw(null, "expected"), null,
+                $RT.kw(null, "actual"), err
+              ]));
+              $RT.invoke(done);
+            }
+          }
+          return null;
+        }
+      }
+    });
+  };
+  return $C.vary_meta(v, $C.assoc, $RT.kw(null, "test"), wrapped);
+}
+
+function __testAllVarsBlock(nsSym) {
+  const env = $RT.invoke($T.get_current_env);
+  const once = $C._cljs_test_once_fixtures(nsSym);
+  const each = $C._cljs_test_each_fixtures(nsSym);
+  const setup = function() {
+    if (env == null) $RT.invoke($T.set_env_BANG_, $RT.invoke($T.empty_env));
+    if ($RT.truth(once)) {
+      $RT.invoke($T.update_current_env_BANG_, $RT.vecLit([$RT.kw(null, "once-fixtures")]), $C.assoc, nsSym, once);
+    }
+    if ($RT.truth(each)) {
+      $RT.invoke($T.update_current_env_BANG_, $RT.vecLit([$RT.kw(null, "each-fixtures")]), $C.assoc, nsSym, each);
+    }
+    return null;
+  };
+  const vars = $C.mapv(__wrapAsyncTestVar, $C._cljs_test_vars_for_ns(nsSym));
+  const tvb = $RT.invoke($T.test_vars_block, vars);
+  const teardown = function() {
+    if (env == null) $RT.invoke($T.clear_env_BANG_);
+    return null;
+  };
+  return $C.concat($RT.vecLit([setup]), tvb, $RT.vecLit([teardown]));
+}
+
+function __testNsBlock(env, nsSym) {
+  const hook = $C._cljs_test_ns_hook(nsSym);
+  const f1 = function() {
+    $RT.invoke($T.set_env_BANG_, env);
+    $RT.invoke($T.do_report, $RT.mapLit([$RT.kw(null, "type"), $RT.kw(null, "begin-test-ns"), $RT.kw(null, "ns"), nsSym]));
+    return $RT.truth(hook) ? $RT.invoke(hook) : $RT.invoke($T.block, __testAllVarsBlock(nsSym));
+  };
+  const f2 = function() {
+    $RT.invoke($T.do_report, $RT.mapLit([$RT.kw(null, "type"), $RT.kw(null, "end-test-ns"), $RT.kw(null, "ns"), nsSym]));
+    return null;
+  };
+  return $RT.vecLit([f1, f2]);
+}
+
+const __testNsSyms = [
+"##)
+
+    for i in 0..test_namespaces.len() {
+        if i > 0 {
+            out.push_str(",\n")
+        }
+        out.push_str("  $$RT.sym(null, ")
+        push_runner_js_str(mut out, test_namespaces[i])
+        out.push_str(")")
+    }
+
+    out.push_str(r##"
+];
+
+const __env = $RT.invoke($T.empty_env);
+const __summary = $C.volatile_BANG_($RT.mapLit([
+  $RT.kw(null, "test"), 0,
+  $RT.kw(null, "pass"), 0,
+  $RT.kw(null, "fail"), 0,
+  $RT.kw(null, "error"), 0,
+  $RT.kw(null, "type"), $RT.kw(null, "summary")
+]));
+const __mergePlus = $C.partial($C.merge_with, $C._PLUS_);
+let __steps = $RT.vecLit([]);
+for (const nsSym of __testNsSyms) {
+  const accum = function() {
+    const curEnv = $RT.invoke($T.get_and_clear_env_BANG_);
+    const rc = $C.get(curEnv, $RT.kw(null, "report-counters"));
+    $C.vswap_BANG_(__summary, __mergePlus, rc);
+    return null;
+  };
+  __steps = $C.concat(__steps, __testNsBlock(__env, nsSym), $RT.vecLit([accum]));
+}
+const __finish = function() {
+  $RT.invoke($T.set_env_BANG_, __env);
+  const sumMap = $C.deref(__summary);
+  $RT.invoke($T.do_report, sumMap);
+  $RT.invoke($T.report, $C.assoc(sumMap, $RT.kw(null, "type"), $RT.kw(null, "end-run-tests")));
+  $RT.invoke($T.clear_env_BANG_);
+  return null;
+};
+$RT.invoke($T.run_block, $C.concat(__steps, $RT.vecLit([__finish])));
+"##)
+
+    out.to_str() ?? ""
+}
+
+test "resolve_build_plan selects :app default, single build, --build id, and reports missing builds" {
+    let multi_with_app = r##"
+    {:source-paths ["src"]
+     :dev-http {8080 #shadow/env ["DEV_ROOT" :default "public"]}
+     :builds
+     {:app {:target :npm-module :entries [demo.core demo.util]}
+      :test-node {:target :node-test :ns-regexp "demo\\..*-test$" :test-paths ["test"]}}}
+    "##
+    let p_default = resolve_build_plan(multi_with_app, "")?
+    assert p_default.build_id == "app"
+    assert p_default.target == "npm-module"
+    assert !p_default.is_test_target
+    assert p_default.entries.len() == 2
+    assert p_default.entries[0] == "demo.core"
+    assert p_default.entries[1] == "demo.util"
+
+    let p_test = resolve_build_plan(multi_with_app, ":test-node")?
+    assert p_test.build_id == "test-node"
+    assert p_test.target == "node-test"
+    assert p_test.is_test_target
+    assert p_test.ns_regexp == "demo\\..*-test$"
+    assert p_test.extra_paths.len() == 1
+    assert p_test.extra_paths[0] == "test"
+
+    let missing_err = try {
+        let _ = resolve_build_plan(multi_with_app, "nonexistent")?
+        ""
+    } catch {
+        ConfigError { message } => message
+    }
+    assert missing_err.contains("app") && missing_err.contains("test-node")
+
+    // Single build without :app selects that sole build automatically
+    let single_txt = "{:builds {:ci-tests {:target :node-test}}}"
+    let p_single = resolve_build_plan(single_txt, "")?
+    assert p_single.build_id == "ci-tests"
+    assert p_single.is_test_target
+    assert p_single.ns_regexp == "-test$"
+
+    // Multiple builds without :app requires --build
+    let ambig_txt = "{:builds {:frontend {:target :browser} :backend {:target :node-script}}}"
+    let ambig_err = try {
+        let _ = resolve_build_plan(ambig_txt, "")?
+        ""
+    } catch {
+        ConfigError { message } => message
+    }
+    assert ambig_err.contains("--build") && ambig_err.contains("frontend") && ambig_err.contains("backend")
+}
+
+test "resolve_build_plan extracts entries across node-script, node-library, browser/esm modules, excludes, and #shadow/env" {
+    let txt = """
+    {:nrepl {:port #shadow/env ["NREPL_PORT" 9000]}
+     :builds
+     {:cli
+      {:target :node-script
+       :main demo.cli/run-main
+       :output-to #shadow/env ["CLI_OUT" :default "dist/cli.js"]}
+
+      :lib
+      {:target :node-library
+       :output-to "dist/lib.js"
+       :exports {:alpha demo.alpha/run
+                 :default demo.core/default-fn}
+       :exports-var demo.api/exports-map}
+
+      :esm-bundle
+      {:target :esm
+       :modules {:shared {:preloads [demo.preload]
+                          :entries [demo.shared demo.skip]}
+                 :main {:init-fn demo.boot/start!
+                        :exports {default demo.esm/main-export
+                                  helper demo.esm/helper-fn}
+                        :depends-on #{:shared}}}
+       :chunks {:lazy demo.lazy/widget}
+       :exclude #{demo.skip}}
+
+      :karma-suite
+      {:target :karma
+       :namespaces [demo.a-test demo.b-test demo.skip-test]
+       :exclude [demo.skip-test]}}}
+    """
+    let cli = resolve_build_plan(txt, "cli")?
+    assert cli.target == "node-script"
+    assert cli.output_to == "dist/cli.js"
+    assert cli.main_fn == .Some(("demo.cli", "run-main"))
+    assert cli.entries.len() == 1 && cli.entries[0] == "demo.cli"
+
+    let lib = resolve_build_plan(txt, "lib")?
+    assert lib.target == "node-library"
+    assert lib.output_to == "dist/lib.js"
+    assert lib.exports.len() == 2
+    assert lib.exports[0].export_name == "alpha"
+    assert lib.exports[0].ns == "demo.alpha"
+    assert lib.exports[0].fn_name == "run"
+    assert lib.exports[1].export_name == "default"
+    assert lib.exports[1].ns == "demo.core"
+    assert lib.exports[1].fn_name == "default-fn"
+    assert lib.exports_var == .Some(("demo.api", "exports-map"))
+    assert lib.entries.contains("demo.alpha")
+    assert lib.entries.contains("demo.core")
+    assert lib.entries.contains("demo.api")
+
+    let esm = resolve_build_plan(txt, "esm-bundle")?
+    assert esm.target == "esm"
+    assert esm.entries.contains("demo.preload")
+    assert esm.entries.contains("demo.shared")
+    assert esm.entries.contains("demo.boot")
+    assert esm.entries.contains("demo.esm")
+    assert esm.entries.contains("demo.lazy")
+    assert !esm.entries.contains("demo.skip")
+    assert esm.excludes.contains("demo.skip")
+    assert esm.exports.len() == 2
+    assert esm.exports[0].export_name == "default"
+    assert esm.exports[0].ns == "demo.esm"
+    assert esm.exports[0].fn_name == "main-export"
+    assert esm.exports[1].export_name == "helper"
+
+    let karma = resolve_build_plan(txt, "karma-suite")?
+    assert karma.is_test_target
+    assert karma.ns_regexp == ""
+    let selected = select_test_namespaces(karma, ["demo.ignored-test"])
+    assert selected.len() == 2
+    assert selected[0] == "demo.a-test"
+    assert selected[1] == "demo.b-test"
+}
+
+test "match_ns_regexp and select_test_namespaces support unanchored re-find regex syntax" {
+    assert match_ns_regexp("-test$", "demo.core-test")
+    assert match_ns_regexp("-test$", "a-test")
+    assert !match_ns_regexp("-test$", "demo.core-test-helper")
+    assert !match_ns_regexp("-test$", "demo.core")
+
+    assert match_ns_regexp("demo.(.+)-test$", "demo.foo-test")
+    assert match_ns_regexp("demo.(.+)-test$", "sub.demo.bar-baz-test")
+    assert !match_ns_regexp("demo.(.+)-test$", "demo.-test")
+    assert !match_ns_regexp("demo.(.+)-test$", "other.foo-test")
+
+    assert match_ns_regexp("^(foo|bar)\\.baz-test$", "foo.baz-test")
+    assert match_ns_regexp("^(foo|bar)\\.baz-test$", "bar.baz-test")
+    assert !match_ns_regexp("^(foo|bar)\\.baz-test$", "prefix.foo.baz-test")
+    assert !match_ns_regexp("^(foo|bar)\\.baz-test$", "fooXbaz-test")
+    assert !match_ns_regexp("^(foo|bar)\\.baz-test$", "qux.baz-test")
+
+    assert match_ns_regexp("cljs.primitives-test", "cljs.primitives-test")
+    assert match_ns_regexp("cljs.primitives-test", "cljs.primitives-test-extra")
+    assert match_ns_regexp("^app\\.[a-z0-9_]+-[^x]-test$", "app.mod_1-y-test")
+    assert !match_ns_regexp("^app\\.[a-z0-9_]+-[^x]-test$", "app.mod_1-x-test")
+    assert match_ns_regexp("^t\\.v\\d+\\w*-test$", "t.v12_alpha-test")
+    assert !match_ns_regexp("^t\\.v\\d+\\w*-test$", "t.valpha-test")
+
+    let plan = resolve_build_plan(
+        "{:builds {:test {:target :node-test :ns-regexp \"^demo\\\\..*-test$\" :exclude #{demo.skip-test}}}}",
+        "test",
+    )?
+    let picked = select_test_namespaces(
+        plan,
+        ["demo.alpha-test", "demo.core", "demo.skip-test", "other.alpha-test", "demo.sub.beta-test"],
+    )
+    assert picked.len() == 2
+    assert picked[0] == "demo.alpha-test"
+    assert picked[1] == "demo.sub.beta-test"
+}
+
+test "emit_node_test_runner_js emits CommonJS runner with fail-closed exitCode, beforeExit guard, and async timeout wrapper" {
+    let js = emit_node_test_runner_js(".", ["demo.my-lib-test", "demo.async-test"])
+    assert js.contains("require(\"./cljs_rt.js\")")
+    assert js.contains("require(\"./cljs.test.js\")")
+    assert js.contains("require(\"./demo.my_lib_test.js\")")
+    assert js.contains("require(\"./demo.async_test.js\")")
+    assert js.contains("process.exitCode = 1;")
+    assert js.contains("let __testsFinished = false;")
+    assert js.contains("CLJS_TS_ASYNC_TIMEOUT_MS")
+    assert js.contains("process.on(\"beforeExit\"")
+    assert js.contains("Async test timed out after ")
+    assert js.contains("cljs.test/IAsyncTest")
+    assert js.contains("clearTimeout(")
+    assert js.contains("end-run-tests")
+    assert js.contains("__testsFinished = true;")
+    assert js.contains("process.exitCode = (fail > 0 || error > 0) ? 1 : 0;")
+    assert !js.contains("process.exit(")
+    assert js.contains("sym(null, \"demo.my-lib-test\")")
+    assert js.contains("sym(null, \"demo.async-test\")")
+    assert js.contains("run_block")
+}

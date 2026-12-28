@@ -5,6 +5,7 @@ pub struct ExpandCtx {
     decl: cljs_ts.ns_graph.NsDecl
     gensym_counter: u64
     diagnostics: Vec<cljs_ts.span.Diagnostic>
+    inlined_resources: Map<str, str>
 }
 
 pub fn ExpandCtx.new(ns: str, move decl: cljs_ts.ns_graph.NsDecl) -> ExpandCtx {
@@ -13,6 +14,25 @@ pub fn ExpandCtx.new(ns: str, move decl: cljs_ts.ns_graph.NsDecl) -> ExpandCtx {
         decl: move decl
         gensym_counter: 0
         diagnostics: []
+        inlined_resources: Map.new()
+    }
+}
+
+pub fn ExpandCtx.with_resources(
+    ns: str,
+    move decl: cljs_ts.ns_graph.NsDecl,
+    resources: Vec<(str, str)>,
+) -> ExpandCtx {
+    let m: Map<str, str> = Map.new()
+    for i in 0..resources.len() {
+        m.insert(resources[i].0.clone(), resources[i].1.clone())
+    }
+    ExpandCtx {
+        ns: ns.clone()
+        decl: move decl
+        gensym_counter: 0
+        diagnostics: []
+        inlined_resources: move m
     }
 }
 
@@ -43,14 +63,8 @@ pub fn resolve_head(ctx: ExpandCtx, pool: cljs_ts.edn.FormPool, head_id: u32) ->
             if ctx.decl.refers.lookup(name) is .Some(pair) {
                 return .Some((pair.0, pair.1))
             }
-            if ctx.ns == "taoensso.encore" || ctx.ns == "taoensso.truss" || ctx.ns == "taoensso.truss.impl" ||
-               ctx.ns == "cljs.reader" || ctx.ns == "borkdude.dynaload" || ctx.ns == "better-cond.core" ||
-               ctx.ns == "metabase.util" || ctx.ns == "metabase.util.malli" || ctx.ns == "metabase.util.malli.registry" ||
-               ctx.ns == "metabase.util.log" || ctx.ns == "metabase.util.i18n" || ctx.ns == "metabase.util.match" {
-                // Allow self-macro dispatch when the macro matches ctx.ns
-                if is_self_macro(ctx.ns, name) {
-                    return .Some((ctx.ns.clone(), name.clone()))
-                }
+            if is_self_macro(ctx.ns, name) {
+                return .Some((ctx.ns.clone(), name.clone()))
             }
             if !ctx.decl.excluded_core.contains(name) {
                 return .Some(("cljs.core", name.clone()))
@@ -62,6 +76,27 @@ pub fn resolve_head(ctx: ExpandCtx, pool: cljs_ts.edn.FormPool, head_id: u32) ->
 }
 
 priv fn is_self_macro(ns: str, name: str) -> bool {
+    if ns == "cljs.pprint" || ns == "clojure.pprint" {
+        return match name {
+            "with-pretty-writer" | "getf" | "setf" | "deftype" | "pprint-logical-block" |
+            "print-length-loop" | "defdirectives" | "formatter" | "formatter-out" |
+            "with-pprint-dispatch" | "pp" => true
+            _ => false
+        }
+    }
+    if ns == "cljs.test" || ns == "clojure.test" {
+        return match name {
+            "deftest" | "is" | "try-expr" | "are" | "testing" | "async" | "use-fixtures" |
+            "cljs-output-dir" | "test-all-vars-block" | "test-all-vars" | "test-ns-block" |
+            "test-ns" | "run-tests-block" | "run-tests" | "run-all-tests" | "run-test" => true
+            _ => false
+        }
+    }
+    if ns == "cljs.core.async" || ns == "clojure.core.async" {
+        return name == "go" || name == "go-loop" || name == "alt!"
+    }
+    if ns == "shadow.test.env" { return name == "get-test-data" }
+    if ns == "shadow.resource" { return name == "inline" }
     if ns == "taoensso.encore" || ns == "taoensso.truss" {
         return match name {
             "have" | "have!" | "have?" | "catching" | "defalias" | "def*" | "compile-if" |
@@ -136,7 +171,7 @@ priv fn is_sym(pool: cljs_ts.edn.FormPool, id: u32) -> bool {
 }
 
 priv fn mk_call(mut pool: cljs_ts.edn.FormPool, ns: str, name: str, move args: Vec<u32>, span: cljs_ts.span.Span) -> u32 {
-    let items: Vec<u32> = Vec.with_capacity<u32>(args.len() + 1)
+    let items: Vec<u32> = Vec.with_capacity(args.len() + 1)
     items.push(pool.sym(ns, name, span))
     for i in 0..args.len() {
         items.push(args[i])
@@ -257,18 +292,39 @@ pub fn strip_mu_args(
     (clean_vec, cat_vec)
 }
 
+priv fn record_macro_error(mut ctx: ExpandCtx, construct: str, message: str, span: cljs_ts.span.Span) {
+    ctx.diagnostics.push(cljs_ts.span.Diagnostic.new(
+        cljs_ts.span.Severity.Error,
+        cljs_ts.span.Phase.MacroExpand,
+        cljs_ts.span.DiagnosticDetail {
+            ns: ctx.ns.clone()
+            construct: construct.clone()
+            message: message.clone()
+            context: ""
+        },
+        span,
+    ))
+}
+
 /// Expands `(mu/defn name [:- Ret] [doc] [attr-map] arities...)` to `(def ^meta name (fn name ...))`
 /// preserving full `:schema`, `:arglists`, `:doc`, `:export`, `:private` metadata on the var symbol!
 priv fn expand_mu_defn(
+    mut ctx: ExpandCtx,
     mut pool: cljs_ts.edn.FormPool,
     items: Vec<u32>,
     is_private: bool,
     span: cljs_ts.span.Span,
 ) -> u32 {
+    let cname = if is_private { "defn-" } else { "defn" }
     if items.len() < 3 {
+        record_macro_error(mut ctx, cname, "Invalid defn syntax: missing parameter vector or arity list", span)
         return mk_nil(mut pool, span)
     }
     let name_id = items[1]
+    if !is_sym(pool, name_id) {
+        record_macro_error(mut ctx, cname, "First argument to defn must be a symbol", span)
+        return mk_nil(mut pool, span)
+    }
     let pos: u64 = 2
     let ret_schema: u32 = cljs_ts.edn.NO_FORM
     if pos + 1 < items.len() && pool.is_kw(items[pos], "", "-") {
@@ -284,6 +340,10 @@ priv fn expand_mu_defn(
     if pos < items.len() && is_map(pool, items[pos]) {
         attr_map_id = items[pos]
         pos += 1
+    }
+    if pos >= items.len() {
+        record_macro_error(mut ctx, cname, "Parameter declaration missing in defn", span)
+        return mk_nil(mut pool, span)
     }
     if ret_schema == cljs_ts.edn.NO_FORM {
         ret_schema = pool.kw("", "any", span)
@@ -306,15 +366,22 @@ priv fn expand_mu_defn(
         fn_arities.push(pool.list(move arity_items, span))
     } else {
         for k in pos..items.len() {
-            if is_map(pool, items[k]) && k + 1 == items.len() {
+            if is_map(pool, items[k]) && k + 1 == items.len() && fn_arities.len() > 0 {
                 // trailing attr-map
                 if attr_map_id == cljs_ts.edn.NO_FORM {
                     attr_map_id = items[k]
                 }
                 continue
             }
+            if !is_list(pool, items[k]) {
+                record_macro_error(mut ctx, cname, "Parameter declaration in defn must be a vector or ([params] body...) arity list", span)
+                return mk_nil(mut pool, span)
+            }
             let aitems = list_items(pool, items[k])
-            if aitems.len() == 0 { continue }
+            if aitems.len() == 0 || !is_vec(pool, aitems[0]) {
+                record_macro_error(mut ctx, cname, "Parameter declaration in defn arity must start with a vector", span)
+                return mk_nil(mut pool, span)
+            }
             let (clean_args, cat_schema) = strip_mu_args(mut pool, aitems[0], span)
             arglist_vecs.push(clean_args)
             let arrow = pool.kw("", "=>", span)
@@ -325,6 +392,10 @@ priv fn expand_mu_defn(
                 new_arity.push(aitems[j])
             }
             fn_arities.push(pool.list(move new_arity, span))
+        }
+        if fn_arities.len() == 0 {
+            record_macro_error(mut ctx, cname, "Parameter declaration missing in defn", span)
+            return mk_nil(mut pool, span)
         }
     }
 
@@ -373,15 +444,22 @@ priv fn expand_mu_defn(
 
 /// Expands standard `(defn name [doc] [attr-map] arities...)` to `(def ^meta name (fn name ...))`.
 priv fn expand_defn(
+    mut ctx: ExpandCtx,
     mut pool: cljs_ts.edn.FormPool,
     items: Vec<u32>,
     is_private: bool,
     span: cljs_ts.span.Span,
 ) -> u32 {
+    let cname = if is_private { "defn-" } else { "defn" }
     if items.len() < 3 {
+        record_macro_error(mut ctx, cname, "Invalid defn syntax: missing parameter vector or arity list", span)
         return mk_nil(mut pool, span)
     }
     let name_id = items[1]
+    if !is_sym(pool, name_id) {
+        record_macro_error(mut ctx, cname, "First argument to defn must be a symbol", span)
+        return mk_nil(mut pool, span)
+    }
     let pos: u64 = 2
     let doc_id: u32 = cljs_ts.edn.NO_FORM
     if pos < items.len() && is_str(pool, items[pos]) {
@@ -392,6 +470,10 @@ priv fn expand_defn(
     if pos < items.len() && is_map(pool, items[pos]) {
         attr_map_id = items[pos]
         pos += 1
+    }
+    if pos >= items.len() {
+        record_macro_error(mut ctx, cname, "Parameter declaration missing in defn", span)
+        return mk_nil(mut pool, span)
     }
 
     let meta_entries: Vec<u32> = []
@@ -414,17 +496,27 @@ priv fn expand_defn(
         }
     } else {
         for k in pos..items.len() {
-            if is_map(pool, items[k]) && k + 1 == items.len() {
+            if is_map(pool, items[k]) && k + 1 == items.len() && arglist_vecs.len() > 0 {
                 if attr_map_id == cljs_ts.edn.NO_FORM {
                     attr_map_id = items[k]
                 }
                 continue
             }
-            let aitems = list_items(pool, items[k])
-            if aitems.len() > 0 {
-                arglist_vecs.push(aitems[0])
+            if !is_list(pool, items[k]) {
+                record_macro_error(mut ctx, cname, "Parameter declaration in defn must be a vector or ([params] body...) arity list", span)
+                return mk_nil(mut pool, span)
             }
+            let aitems = list_items(pool, items[k])
+            if aitems.len() == 0 || !is_vec(pool, aitems[0]) {
+                record_macro_error(mut ctx, cname, "Parameter declaration in defn arity must start with a vector", span)
+                return mk_nil(mut pool, span)
+            }
+            arglist_vecs.push(aitems[0])
             fn_items.push(items[k])
+        }
+        if arglist_vecs.len() == 0 {
+            record_macro_error(mut ctx, cname, "Parameter declaration missing in defn", span)
+            return mk_nil(mut pool, span)
         }
     }
     meta_entries.push(pool.kw("", "arglists", span))
@@ -450,7 +542,7 @@ priv fn expand_thread(mut pool: cljs_ts.edn.FormPool, items: Vec<u32>, thread_la
         let f = items[i]
         if is_list(pool, f) {
             let fitems = list_items(pool, f)
-            let next: Vec<u32> = Vec.with_capacity<u32>(fitems.len() + 1)
+            let next: Vec<u32> = Vec.with_capacity(fitems.len() + 1)
             if fitems.len() == 0 {
                 next.push(acc)
             } else if thread_last {
@@ -776,7 +868,7 @@ priv fn expand_dotdot(mut pool: cljs_ts.edn.FormPool, items: Vec<u32>, span: clj
 }
 
 /// Expands `(metabase.lib.common/defop op-name [arg1 ...] ...)`.
-priv fn expand_defop(mut pool: cljs_ts.edn.FormPool, items: Vec<u32>, span: cljs_ts.span.Span) -> u32 {
+priv fn expand_defop(mut ctx: ExpandCtx, mut pool: cljs_ts.edn.FormPool, items: Vec<u32>, span: cljs_ts.span.Span) -> u32 {
     if items.len() < 3 { return mk_nil(mut pool, span) }
     let op_sym = items[1]
     let op_name = pool.sym_full_name(op_sym) ?? "op"
@@ -825,7 +917,7 @@ priv fn expand_defop(mut pool: cljs_ts.edn.FormPool, items: Vec<u32>, span: cljs
         out.push(pool.list([tvec, body], span))
     }
     let mu_form = pool.list(move out, span)
-    expand_mu_defn(mut pool, list_items(pool, mu_form), false, span)
+    expand_mu_defn(mut ctx, mut pool, list_items(pool, mu_form), false, span)
 }
 
 /// Expands `(defclause name arg1 schema1 ...)` and `(defclause* name schema)`.
@@ -879,7 +971,7 @@ priv fn expand_one_of(mut pool: cljs_ts.edn.FormPool, items: Vec<u32>, span: clj
 }
 
 /// Expands `(camel-snake-kebab.internals.macros/defconversion label first-fn rest-fn sep)`.
-priv fn expand_defconversion(mut pool: cljs_ts.edn.FormPool, items: Vec<u32>, span: cljs_ts.span.Span) -> u32 {
+priv fn expand_defconversion(mut ctx: ExpandCtx, mut pool: cljs_ts.edn.FormPool, items: Vec<u32>, span: cljs_ts.span.Span) -> u32 {
     if items.len() < 5 { return mk_nil(mut pool, span) }
     let label = pool.str_val(items[1]) ?? "case"
     let first_fn = items[2]
@@ -904,7 +996,7 @@ priv fn expand_defconversion(mut pool: cljs_ts.edn.FormPool, items: Vec<u32>, sp
     let alter_call = mk_call(mut pool, "camel-snake-kebab.internals.alter-name", "alter-name", [s_sym, inner_fn], span)
     let av0 = pool.vec([s_sym, amp_sym, rest_sym], span)
     let d0 = mk_call(mut pool, "", "defn", [base_name, av0, alter_call], span)
-    forms.push(expand_defn(mut pool, list_items(pool, d0), false, span))
+    forms.push(expand_defn(mut ctx, mut pool, list_items(pool, d0), false, span))
 
     // 2. string / symbol / keyword converters
     let sep_str = pool.str_val(sep) ?? "-"
@@ -930,7 +1022,7 @@ priv fn expand_defconversion(mut pool: cljs_ts.edn.FormPool, items: Vec<u32>, sp
         let wrapped = mk_call(mut pool, "cljs.core", conv_fns[i], [ccall], span)
         let avi = pool.vec([s_sym, amp_sym, rest_sym], span)
         let di = mk_call(mut pool, "", "defn", [fn_sym, avi, wrapped], span)
-        forms.push(expand_defn(mut pool, list_items(pool, di), false, span))
+        forms.push(expand_defn(mut ctx, mut pool, list_items(pool, di), false, span))
     }
     mk_do(mut pool, move forms, span)
 }
@@ -1158,7 +1250,7 @@ priv fn rewrite_match_recur(mut pool: cljs_ts.edn.FormPool, id: u32, parents_sym
                 let arg1 = rewrite_match_recur(mut pool, litems[1], parents_sym, span)
                 return pool.list([litems[0], arg1, parents_sym], span)
             }
-            let out: Vec<u32> = Vec.with_capacity<u32>(litems.len())
+            let out: Vec<u32> = Vec.with_capacity(litems.len())
             for i in 0..litems.len() {
                 out.push(rewrite_match_recur(mut pool, litems[i], parents_sym, span))
             }
@@ -1166,7 +1258,7 @@ priv fn rewrite_match_recur(mut pool: cljs_ts.edn.FormPool, id: u32, parents_sym
         }
         .Vector { items } => {
             let vitems = items.clone()
-            let out: Vec<u32> = Vec.with_capacity<u32>(vitems.len())
+            let out: Vec<u32> = Vec.with_capacity(vitems.len())
             for i in 0..vitems.len() {
                 out.push(rewrite_match_recur(mut pool, vitems[i], parents_sym, span))
             }
@@ -1174,7 +1266,7 @@ priv fn rewrite_match_recur(mut pool: cljs_ts.edn.FormPool, id: u32, parents_sym
         }
         .Map { entries } => {
             let mentries = entries.clone()
-            let out: Vec<u32> = Vec.with_capacity<u32>(mentries.len())
+            let out: Vec<u32> = Vec.with_capacity(mentries.len())
             for i in 0..mentries.len() {
                 out.push(rewrite_match_recur(mut pool, mentries[i], parents_sym, span))
             }
@@ -1339,7 +1431,7 @@ priv fn expand_match_macro(
     let rec_sym = pool.sym("", "&recur", span)
     let uses_parents = false
     let uses_recur = false
-    let clauses: Vec<u32> = Vec.with_capacity<u32>(raw_clauses.len())
+    let clauses: Vec<u32> = Vec.with_capacity(raw_clauses.len())
     for i in 0..raw_clauses.len() {
         let c = raw_clauses[i]
         if form_contains_sym(pool, c, "&parents") { uses_parents = true }
@@ -1612,8 +1704,8 @@ pub fn macroexpand_1(
     // 1. Core CLJS macros
     if rns == "cljs.core" || rns == "clojure.core" {
         match rname {
-            "defn" => return (expand_defn(mut pool, items, false, span), true)
-            "defn-" => return (expand_defn(mut pool, items, true, span), true)
+            "defn" => return (expand_defn(mut ctx, mut pool, items, false, span), true)
+            "defn-" => return (expand_defn(mut ctx, mut pool, items, true, span), true)
             "defonce" => {
                 if items.len() >= 3 {
                     let sym_id = items[1]
@@ -1768,8 +1860,8 @@ pub fn macroexpand_1(
     // 2. Malli & application macro shims
     if rns == "malli.experimental" || rns.ends_with(".malli") {
         match rname {
-            "defn" => return (expand_mu_defn(mut pool, items, false, span), true)
-            "defn-" => return (expand_mu_defn(mut pool, items, true, span), true)
+            "defn" => return (expand_mu_defn(mut ctx, mut pool, items, false, span), true)
+            "defn-" => return (expand_mu_defn(mut ctx, mut pool, items, true, span), true)
             "fn" => {
                 // Strip :- schema annotations from anonymous mu/fn
                 let pos: u64 = 1
@@ -1832,7 +1924,7 @@ pub fn macroexpand_1(
     }
 
     if rns == "metabase.lib.common" && rname == "defop" {
-        return (expand_defop(mut pool, items, span), true)
+        return (expand_defop(mut ctx, mut pool, items, span), true)
     }
 
     if rns == "metabase.lib.convert" && rname == "with-aggregation-list" && items.len() >= 2 {
@@ -2023,7 +2115,7 @@ pub fn macroexpand_1(
     }
 
     if rns == "camel-snake-kebab.internals.macros" && rname == "defconversion" {
-        return (expand_defconversion(mut pool, items, span), true)
+        return (expand_defconversion(mut ctx, mut pool, items, span), true)
     }
 
     if rns == "malli.impl.util" && rname == "predicate-schemas*" && items.len() >= 2 {
@@ -2214,7 +2306,1521 @@ pub fn macroexpand_1(
         }
     }
 
+    // 3. cljs.pprint / clojure.pprint macros
+    if rns == "cljs.pprint" || rns == "clojure.pprint" {
+        if expand_pprint_macro(mut ctx, mut pool, rname, items, span) is .Some(out) {
+            return (out, true)
+        }
+    }
+
+    // 4. cljs.core.async / clojure.core.async / ioc-macros
+    if rns == "cljs.core.async" || rns == "clojure.core.async" || rns == "cljs.core.async.macros" {
+        if expand_core_async_macro(mut ctx, mut pool, rname, items, span) is .Some(out) {
+            return (out, true)
+        }
+    }
+    if rns == "cljs.core.async.impl.ioc-macros" && rname == "aset-all!" {
+        return (expand_ioc_aset_all(mut ctx, mut pool, items, span), true)
+    }
+
+    // 5. clojure.template / cljs.test / clojure.test / shadow.test.env
+    if (rns == "clojure.template" || rns == "cljs.template") && rname == "do-template" {
+        return (expand_do_template(mut ctx, mut pool, items, "do-template", span), true)
+    }
+    if rns == "cljs.test" || rns == "clojure.test" || rns == "cljs.test$$macros" {
+        if expand_cljs_test_macro(mut ctx, mut pool, rname, items, span) is .Some(out) {
+            return (out, true)
+        }
+    }
+    if rns == "shadow.test.env" && rname == "get-test-data" {
+        return (mk_call(mut pool, "cljs.core", "_shadow_test_data", [], span), true)
+    }
+    if rns == "shadow.resource" && rname == "inline" {
+        if items.len() < 2 {
+            record_macro_error(mut ctx, "shadow.resource/inline", "shadow.resource/inline requires a string path literal", span)
+            return (pool.add(cljs_ts.edn.FormKind.Str { val: "" }, span), true)
+        }
+        let .Some(rel_p) = pool.str_val(items[1]) else {
+            record_macro_error(mut ctx, "shadow.resource/inline", "shadow.resource/inline argument must be a string literal", span)
+            return (pool.add(cljs_ts.edn.FormKind.Str { val: "" }, span), true)
+        }
+        if ctx.inlined_resources.lookup(rel_p) is .Some(content) {
+            return (pool.add(cljs_ts.edn.FormKind.Str { val: content }, span), true)
+        }
+        record_macro_error(mut ctx, "shadow.resource/inline", "inlined resource not found: $rel_p", span)
+        return (pool.add(cljs_ts.edn.FormKind.Str { val: "" }, span), true)
+    }
+
     (form_id, false)
+}
+
+priv fn pll_rewrite_form(
+    mut ctx: ExpandCtx,
+    mut pool: cljs_ts.edn.FormPool,
+    form_id: u32,
+    cnt_sym: u32,
+    span: cljs_ts.span.Span,
+) -> u32 {
+    let idx = form_id.to_u64()
+    if idx >= pool.nodes.len() { return form_id }
+    match pool.nodes[idx].kind {
+        .List { .. } => {
+            let exp_id = macroexpand(mut ctx, mut pool, form_id)
+            if !is_list(pool, exp_id) {
+                return pll_rewrite_nonlist(mut ctx, mut pool, exp_id, cnt_sym, span)
+            }
+            let li = list_items(pool, exp_id)
+            if li.len() == 0 { return exp_id }
+            let lspan = pool.span_of(exp_id)
+            let h = pool.sym_full_name(li[0]) ?? ""
+            if h == "loop*" || h == "loop" || h == "fn*" || h == "fn" ||
+               h == "letfn" || h == "letfn*" || h == "reify" ||
+               h == "deftype" || h == "defrecord" || h == "extend-type" ||
+               h == "extend-protocol" || h == "quote" || h == "syntax-quote" {
+                return exp_id
+            }
+            if h == "recur" {
+                let inc_cnt = mk_call(mut pool, "cljs.core", "inc", [cnt_sym], lspan)
+                let ritems: Vec<u32> = Vec.with_capacity(li.len() + 1)
+                ritems.push(pool.sym("", "recur", lspan))
+                ritems.push(inc_cnt)
+                for i in 1..li.len() {
+                    ritems.push(pll_rewrite_form(mut ctx, mut pool, li[i], cnt_sym, span))
+                }
+                return pool.list(move ritems, lspan)
+            }
+            if (h == "let*" || h == "let" || h == "binding" || h == "with-redefs" ||
+                h == "cljs.core/binding" || h == "cljs.core/with-redefs") && li.len() >= 2 {
+                let bitems = vec_items(pool, li[1])
+                let nb: Vec<u32> = Vec.with_capacity(bitems.len())
+                let bi: u64 = 0
+                while bi < bitems.len() {
+                    nb.push(bitems[bi])
+                    if bi + 1 < bitems.len() {
+                        nb.push(pll_rewrite_form(mut ctx, mut pool, bitems[bi + 1], cnt_sym, span))
+                    }
+                    bi += 2
+                }
+                let out: Vec<u32> = Vec.with_capacity(li.len())
+                out.push(li[0])
+                out.push(pool.vec(move nb, pool.span_of(li[1])))
+                for i in 2..li.len() {
+                    out.push(pll_rewrite_form(mut ctx, mut pool, li[i], cnt_sym, span))
+                }
+                return pool.list(move out, lspan)
+            }
+            if h == "try" {
+                let out: Vec<u32> = Vec.with_capacity(li.len())
+                out.push(li[0])
+                for i in 1..li.len() {
+                    let sub = list_items(pool, li[i])
+                    if sub.len() >= 3 && pool.is_sym(sub[0], "catch") {
+                        let cs: Vec<u32> = Vec.with_capacity(sub.len())
+                        cs.push(sub[0])
+                        cs.push(sub[1])
+                        cs.push(sub[2])
+                        for j in 3..sub.len() {
+                            cs.push(pll_rewrite_form(mut ctx, mut pool, sub[j], cnt_sym, span))
+                        }
+                        out.push(pool.list(move cs, pool.span_of(li[i])))
+                    } else if sub.len() >= 1 && pool.is_sym(sub[0], "finally") {
+                        let fs: Vec<u32> = Vec.with_capacity(sub.len())
+                        fs.push(sub[0])
+                        for j in 1..sub.len() {
+                            fs.push(pll_rewrite_form(mut ctx, mut pool, sub[j], cnt_sym, span))
+                        }
+                        out.push(pool.list(move fs, pool.span_of(li[i])))
+                    } else {
+                        out.push(pll_rewrite_form(mut ctx, mut pool, li[i], cnt_sym, span))
+                    }
+                }
+                return pool.list(move out, lspan)
+            }
+            let out: Vec<u32> = Vec.with_capacity(li.len())
+            out.push(li[0])
+            for i in 1..li.len() {
+                out.push(pll_rewrite_form(mut ctx, mut pool, li[i], cnt_sym, span))
+            }
+            pool.list(move out, lspan)
+        }
+        _ => pll_rewrite_nonlist(mut ctx, mut pool, form_id, cnt_sym, span)
+    }
+}
+
+priv fn pll_rewrite_nonlist(
+    mut ctx: ExpandCtx,
+    mut pool: cljs_ts.edn.FormPool,
+    form_id: u32,
+    cnt_sym: u32,
+    span: cljs_ts.span.Span,
+) -> u32 {
+    let idx = form_id.to_u64()
+    if idx >= pool.nodes.len() { return form_id }
+    let fspan = pool.span_of(form_id)
+    match pool.nodes[idx].kind {
+        .Vector { items } => {
+            let xs = items.clone()
+            let out: Vec<u32> = Vec.with_capacity(xs.len())
+            for i in 0..xs.len() {
+                out.push(pll_rewrite_form(mut ctx, mut pool, xs[i], cnt_sym, span))
+            }
+            pool.vec(move out, fspan)
+        }
+        .Map { entries } => {
+            let xs = entries.clone()
+            let out: Vec<u32> = Vec.with_capacity(xs.len())
+            for i in 0..xs.len() {
+                out.push(pll_rewrite_form(mut ctx, mut pool, xs[i], cnt_sym, span))
+            }
+            pool.map(move out, fspan)
+        }
+        .Set { items } => {
+            let xs = items.clone()
+            let out: Vec<u32> = Vec.with_capacity(xs.len())
+            for i in 0..xs.len() {
+                out.push(pll_rewrite_form(mut ctx, mut pool, xs[i], cnt_sym, span))
+            }
+            pool.add(cljs_ts.edn.FormKind.Set { items: move out }, fspan)
+        }
+        _ => form_id
+    }
+}
+
+priv fn expand_pprint_macro(
+    mut ctx: ExpandCtx,
+    mut pool: cljs_ts.edn.FormPool,
+    rname: str,
+    items: Vec<u32>,
+    span: cljs_ts.span.Span,
+) -> Option<u32> {
+    match rname {
+        "with-pretty-writer" => {
+            if items.len() < 2 { return .Some(mk_nil(mut pool, span)) }
+            let bw = ctx.gensym(mut pool, "base_writer", span)
+            let nw = ctx.gensym(mut pool, "new_writer", span)
+            let is_pw = mk_call(mut pool, "cljs.pprint", "pretty-writer?", [bw], span)
+            let not_pw = mk_call(mut pool, "cljs.core", "not", [is_pw], span)
+            let rm = pool.sym("cljs.pprint", "*print-right-margin*", span)
+            let mw = pool.sym("cljs.pprint", "*print-miser-width*", span)
+            let mk_pw = mk_call(mut pool, "cljs.pprint", "make-pretty-writer", [bw, rm, mw], span)
+            let out_val = mk_if(mut pool, nw, mk_pw, bw, span)
+            let out_sym = pool.sym("cljs.core", "*out*", span)
+            let bvec = pool.vec([out_sym, out_val], span)
+            let body_items = slice_u32(items, 2)
+            let flush_call = mk_call(mut pool, "cljs.pprint", "-ppflush", [out_sym], span)
+            let bind_args: Vec<u32> = Vec.with_capacity(body_items.len() + 2)
+            bind_args.push(bvec)
+            for i in 0..body_items.len() { bind_args.push(body_items[i]) }
+            bind_args.push(flush_call)
+            let bind_form = mk_call(mut pool, "", "binding", move bind_args, span)
+            let lvec = pool.vec([bw, items[1], nw, not_pw], span)
+            .Some(mk_call(mut pool, "", "let*", [lvec, bind_form], span))
+        }
+        "getf" => {
+            if items.len() < 2 { return .Some(mk_nil(mut pool, span)) }
+            let th = pool.sym("", "this", span)
+            let d1 = mk_call(mut pool, "cljs.core", "deref", [th], span)
+            let d2 = mk_call(mut pool, "cljs.core", "deref", [d1], span)
+            .Some(pool.list([items[1], d2], span))
+        }
+        "setf" => {
+            if items.len() < 3 { return .Some(mk_nil(mut pool, span)) }
+            let th = pool.sym("", "this", span)
+            let d1 = mk_call(mut pool, "cljs.core", "deref", [th], span)
+            let assoc_s = pool.sym("cljs.core", "assoc", span)
+            .Some(mk_call(mut pool, "cljs.core", "swap!", [d1, assoc_s, items[1], items[2]], span))
+        }
+        "deftype" => {
+            if items.len() < 2 { return .Some(mk_nil(mut pool, span)) }
+            let tname_full = pool.sym_full_name(items[1]) ?? "Type"
+            let tsegs = tname_full.split("/")
+            let tname = tsegs[tsegs.len() - 1].clone()
+            let tsym = pool.sym("", tname, span)
+            let rec_fields: Vec<u32> = Vec.with_capacity(items.len())
+            rec_fields.push(pool.sym("", "type-tag", span))
+            let fn_params: Vec<u32> = Vec.with_capacity(items.len() - 2)
+            for i in 2..items.len() {
+                let raw = pool.sym_full_name(items[i]) ?? (pool.kw_full_name(items[i]) ?? "f")
+                let fsegs = raw.split("/")
+                let fname = fsegs[fsegs.len() - 1].clone()
+                rec_fields.push(pool.sym("", fname, span))
+                fn_params.push(pool.sym("", fname, span))
+            }
+            let rvec = pool.vec(move rec_fields, span)
+            let defrec = mk_call(mut pool, "", "defrecord", [tsym, rvec], span)
+
+            let ctor_args: Vec<u32> = Vec.with_capacity(fn_params.len() + 2)
+            ctor_args.push(pool.sym("", "${tname}.", span))
+            ctor_args.push(pool.kw("", tname, span))
+            for i in 0..fn_params.len() { ctor_args.push(fn_params[i]) }
+            let ctor_call = pool.list(move ctor_args, span)
+            let pvec = pool.vec(move fn_params, span)
+            let make_sym = pool.sym("", "make-$tname", span)
+            let make_fn = mk_call(mut pool, "", "fn*", [make_sym, pvec, ctor_call], span)
+            let make_def = mk_call(mut pool, "", "def", [make_sym, make_fn], span)
+
+            let x_sym = ctx.gensym(mut pool, "x", span)
+            let tag_kw = pool.kw("", "type-tag", span)
+            let get_tag = pool.list([tag_kw, x_sym], span)
+            let tkw = pool.kw("", tname, span)
+            let eq_call = mk_call(mut pool, "cljs.core", "=", [get_tag, tkw], span)
+            let pred_sym = pool.sym("", "${tname}?", span)
+            let pred_pvec = pool.vec([x_sym], span)
+            let pred_fn = mk_call(mut pool, "", "fn*", [pred_sym, pred_pvec, eq_call], span)
+            let pred_def = mk_call(mut pool, "", "def", [pred_sym, pred_fn], span)
+
+            .Some(mk_do(mut pool, [defrec, make_def, pred_def], span))
+        }
+        "pprint-logical-block" => {
+            let prefix_id = mk_nil(mut pool, span)
+            let per_line_id = mk_nil(mut pool, span)
+            let suffix_id = mk_nil(mut pool, span)
+            let pos: u64 = 1
+            while pos + 1 < items.len() {
+                if pool.is_kw(items[pos], "", "prefix") {
+                    prefix_id = items[pos + 1]
+                    pos += 2
+                } else if pool.is_kw(items[pos], "", "per-line-prefix") {
+                    per_line_id = items[pos + 1]
+                    pos += 2
+                } else if pool.is_kw(items[pos], "", "suffix") {
+                    suffix_id = items[pos + 1]
+                    pos += 2
+                } else {
+                    break
+                }
+            }
+            let out_sym = pool.sym("cljs.core", "*out*", span)
+            let lvl_ex = mk_call(mut pool, "cljs.pprint", "level-exceeded", [], span)
+            let hash_s = pool.add(cljs_ts.edn.FormKind.Str { val: "#" }, span)
+            let wr_hash = mk_call(mut pool, "cljs.core", "-write", [out_sym, hash_s], span)
+
+            let cur_lvl = pool.sym("cljs.pprint", "*current-level*", span)
+            let inc_lvl = mk_call(mut pool, "cljs.core", "inc", [cur_lvl], span)
+            let cur_len = pool.sym("cljs.pprint", "*current-length*", span)
+            let zero_id = pool.add(cljs_ts.edn.FormKind.Int { raw: "0" }, span)
+            let bvec = pool.vec([cur_lvl, inc_lvl, cur_len, zero_id], span)
+
+            let start_b = mk_call(mut pool, "cljs.pprint", "start-block", [out_sym, prefix_id, per_line_id, suffix_id], span)
+            let end_b = mk_call(mut pool, "cljs.pprint", "end-block", [out_sym], span)
+            let bind_items: Vec<u32> = Vec.with_capacity((items.len() - pos) + 3)
+            bind_items.push(bvec)
+            bind_items.push(start_b)
+            for i in pos..items.len() { bind_items.push(items[i]) }
+            bind_items.push(end_b)
+            let bind_e = mk_call(mut pool, "", "binding", move bind_items, span)
+            let if_e = mk_if(mut pool, lvl_ex, wr_hash, bind_e, span)
+            let nv = mk_nil(mut pool, span)
+            .Some(mk_do(mut pool, [if_e, nv], span))
+        }
+        "print-length-loop" => {
+            if items.len() < 2 { return .Some(mk_nil(mut pool, span)) }
+            let cnt = ctx.gensym(mut pool, "length_count", span)
+            let zero_id = pool.add(cljs_ts.edn.FormKind.Int { raw: "0" }, span)
+            let orig_b = vec_items(pool, items[1])
+            let lb: Vec<u32> = Vec.with_capacity(orig_b.len() + 2)
+            lb.push(cnt)
+            lb.push(zero_id)
+            for i in 0..orig_b.len() { lb.push(orig_b[i]) }
+            let lb_vec = pool.vec(move lb, span)
+
+            let rewritten: Vec<u32> = Vec.with_capacity(items.len() - 2)
+            for i in 2..items.len() {
+                rewritten.push(pll_rewrite_form(mut ctx, mut pool, items[i], cnt, span))
+            }
+            let body_do = mk_do(mut pool, move rewritten, span)
+
+            let pl_sym = pool.sym("cljs.core", "*print-length*", span)
+            let not_pl = mk_call(mut pool, "cljs.core", "not", [pl_sym], span)
+            let lt_pl = mk_call(mut pool, "cljs.core", "<", [cnt, pl_sym], span)
+            let cond_e = expand_or(mut ctx, mut pool, [not_pl, lt_pl], span)
+
+            let out_sym = pool.sym("cljs.core", "*out*", span)
+            let dots = pool.add(cljs_ts.edn.FormKind.Str { val: "..." }, span)
+            let wr_dots = mk_call(mut pool, "cljs.core", "-write", [out_sym, dots], span)
+            let loop_body = mk_if(mut pool, cond_e, body_do, wr_dots, span)
+            .Some(mk_call(mut pool, "", "loop*", [lb_vec, loop_body], span))
+        }
+        "defdirectives" => {
+            let hm_args: Vec<u32> = []
+            for i in 1..items.len() {
+                let el = vec_items(pool, items[i])
+                if el.len() < 4 { continue }
+                let ch_id = el[0]
+                let p_items = vec_items(pool, el[1])
+                let p_call = mk_call(mut pool, "cljs.core", "array-map", move p_items, span)
+                let flags_id = el[2]
+                let bracket_id = el[3]
+                let p_sym = pool.sym("", "params", span)
+                let off_sym = pool.sym("", "offset", span)
+                let g_pvec = pool.vec([p_sym, off_sym], span)
+                let g_fn_items: Vec<u32> = Vec.with_capacity((el.len() - 4) + 2)
+                g_fn_items.push(pool.sym("", "fn*", span))
+                g_fn_items.push(g_pvec)
+                for j in 4..el.len() { g_fn_items.push(el[j]) }
+                let g_fn = pool.list(move g_fn_items, span)
+
+                let k_dir = pool.kw("", "directive", span)
+                let k_par = pool.kw("", "params", span)
+                let k_flg = pool.kw("", "flags", span)
+                let k_brk = pool.kw("", "bracket-info", span)
+                let k_gen = pool.kw("", "generator-fn", span)
+                let entry_map = pool.map([
+                    k_dir, ch_id,
+                    k_par, p_call,
+                    k_flg, flags_id,
+                    k_brk, bracket_id,
+                    k_gen, g_fn,
+                ], span)
+                hm_args.push(ch_id)
+                hm_args.push(entry_map)
+            }
+            let hm_call = mk_call(mut pool, "cljs.core", "hash-map", move hm_args, span)
+            let dt_sym = pool.sym("", "directive-table", span)
+            let pk = pool.kw("", "private", span)
+            let pt = pool.add(cljs_ts.edn.FormKind.Bool { val: true }, span)
+            let pmeta = pool.map([pk, pt], span)
+            pool.attach_meta(dt_sym, pmeta, span)
+            .Some(mk_call(mut pool, "", "def", [dt_sym, hm_call], span))
+        }
+        "formatter" => {
+            if items.len() < 2 { return .Some(mk_nil(mut pool, span)) }
+            let fin = ctx.gensym(mut pool, "format_in", span)
+            let cf = ctx.gensym(mut pool, "cf", span)
+            let strm = ctx.gensym(mut pool, "stream", span)
+            let args_s = ctx.gensym(mut pool, "args", span)
+            let nav = ctx.gensym(mut pool, "navigator", span)
+            let is_s = mk_call(mut pool, "cljs.core", "string?", [fin], span)
+            let cc_call = mk_call(mut pool, "cljs.pprint", "cached-compile", [fin], span)
+            let cf_init = mk_if(mut pool, is_s, cc_call, fin, span)
+            let nav_init = mk_call(mut pool, "cljs.pprint", "init-navigator", [args_s], span)
+            let exec_call = mk_call(mut pool, "cljs.pprint", "execute-format", [strm, cf, nav], span)
+            let inner_let = mk_let1(mut pool, nav, nav_init, exec_call, span)
+            let amp = pool.sym("", "&", span)
+            let pvec = pool.vec([strm, amp, args_s], span)
+            let fn_e = mk_call(mut pool, "", "fn*", [pvec, inner_let], span)
+            let lvec = pool.vec([fin, items[1], cf, cf_init], span)
+            .Some(mk_call(mut pool, "", "let*", [lvec, fn_e], span))
+        }
+        "formatter-out" => {
+            if items.len() < 2 { return .Some(mk_nil(mut pool, span)) }
+            let fin = ctx.gensym(mut pool, "format_in", span)
+            let cf = ctx.gensym(mut pool, "cf", span)
+            let args_s = ctx.gensym(mut pool, "args", span)
+            let nav = ctx.gensym(mut pool, "navigator", span)
+            let is_s = mk_call(mut pool, "cljs.core", "string?", [fin], span)
+            let cc_call = mk_call(mut pool, "cljs.pprint", "cached-compile", [fin], span)
+            let cf_init = mk_if(mut pool, is_s, cc_call, fin, span)
+            let nav_init = mk_call(mut pool, "cljs.pprint", "init-navigator", [args_s], span)
+            let exec_call = mk_call(mut pool, "cljs.pprint", "execute-format", [cf, nav], span)
+            let inner_let = mk_let1(mut pool, nav, nav_init, exec_call, span)
+            let amp = pool.sym("", "&", span)
+            let pvec = pool.vec([amp, args_s], span)
+            let fn_e = mk_call(mut pool, "", "fn*", [pvec, inner_let], span)
+            let lvec = pool.vec([fin, items[1], cf, cf_init], span)
+            .Some(mk_call(mut pool, "", "let*", [lvec, fn_e], span))
+        }
+        "with-pprint-dispatch" => {
+            if items.len() < 2 { return .Some(mk_nil(mut pool, span)) }
+            let disp_sym = pool.sym("cljs.pprint", "*print-pprint-dispatch*", span)
+            let bvec = pool.vec([disp_sym, items[1]], span)
+            let bargs: Vec<u32> = Vec.with_capacity(items.len())
+            bargs.push(bvec)
+            for i in 2..items.len() { bargs.push(items[i]) }
+            .Some(mk_call(mut pool, "", "binding", move bargs, span))
+        }
+        "pp" => {
+            let s1 = pool.sym("cljs.core", "*1", span)
+            .Some(mk_call(mut pool, "cljs.pprint", "pprint", [s1], span))
+        }
+        _ => .None
+    }
+}
+
+priv fn collect_pattern_syms(
+    pool: cljs_ts.edn.FormPool,
+    pat_id: u32,
+    mut shadowed: Set<str>,
+) {
+    let idx = pat_id.to_u64()
+    if idx >= pool.nodes.len() { return }
+    match pool.nodes[idx].kind {
+        .Symbol { ns, name } => {
+            if ns.is_empty() && !name.is_empty() && name != "&" && name != "_" {
+                let _ = shadowed.insert(name.clone())
+            }
+        }
+        .Vector { items } => {
+            let vitems = items.clone()
+            let pos: u64 = 0
+            while pos < vitems.len() {
+                let p = vitems[pos]
+                if pool.is_sym(p, "&") && pos + 1 < vitems.len() {
+                    collect_pattern_syms(pool, vitems[pos + 1], mut shadowed)
+                    pos += 2
+                } else if pool.is_kw(p, "", "as") && pos + 1 < vitems.len() {
+                    collect_pattern_syms(pool, vitems[pos + 1], mut shadowed)
+                    pos += 2
+                } else {
+                    collect_pattern_syms(pool, p, mut shadowed)
+                    pos += 1
+                }
+            }
+        }
+        .Map { entries } => {
+            let mentries = entries.clone()
+            let i: u64 = 0
+            while i + 1 < mentries.len() {
+                let k = mentries[i]
+                let v = mentries[i + 1]
+                match pool.nodes[k.to_u64()].kind {
+                    .Keyword { name, .. } => {
+                        if name == "as" {
+                            collect_pattern_syms(pool, v, mut shadowed)
+                        } else if name == "keys" || name == "strs" || name == "syms" {
+                            let kitems = vec_items(pool, v)
+                            for j in 0..kitems.len() {
+                                match pool.nodes[kitems[j].to_u64()].kind {
+                                    .Symbol { name: iname, .. } | .Keyword { name: iname, .. } => {
+                                        if !iname.is_empty() {
+                                            let _ = shadowed.insert(iname.clone())
+                                        }
+                                    }
+                                    _ => ()
+                                }
+                            }
+                        }
+                    }
+                    _ => collect_pattern_syms(pool, k, mut shadowed)
+                }
+                i += 2
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn with_orig_meta(mut pool: cljs_ts.edn.FormPool, orig_id: u32, new_id: u32) -> u32 {
+    let m = pool.meta_of(orig_id)
+    if m != cljs_ts.edn.NO_FORM {
+        pool.set_meta(new_id, m)
+    }
+    new_id
+}
+
+priv fn is_go_seq_bind_head(h: str) -> bool {
+    match h {
+        "let*" | "let" | "cljs.core/let" | "clojure.core/let" |
+        "loop*" | "loop" | "cljs.core/loop" | "clojure.core/loop" |
+        "go-loop" | "cljs.core.async/go-loop" | "clojure.core.async/go-loop" |
+        "when-let" | "cljs.core/when-let" | "clojure.core/when-let" |
+        "when-some" | "cljs.core/when-some" | "clojure.core/when-some" |
+        "when-first" | "cljs.core/when-first" | "clojure.core/when-first" |
+        "dotimes" | "cljs.core/dotimes" | "clojure.core/dotimes" => true
+        _ => false
+    }
+}
+
+priv fn is_go_if_bind_head(h: str) -> bool {
+    match h {
+        "if-let" | "cljs.core/if-let" | "clojure.core/if-let" |
+        "if-some" | "cljs.core/if-some" | "clojure.core/if-some" => true
+        _ => false
+    }
+}
+
+priv fn rewrite_go_body(
+    mut pool: cljs_ts.edn.FormPool,
+    form_id: u32,
+    shadowed: Set<str>,
+) -> u32 {
+    let idx = form_id.to_u64()
+    if idx >= pool.nodes.len() { return form_id }
+    let fspan = pool.span_of(form_id)
+    match pool.nodes[idx].kind {
+        .Symbol { ns, name } => {
+            if ns.is_empty() && !shadowed.contains(name) &&
+               (name == "<!" || name == ">!" || name == "alts!") {
+                let nm = name.clone()
+                return pool.sym("cljs.core.async", nm, fspan)
+            }
+            form_id
+        }
+        .List { items } => {
+            let li = items.clone()
+            if li.len() == 0 { return form_id }
+            let h = pool.sym_full_name(li[0]) ?? ""
+            if h == "quote" || h == "syntax-quote" || h == "var" {
+                return form_id
+            }
+            if is_go_if_bind_head(h) && li.len() >= 3 && is_vec(pool, li[1]) {
+                let bitems = vec_items(pool, li[1])
+                let then_shadowed = shadowed.clone()
+                let nb: Vec<u32> = Vec.with_capacity(bitems.len())
+                let bi: u64 = 0
+                while bi < bitems.len() {
+                    nb.push(bitems[bi])
+                    if bi + 1 < bitems.len() {
+                        nb.push(rewrite_go_body(mut pool, bitems[bi + 1], then_shadowed))
+                    }
+                    collect_pattern_syms(pool, bitems[bi], mut then_shadowed)
+                    bi += 2
+                }
+                let bvec = with_orig_meta(mut pool, li[1], pool.vec(move nb, pool.span_of(li[1])))
+                let out: Vec<u32> = Vec.with_capacity(li.len())
+                out.push(li[0])
+                out.push(bvec)
+                out.push(rewrite_go_body(mut pool, li[2], then_shadowed))
+                for k in 3..li.len() {
+                    out.push(rewrite_go_body(mut pool, li[k], shadowed))
+                }
+                return with_orig_meta(mut pool, form_id, pool.list(move out, fspan))
+            }
+            if is_go_seq_bind_head(h) && li.len() >= 2 && is_vec(pool, li[1]) {
+                let bitems = vec_items(pool, li[1])
+                let cur_shadowed = shadowed.clone()
+                let nb: Vec<u32> = Vec.with_capacity(bitems.len())
+                let bi: u64 = 0
+                while bi < bitems.len() {
+                    nb.push(bitems[bi])
+                    if bi + 1 < bitems.len() {
+                        nb.push(rewrite_go_body(mut pool, bitems[bi + 1], cur_shadowed))
+                    }
+                    collect_pattern_syms(pool, bitems[bi], mut cur_shadowed)
+                    bi += 2
+                }
+                let bvec = with_orig_meta(mut pool, li[1], pool.vec(move nb, pool.span_of(li[1])))
+                let out: Vec<u32> = Vec.with_capacity(li.len())
+                out.push(li[0])
+                out.push(bvec)
+                for k in 2..li.len() {
+                    out.push(rewrite_go_body(mut pool, li[k], cur_shadowed))
+                }
+                return with_orig_meta(mut pool, form_id, pool.list(move out, fspan))
+            }
+            if h == "fn*" || h == "fn" || h == "cljs.core/fn" || h == "clojure.core/fn" {
+                let fn_shadowed = shadowed.clone()
+                let out: Vec<u32> = Vec.with_capacity(li.len())
+                out.push(li[0])
+                let pos: u64 = 1
+                if pos < li.len() && is_sym(pool, li[pos]) {
+                    collect_pattern_syms(pool, li[pos], mut fn_shadowed)
+                    out.push(li[pos])
+                    pos += 1
+                }
+                if pos < li.len() && is_vec(pool, li[pos]) {
+                    let arity_shadowed = fn_shadowed
+                    let pitems = vec_items(pool, li[pos])
+                    for pi in 0..pitems.len() {
+                        collect_pattern_syms(pool, pitems[pi], mut arity_shadowed)
+                    }
+                    out.push(li[pos])
+                    for k in (pos + 1)..li.len() {
+                        out.push(rewrite_go_body(mut pool, li[k], arity_shadowed))
+                    }
+                } else {
+                    for k in pos..li.len() {
+                        if is_list(pool, li[k]) {
+                            let aitems = list_items(pool, li[k])
+                            if aitems.len() >= 1 && is_vec(pool, aitems[0]) {
+                                let arity_shadowed = fn_shadowed.clone()
+                                let pitems = vec_items(pool, aitems[0])
+                                for pi in 0..pitems.len() {
+                                    collect_pattern_syms(pool, pitems[pi], mut arity_shadowed)
+                                }
+                                let na: Vec<u32> = Vec.with_capacity(aitems.len())
+                                na.push(aitems[0])
+                                for j in 1..aitems.len() {
+                                    na.push(rewrite_go_body(mut pool, aitems[j], arity_shadowed))
+                                }
+                                out.push(with_orig_meta(mut pool, li[k], pool.list(move na, pool.span_of(li[k]))))
+                            } else {
+                                out.push(rewrite_go_body(mut pool, li[k], fn_shadowed))
+                            }
+                        } else {
+                            out.push(li[k])
+                        }
+                    }
+                }
+                return with_orig_meta(mut pool, form_id, pool.list(move out, fspan))
+            }
+            if h == "try" {
+                let out: Vec<u32> = Vec.with_capacity(li.len())
+                out.push(li[0])
+                for i in 1..li.len() {
+                    if is_list(pool, li[i]) {
+                        let sub = list_items(pool, li[i])
+                        if sub.len() >= 3 && pool.is_sym(sub[0], "catch") {
+                            let catch_shadowed = shadowed.clone()
+                            collect_pattern_syms(pool, sub[2], mut catch_shadowed)
+                            let cs: Vec<u32> = Vec.with_capacity(sub.len())
+                            cs.push(sub[0])
+                            cs.push(sub[1])
+                            cs.push(sub[2])
+                            for j in 3..sub.len() {
+                                cs.push(rewrite_go_body(mut pool, sub[j], catch_shadowed))
+                            }
+                            out.push(with_orig_meta(mut pool, li[i], pool.list(move cs, pool.span_of(li[i]))))
+                        } else if sub.len() >= 1 && pool.is_sym(sub[0], "finally") {
+                            let fs: Vec<u32> = Vec.with_capacity(sub.len())
+                            fs.push(sub[0])
+                            for j in 1..sub.len() {
+                                fs.push(rewrite_go_body(mut pool, sub[j], shadowed))
+                            }
+                            out.push(with_orig_meta(mut pool, li[i], pool.list(move fs, pool.span_of(li[i]))))
+                        } else {
+                            out.push(rewrite_go_body(mut pool, li[i], shadowed))
+                        }
+                    } else {
+                        out.push(rewrite_go_body(mut pool, li[i], shadowed))
+                    }
+                }
+                return with_orig_meta(mut pool, form_id, pool.list(move out, fspan))
+            }
+            let out: Vec<u32> = Vec.with_capacity(li.len())
+            for i in 0..li.len() {
+                out.push(rewrite_go_body(mut pool, li[i], shadowed))
+            }
+            with_orig_meta(mut pool, form_id, pool.list(move out, fspan))
+        }
+        .Vector { items } => {
+            let xs = items.clone()
+            let out: Vec<u32> = Vec.with_capacity(xs.len())
+            for i in 0..xs.len() { out.push(rewrite_go_body(mut pool, xs[i], shadowed)) }
+            with_orig_meta(mut pool, form_id, pool.vec(move out, fspan))
+        }
+        .Map { entries } => {
+            let xs = entries.clone()
+            let out: Vec<u32> = Vec.with_capacity(xs.len())
+            for i in 0..xs.len() { out.push(rewrite_go_body(mut pool, xs[i], shadowed)) }
+            with_orig_meta(mut pool, form_id, pool.map(move out, fspan))
+        }
+        .Set { items } => {
+            let xs = items.clone()
+            let out: Vec<u32> = Vec.with_capacity(xs.len())
+            for i in 0..xs.len() { out.push(rewrite_go_body(mut pool, xs[i], shadowed)) }
+            with_orig_meta(mut pool, form_id, pool.add(cljs_ts.edn.FormKind.Set { items: move out }, fspan))
+        }
+        .Tagged { tag, val } => {
+            let t = tag.clone()
+            let nv = rewrite_go_body(mut pool, val, shadowed)
+            with_orig_meta(mut pool, form_id, pool.add(cljs_ts.edn.FormKind.Tagged { tag: t, val: nv }, fspan))
+        }
+        _ => form_id
+    }
+}
+
+priv fn expand_core_async_macro(
+    mut ctx: ExpandCtx,
+    mut pool: cljs_ts.edn.FormPool,
+    rname: str,
+    items: Vec<u32>,
+    span: cljs_ts.span.Span,
+) -> Option<u32> {
+    match rname {
+        "go-loop" => {
+            if items.len() < 2 { return .Some(mk_nil(mut pool, span)) }
+            let loop_args: Vec<u32> = Vec.with_capacity(items.len())
+            loop_args.push(items[1])
+            for i in 2..items.len() { loop_args.push(items[i]) }
+            let loop_form = mk_call(mut pool, "", "loop*", move loop_args, span)
+            .Some(mk_call(mut pool, "cljs.core.async", "go", [loop_form], span))
+        }
+        "go" => {
+            let ch = ctx.gensym(mut pool, "go_ch", span)
+            let res = ctx.gensym(mut pool, "go_res", span)
+            let u = ctx.gensym(mut pool, "_", span)
+            let one = pool.add(cljs_ts.edn.FormKind.Int { raw: "1" }, span)
+            let mk_ch = mk_call(mut pool, "cljs.core.async", "chan", [one], span)
+            let raw_body = mk_do(mut pool, slice_u32(items, 1), span)
+            let body = rewrite_go_body(mut pool, raw_body, Set.new())
+            let close_ch = mk_call(mut pool, "cljs.core.async", "close!", [ch], span)
+            let cb_pvec = pool.vec([u], span)
+            let close_cb = mk_call(mut pool, "", "fn*", [cb_pvec, close_ch], span)
+            let put_ch = mk_call(mut pool, "cljs.core.async", "put!", [ch, res, close_cb], span)
+            let is_nil = mk_call(mut pool, "cljs.core", "nil?", [res], span)
+            let finish_if = mk_if(mut pool, is_nil, close_ch, put_ch, span)
+            let inner_let = mk_let1(mut pool, res, body, finish_if, span)
+            let empty_p = pool.vec([], span)
+            let thunk = mk_call(mut pool, "", "fn*", [empty_p, inner_let], span)
+            let run_call = mk_call(mut pool, "cljs.core.async.impl.dispatch", "run", [thunk], span)
+            let do_run = mk_do(mut pool, [run_call, ch], span)
+            .Some(mk_let1(mut pool, ch, mk_ch, do_run, span))
+        }
+        "alt!" => {
+            if items.len() < 3 || ((items.len() - 1) % 2) != 0 {
+                record_macro_error(mut ctx, "alt!", "alt! requires an even number of clause/option forms", span)
+                return .Some(mk_nil(mut pool, span))
+            }
+            let preamble: Vec<u32> = []
+            let ports: Vec<u32> = []
+            let clauses: Vec<(u32, u32)> = []
+            let has_default = false
+            let default_val = mk_nil(mut pool, span)
+            let has_priority = false
+            let priority_val = mk_nil(mut pool, span)
+            let i: u64 = 1
+            while i + 1 < items.len() {
+                let kidx = items[i].to_u64()
+                let is_opt_kw = kidx < pool.nodes.len() && (pool.nodes[kidx].kind is .Keyword { .. })
+                if is_opt_kw {
+                    if pool.is_kw(items[i], "", "default") {
+                        has_default = true
+                        default_val = items[i + 1]
+                    } else if pool.is_kw(items[i], "", "priority") {
+                        has_priority = true
+                        priority_val = items[i + 1]
+                    } else {
+                        let bad_opt = pool.pr_str(items[i])
+                        record_macro_error(mut ctx, "alt!", "Unknown alt! option: $bad_opt", span)
+                        return .Some(mk_nil(mut pool, span))
+                    }
+                } else {
+                    let ps: Vec<u32> = if is_vec(pool, items[i]) {
+                        vec_items(pool, items[i])
+                    } else {
+                        let single: Vec<u32> = [items[i]]
+                        single
+                    }
+                    for pi in 0..ps.len() {
+                        let raw_p = ps[pi]
+                        if is_vec(pool, raw_p) {
+                            let put_pair = vec_items(pool, raw_p)
+                            if put_pair.len() >= 2 {
+                                let ch_sym = ctx.gensym(mut pool, "alt_p", span)
+                                let pv_sym = ctx.gensym(mut pool, "alt_pv", span)
+                                preamble.push(ch_sym)
+                                preamble.push(put_pair[0])
+                                preamble.push(pv_sym)
+                                preamble.push(put_pair[1])
+                                ports.push(pool.vec([ch_sym, pv_sym], span))
+                                clauses.push((ch_sym, items[i + 1]))
+                            } else {
+                                let p_sym = ctx.gensym(mut pool, "alt_p", span)
+                                preamble.push(p_sym)
+                                preamble.push(raw_p)
+                                ports.push(p_sym)
+                                clauses.push((p_sym, items[i + 1]))
+                            }
+                        } else {
+                            let p_sym = ctx.gensym(mut pool, "alt_p", span)
+                            preamble.push(p_sym)
+                            preamble.push(raw_p)
+                            ports.push(p_sym)
+                            clauses.push((p_sym, items[i + 1]))
+                        }
+                    }
+                }
+                i += 2
+            }
+            let ports_vec = pool.vec(move ports, span)
+            let alts_args: Vec<u32> = [ports_vec]
+            if has_priority {
+                let prio_sym = ctx.gensym(mut pool, "alt_prio", span)
+                preamble.push(prio_sym)
+                preamble.push(priority_val)
+                alts_args.push(pool.kw("", "priority", span))
+                alts_args.push(prio_sym)
+            }
+            if has_default {
+                alts_args.push(pool.kw("", "default", span))
+                alts_args.push(mk_nil(mut pool, span))
+            }
+            let alts_call = mk_call(mut pool, "cljs.core.async", "alts!", move alts_args, span)
+            let pair_s = ctx.gensym(mut pool, "alt_pair", span)
+            let val_s = ctx.gensym(mut pool, "alt_val", span)
+            let port_s = ctx.gensym(mut pool, "alt_port", span)
+            let zero = pool.add(cljs_ts.edn.FormKind.Int { raw: "0" }, span)
+            let one = pool.add(cljs_ts.edn.FormKind.Int { raw: "1" }, span)
+            let get_v = mk_call(mut pool, "cljs.core", "nth", [pair_s, zero], span)
+            let get_p = mk_call(mut pool, "cljs.core", "nth", [pair_s, one], span)
+            preamble.push(pair_s)
+            preamble.push(alts_call)
+            preamble.push(val_s)
+            preamble.push(get_v)
+            preamble.push(port_s)
+            preamble.push(get_p)
+
+            let branch = if has_default {
+                let def_kw = pool.kw("", "default", span)
+                let eq_def = mk_call(mut pool, "cljs.core", "=", [port_s, def_kw], span)
+                let nv = mk_nil(mut pool, span)
+                mk_if(mut pool, eq_def, default_val, nv, span)
+            } else {
+                mk_nil(mut pool, span)
+            }
+            let ci = clauses.len()
+            while ci > 0 {
+                ci -= 1
+                let (p_sym, res_expr) = clauses[ci]
+                let act = if is_list(pool, res_expr) {
+                    let rli = list_items(pool, res_expr)
+                    if rli.len() >= 1 && is_vec(pool, rli[0]) {
+                        let params = vec_items(pool, rli[0])
+                        let bbody = mk_do(mut pool, slice_u32(rli, 1), span)
+                        if params.len() == 0 {
+                            bbody
+                        } else if params.len() == 1 {
+                            mk_let1(mut pool, params[0], val_s, bbody, span)
+                        } else {
+                            let bvec = pool.vec([params[0], val_s, params[1], port_s], span)
+                            mk_call(mut pool, "", "let*", [bvec, bbody], span)
+                        }
+                    } else {
+                        res_expr
+                    }
+                } else {
+                    res_expr
+                }
+                let eq_p = mk_call(mut pool, "cljs.core", "=", [port_s, p_sym], span)
+                branch = mk_if(mut pool, eq_p, act, branch, span)
+            }
+            let lvec = pool.vec(move preamble, span)
+            .Some(mk_call(mut pool, "", "let*", [lvec, branch], span))
+        }
+        _ => .None
+    }
+}
+
+priv fn expand_ioc_aset_all(
+    mut ctx: ExpandCtx,
+    mut pool: cljs_ts.edn.FormPool,
+    items: Vec<u32>,
+    span: cljs_ts.span.Span,
+) -> u32 {
+    if items.len() < 2 { return mk_nil(mut pool, span) }
+    let arr_s = ctx.gensym(mut pool, "arr", span)
+    let stmts: Vec<u32> = []
+    let i: u64 = 2
+    while i + 1 < items.len() {
+        stmts.push(mk_call(mut pool, "cljs.core", "aset", [arr_s, items[i], items[i + 1]], span))
+        i += 2
+    }
+    stmts.push(arr_s)
+    let body = mk_do(mut pool, move stmts, span)
+    mk_let1(mut pool, arr_s, items[1], body, span)
+}
+
+priv fn template_subst(
+    mut pool: cljs_ts.edn.FormPool,
+    form_id: u32,
+    subst: Map<str, u32>,
+) -> u32 {
+    let idx = form_id.to_u64()
+    if idx >= pool.nodes.len() { return form_id }
+    let fspan = pool.span_of(form_id)
+    match pool.nodes[idx].kind {
+        .Symbol { ns, name } => {
+            let full = if ns.is_empty() { name.clone() } else { "$ns/$name" }
+            if subst.lookup(full) is .Some(rep) {
+                return rep
+            }
+            form_id
+        }
+        .List { items } => {
+            let xs = items.clone()
+            let out: Vec<u32> = Vec.with_capacity(xs.len())
+            for i in 0..xs.len() { out.push(template_subst(mut pool, xs[i], subst)) }
+            let nid = pool.list(move out, fspan)
+            let m = pool.meta_of(form_id)
+            if m != cljs_ts.edn.NO_FORM { pool.set_meta(nid, m) }
+            nid
+        }
+        .Vector { items } => {
+            let xs = items.clone()
+            let out: Vec<u32> = Vec.with_capacity(xs.len())
+            for i in 0..xs.len() { out.push(template_subst(mut pool, xs[i], subst)) }
+            let nid = pool.vec(move out, fspan)
+            let m = pool.meta_of(form_id)
+            if m != cljs_ts.edn.NO_FORM { pool.set_meta(nid, m) }
+            nid
+        }
+        .Map { entries } => {
+            let xs = entries.clone()
+            let out: Vec<u32> = Vec.with_capacity(xs.len())
+            for i in 0..xs.len() { out.push(template_subst(mut pool, xs[i], subst)) }
+            let nid = pool.map(move out, fspan)
+            let m = pool.meta_of(form_id)
+            if m != cljs_ts.edn.NO_FORM { pool.set_meta(nid, m) }
+            nid
+        }
+        .Set { items } => {
+            let xs = items.clone()
+            let out: Vec<u32> = Vec.with_capacity(xs.len())
+            for i in 0..xs.len() { out.push(template_subst(mut pool, xs[i], subst)) }
+            pool.add(cljs_ts.edn.FormKind.Set { items: move out }, fspan)
+        }
+        .Tagged { tag, val } => {
+            let t = tag.clone()
+            let nv = template_subst(mut pool, val, subst)
+            pool.add(cljs_ts.edn.FormKind.Tagged { tag: t, val: nv }, fspan)
+        }
+        _ => form_id
+    }
+}
+
+priv fn expand_do_template(
+    mut ctx: ExpandCtx,
+    mut pool: cljs_ts.edn.FormPool,
+    items: Vec<u32>,
+    construct_name: str,
+    span: cljs_ts.span.Span,
+) -> u32 {
+    if items.len() < 3 {
+        record_macro_error(mut ctx, construct_name, "Invalid $construct_name syntax: missing argv vector or expression", span)
+        return mk_nil(mut pool, span)
+    }
+    if !is_vec(pool, items[1]) {
+        record_macro_error(mut ctx, construct_name, "First argument to $construct_name must be a parameter vector", span)
+        return mk_nil(mut pool, span)
+    }
+    let argv = vec_items(pool, items[1])
+    let expr = items[2]
+    let argc = argv.len()
+    let val_count = items.len() - 3
+    if argc == 0 {
+        if val_count != 0 {
+            record_macro_error(mut ctx, construct_name, "The number of args doesn't match are's argv", span)
+            return mk_nil(mut pool, span)
+        }
+        return mk_nil(mut pool, span)
+    }
+    if val_count == 0 || (val_count % argc) != 0 {
+        record_macro_error(mut ctx, construct_name, "The number of args doesn't match are's argv", span)
+        return mk_nil(mut pool, span)
+    }
+    let out: Vec<u32> = []
+    let pos: u64 = 3
+    while pos + argc <= items.len() {
+        let subst: Map<str, u32> = Map.new()
+        for j in 0..argc {
+            if pool.sym_full_name(argv[j]) is .Some(pname) {
+                subst.insert(pname, items[pos + j])
+            }
+        }
+        out.push(template_subst(mut pool, expr, subst))
+        pos += argc
+    }
+    mk_do(mut pool, move out, span)
+}
+
+priv fn mk_test_report_call(
+    mut pool: cljs_ts.edn.FormPool,
+    type_name: str,
+    msg_id: u32,
+    expected_form: u32,
+    actual_id: u32,
+    span: cljs_ts.span.Span,
+) -> u32 {
+    let q_sym = pool.sym("", "quote", span)
+    let q_exp = pool.list([q_sym, expected_form], span)
+    let entries: Vec<u32> = [
+        pool.kw("", "type", span),
+        pool.kw("", type_name, span),
+        pool.kw("", "message", span),
+        msg_id,
+        pool.kw("", "expected", span),
+        q_exp,
+        pool.kw("", "actual", span),
+        actual_id,
+    ]
+    if span.line > 0 {
+        let ln = span.line.to_u64()
+        entries.push(pool.kw("", "line", span))
+        entries.push(pool.add(cljs_ts.edn.FormKind.Int { raw: "$ln" }, span))
+    }
+    let m = pool.map(move entries, span)
+    mk_call(mut pool, "cljs.test", "do-report", [m], span)
+}
+
+priv fn is_callable_pred_form(
+    mut ctx: ExpandCtx,
+    mut pool: cljs_ts.edn.FormPool,
+    form_id: u32,
+    head_id: u32,
+) -> bool {
+    if !is_sym(pool, head_id) { return false }
+    let s = pool.sym_full_name(head_id) ?? ""
+    if s.is_empty() || s.starts_with(".") || s.ends_with(".") { return false }
+    let is_special = match s {
+        "if" | "do" | "let" | "let*" | "fn" | "fn*" | "loop" | "loop*" | "recur" |
+        "quote" | "syntax-quote" | "var" | "set!" | "try" | "catch" | "finally" |
+        "throw" | "new" | "." | "js*" | "case" | "letfn" | "letfn*" | "deftype" |
+        "defrecord" | "reify" | "defprotocol" | "extend-type" | "extend-protocol" |
+        "defmulti" | "defmethod" | "def" | "ns" | "defmacro" | "binding" |
+        "with-redefs" | "exists?" | "cljs.core/exists?" => true
+        _ => false
+    }
+    if is_special { return false }
+
+    let saved_diag = ctx.diagnostics.len()
+    let saved_gen = ctx.gensym_counter
+    let (_, changed) = macroexpand_1(mut ctx, mut pool, form_id)
+    ctx.gensym_counter = saved_gen
+    if ctx.diagnostics.len() > saved_diag {
+        ctx.diagnostics.truncate(saved_diag)
+    }
+    !changed
+}
+
+priv fn mk_catch_type_guard(
+    mut pool: cljs_ts.edn.FormPool,
+    klass_id: u32,
+    err_sym: u32,
+    on_match: u32,
+    span: cljs_ts.span.Span,
+) -> u32 {
+    let is_catch_all = pool.is_kw(klass_id, "", "default") ||
+        (pool.sym_full_name(klass_id) ?? "") == "js/Object" ||
+        (pool.sym_full_name(klass_id) ?? "") == "default"
+    if is_catch_all {
+        return on_match
+    }
+    let inst_check = mk_call(mut pool, "cljs.core", "instance?", [klass_id, err_sym], span)
+    let rethrow = mk_call(mut pool, "", "throw", [err_sym], span)
+    mk_if(mut pool, inst_check, on_match, rethrow, span)
+}
+
+priv fn expand_cljs_test_assert_expr(
+    mut ctx: ExpandCtx,
+    mut pool: cljs_ts.edn.FormPool,
+    msg_id: u32,
+    form_id: u32,
+    span: cljs_ts.span.Span,
+) -> u32 {
+    let fidx = form_id.to_u64()
+    if fidx >= pool.nodes.len() || pool.nodes[fidx].kind is .Nil {
+        let nv1 = mk_nil(mut pool, span)
+        let nv2 = mk_nil(mut pool, span)
+        return mk_test_report_call(mut pool, "fail", msg_id, nv1, nv2, span)
+    }
+    let fspan = pool.span_of(form_id)
+    let eff_span = if fspan.line > 0 { fspan } else { span }
+    if is_list(pool, form_id) {
+        let li = list_items(pool, form_id)
+        if li.len() > 0 {
+            let h = pool.sym_full_name(li[0]) ?? ""
+            if (h == "thrown?" || h == "cljs.test/thrown?" || h == "clojure.test/thrown?") && li.len() >= 2 {
+                let klass_id = li[1]
+                let err_s = ctx.gensym(mut pool, "err", eff_span)
+                let nv = mk_nil(mut pool, eff_span)
+                let fail_rep = mk_test_report_call(mut pool, "fail", msg_id, form_id, nv, eff_span)
+                let pass_rep = mk_test_report_call(mut pool, "pass", msg_id, form_id, err_s, eff_span)
+                let pass_body = mk_do(mut pool, [pass_rep, err_s], eff_span)
+                let guarded = mk_catch_type_guard(mut pool, klass_id, err_s, pass_body, eff_span)
+
+                let c_sym = pool.sym("", "catch", eff_span)
+                let d_kw = pool.kw("", "default", eff_span)
+                let catch_cl = pool.list([c_sym, d_kw, err_s, guarded], eff_span)
+                let try_args: Vec<u32> = Vec.with_capacity(li.len())
+                for i in 2..li.len() { try_args.push(li[i]) }
+                try_args.push(fail_rep)
+                try_args.push(catch_cl)
+                return mk_call(mut pool, "", "try", move try_args, eff_span)
+            }
+            if (h == "thrown-with-msg?" || h == "cljs.test/thrown-with-msg?" || h == "clojure.test/thrown-with-msg?") && li.len() >= 3 {
+                let klass_id = li[1]
+                let re_id = li[2]
+                let err_s = ctx.gensym(mut pool, "err", eff_span)
+                let msg_s = ctx.gensym(mut pool, "emsg", eff_span)
+                let nv = mk_nil(mut pool, eff_span)
+                let fail_not_thrown = mk_test_report_call(mut pool, "fail", msg_id, form_id, nv, eff_span)
+                let pass_rep = mk_test_report_call(mut pool, "pass", msg_id, form_id, err_s, eff_span)
+                let fail_msg_rep = mk_test_report_call(mut pool, "fail", msg_id, form_id, err_s, eff_span)
+                let get_m = mk_call(mut pool, "", ".-message", [err_s], eff_span)
+                let rf_call = mk_call(mut pool, "cljs.core", "re-find", [re_id, msg_s], eff_span)
+                let msg_if = mk_if(mut pool, rf_call, pass_rep, fail_msg_rep, eff_span)
+                let msg_body = mk_do(mut pool, [msg_if, err_s], eff_span)
+                let msg_let = mk_let1(mut pool, msg_s, get_m, msg_body, eff_span)
+                let guarded = mk_catch_type_guard(mut pool, klass_id, err_s, msg_let, eff_span)
+
+                let c_sym = pool.sym("", "catch", eff_span)
+                let d_kw = pool.kw("", "default", eff_span)
+                let catch_cl = pool.list([c_sym, d_kw, err_s, guarded], eff_span)
+                let try_args: Vec<u32> = Vec.with_capacity(li.len())
+                for i in 3..li.len() { try_args.push(li[i]) }
+                try_args.push(fail_not_thrown)
+                try_args.push(catch_cl)
+                return mk_call(mut pool, "", "try", move try_args, eff_span)
+            }
+            if (h == "instance?" || h == "cljs.core/instance?") && li.len() == 3 {
+                let k_s = ctx.gensym(mut pool, "klass", eff_span)
+                let o_s = ctx.gensym(mut pool, "obj", eff_span)
+                let r_s = ctx.gensym(mut pool, "res", eff_span)
+                let ic = mk_call(mut pool, "cljs.core", "instance?", [k_s, o_s], eff_span)
+                let ty1 = mk_call(mut pool, "cljs.core", "type", [o_s], eff_span)
+                let ty2 = mk_call(mut pool, "cljs.core", "type", [o_s], eff_span)
+                let pass_r = mk_test_report_call(mut pool, "pass", msg_id, form_id, ty1, eff_span)
+                let fail_r = mk_test_report_call(mut pool, "fail", msg_id, form_id, ty2, eff_span)
+                let rep_if = mk_if(mut pool, r_s, pass_r, fail_r, eff_span)
+                let body_d = mk_do(mut pool, [rep_if, r_s], eff_span)
+                let lvec = pool.vec([k_s, li[1], o_s, li[2], r_s, ic], eff_span)
+                return mk_call(mut pool, "", "let*", [lvec, body_d], eff_span)
+            }
+            if is_callable_pred_form(mut ctx, mut pool, form_id, li[0]) {
+                let vals_s = ctx.gensym(mut pool, "values", eff_span)
+                let res_s = ctx.gensym(mut pool, "result", eff_span)
+                let list_call = mk_call(mut pool, "cljs.core", "list", slice_u32(li, 1), eff_span)
+                let apply_call = mk_call(mut pool, "cljs.core", "apply", [li[0], vals_s], eff_span)
+                let q1 = pool.sym("", "quote", eff_span)
+                let q_pred1 = pool.list([q1, li[0]], eff_span)
+                let actual_pass = mk_call(mut pool, "cljs.core", "cons", [q_pred1, vals_s], eff_span)
+                let q2 = pool.sym("", "quote", eff_span)
+                let q_pred2 = pool.list([q2, li[0]], eff_span)
+                let cons2 = mk_call(mut pool, "cljs.core", "cons", [q_pred2, vals_s], eff_span)
+                let q3 = pool.sym("", "quote", eff_span)
+                let not_sym = pool.sym("", "not", eff_span)
+                let q_not = pool.list([q3, not_sym], eff_span)
+                let actual_fail = mk_call(mut pool, "cljs.core", "list", [q_not, cons2], eff_span)
+                let pass_r = mk_test_report_call(mut pool, "pass", msg_id, form_id, actual_pass, eff_span)
+                let fail_r = mk_test_report_call(mut pool, "fail", msg_id, form_id, actual_fail, eff_span)
+                let rep_if = mk_if(mut pool, res_s, pass_r, fail_r, eff_span)
+                let body_d = mk_do(mut pool, [rep_if, res_s], eff_span)
+                let lvec = pool.vec([vals_s, list_call, res_s, apply_call], eff_span)
+                return mk_call(mut pool, "", "let*", [lvec, body_d], eff_span)
+            }
+        }
+    }
+    let val_s = ctx.gensym(mut pool, "value", eff_span)
+    let pass_r = mk_test_report_call(mut pool, "pass", msg_id, form_id, val_s, eff_span)
+    let fail_r = mk_test_report_call(mut pool, "fail", msg_id, form_id, val_s, eff_span)
+    let rep_if = mk_if(mut pool, val_s, pass_r, fail_r, eff_span)
+    let body_d = mk_do(mut pool, [rep_if, val_s], eff_span)
+    mk_let1(mut pool, val_s, form_id, body_d, eff_span)
+}
+
+priv fn mk_run_ns_list_block(
+    mut ctx: ExpandCtx,
+    mut pool: cljs_ts.edn.FormPool,
+    env_sym: u32,
+    ns_list_expr: u32,
+    span: cljs_ts.span.Span,
+) -> u32 {
+    let sum_s = ctx.gensym(mut pool, "summary", span)
+    let ns_s = ctx.gensym(mut pool, "ns", span)
+    let z0 = pool.add(cljs_ts.edn.FormKind.Int { raw: "0" }, span)
+    let init_map = pool.map([
+        pool.kw("", "test", span), z0,
+        pool.kw("", "pass", span), z0,
+        pool.kw("", "fail", span), z0,
+        pool.kw("", "error", span), z0,
+        pool.kw("", "type", span), pool.kw("", "summary", span),
+    ], span)
+    let vol_init = mk_call(mut pool, "cljs.core", "volatile!", [init_map], span)
+
+    let tnb = mk_call(mut pool, "cljs.test", "test-ns-block", [env_sym, ns_s], span)
+    let mw_s = pool.sym("cljs.core", "merge-with", span)
+    let plus_s = pool.sym("cljs.core", "+", span)
+    let merge_fn = mk_call(mut pool, "cljs.core", "partial", [mw_s, plus_s], span)
+    let gce = mk_call(mut pool, "cljs.test", "get-and-clear-env!", [], span)
+    let rc_kw = pool.kw("", "report-counters", span)
+    let rc_get = pool.list([rc_kw, gce], span)
+    let vsw = mk_call(mut pool, "cljs.core", "vswap!", [sum_s, merge_fn, rc_get], span)
+    let ev1 = pool.vec([], span)
+    let step_fn = mk_call(mut pool, "", "fn*", [ev1, vsw], span)
+    let step_vec = pool.vec([step_fn], span)
+    let each_concat = mk_call(mut pool, "cljs.core", "concat", [tnb, step_vec], span)
+    let mp_pvec = pool.vec([ns_s], span)
+    let mp_fn = mk_call(mut pool, "", "fn*", [mp_pvec, each_concat], span)
+    let all_steps = mk_call(mut pool, "cljs.core", "mapcat", [mp_fn, ns_list_expr], span)
+
+    let set_e = mk_call(mut pool, "cljs.test", "set-env!", [env_sym], span)
+    let dsum1 = mk_call(mut pool, "cljs.core", "deref", [sum_s], span)
+    let do_rep = mk_call(mut pool, "cljs.test", "do-report", [dsum1], span)
+    let dsum2 = mk_call(mut pool, "cljs.core", "deref", [sum_s], span)
+    let tk = pool.kw("", "type", span)
+    let end_kw = pool.kw("", "end-run-tests", span)
+    let end_map = mk_call(mut pool, "cljs.core", "assoc", [dsum2, tk, end_kw], span)
+    let end_rep = mk_call(mut pool, "cljs.test", "report", [end_map], span)
+    let clr_e = mk_call(mut pool, "cljs.test", "clear-env!", [], span)
+    let fin_body = mk_do(mut pool, [set_e, do_rep, end_rep, clr_e], span)
+    let ev2 = pool.vec([], span)
+    let fin_fn = mk_call(mut pool, "", "fn*", [ev2, fin_body], span)
+    let fin_vec = pool.vec([fin_fn], span)
+    let full_concat = mk_call(mut pool, "cljs.core", "concat", [all_steps, fin_vec], span)
+    mk_let1(mut pool, sum_s, vol_init, full_concat, span)
+}
+
+priv fn expand_cljs_test_macro(
+    mut ctx: ExpandCtx,
+    mut pool: cljs_ts.edn.FormPool,
+    rname: str,
+    items: Vec<u32>,
+    span: cljs_ts.span.Span,
+) -> Option<u32> {
+    match rname {
+        "cljs-output-dir" => .Some(pool.add(cljs_ts.edn.FormKind.Str { val: "out" }, span))
+        "try-expr" => {
+            if items.len() < 3 { return .Some(mk_nil(mut pool, span)) }
+            let msg_id = items[1]
+            let form_id = items[2]
+            let fspan = pool.span_of(form_id)
+            let eff_span = if fspan.line > 0 { fspan } else { span }
+            let inner = expand_cljs_test_assert_expr(mut ctx, mut pool, msg_id, form_id, eff_span)
+            let t_sym = ctx.gensym(mut pool, "terr", eff_span)
+            let err_rep = mk_test_report_call(mut pool, "error", msg_id, form_id, t_sym, eff_span)
+            let c_sym = pool.sym("", "catch", eff_span)
+            let d_kw = pool.kw("", "default", eff_span)
+            let catch_cl = pool.list([c_sym, d_kw, t_sym, err_rep], eff_span)
+            .Some(mk_call(mut pool, "", "try", [inner, catch_cl], eff_span))
+        }
+        "is" => {
+            if items.len() < 2 { return .Some(mk_nil(mut pool, span)) }
+            let msg_id = if items.len() >= 3 { items[2] } else { mk_nil(mut pool, span) }
+            .Some(mk_call(mut pool, "cljs.test", "try-expr", [msg_id, items[1]], span))
+        }
+        "are" => {
+            if items.len() < 3 {
+                record_macro_error(mut ctx, "are", "Invalid are syntax: missing argv vector or expression", span)
+                return .Some(mk_nil(mut pool, span))
+            }
+            let is_expr = mk_call(mut pool, "cljs.test", "is", [items[2]], span)
+            let dt_items: Vec<u32> = Vec.with_capacity(items.len())
+            dt_items.push(items[0])
+            dt_items.push(items[1])
+            dt_items.push(is_expr)
+            for i in 3..items.len() { dt_items.push(items[i]) }
+            .Some(expand_do_template(mut ctx, mut pool, dt_items, "are", span))
+        }
+        "testing" => {
+            if items.len() < 2 { return .Some(mk_nil(mut pool, span)) }
+            let tc_kw = pool.kw("", "testing-contexts", span)
+            let p1 = pool.vec([tc_kw], span)
+            let conj_s = pool.sym("cljs.core", "conj", span)
+            let push_ctx = mk_call(mut pool, "cljs.test", "update-current-env!", [p1, conj_s, items[1]], span)
+            let p2 = pool.vec([tc_kw], span)
+            let rest_s = pool.sym("cljs.core", "rest", span)
+            let pop_ctx = mk_call(mut pool, "cljs.test", "update-current-env!", [p2, rest_s], span)
+            let fin_s = pool.sym("", "finally", span)
+            let fin_cl = pool.list([fin_s, pop_ctx], span)
+            let try_args: Vec<u32> = Vec.with_capacity(items.len())
+            for i in 2..items.len() { try_args.push(items[i]) }
+            try_args.push(fin_cl)
+            let try_form = mk_call(mut pool, "", "try", move try_args, span)
+            .Some(mk_do(mut pool, [push_ctx, try_form], span))
+        }
+        "deftest" => {
+            if items.len() < 2 || !is_sym(pool, items[1]) {
+                return .Some(mk_nil(mut pool, span))
+            }
+            let name_id = items[1]
+            let vname_full = pool.sym_full_name(name_id) ?? "test"
+            let vsegs = vname_full.split("/")
+            let vname = vsegs[vsegs.len() - 1].clone()
+            let get_v = mk_call(mut pool, "", ".-cljs$$lang$$var", [name_id], span)
+            let tv_call = mk_call(mut pool, "cljs.test", "test-var", [get_v], span)
+            let ev1 = pool.vec([], span)
+            let wrapper_fn = mk_call(mut pool, "", "fn*", [ev1, tv_call], span)
+            let def_form = mk_call(mut pool, "", "def", [name_id, wrapper_fn], span)
+
+            let body = mk_do(mut pool, slice_u32(items, 2), span)
+            let ev2 = pool.vec([], span)
+            let test_fn = mk_call(mut pool, "", "fn*", [ev2, body], span)
+            let ev3 = pool.vec([], span)
+            let getter_fn = mk_call(mut pool, "", "fn*", [ev3, name_id], span)
+            let ns_str = pool.add(cljs_ts.edn.FormKind.Str { val: ctx.ns.clone() }, span)
+            let nm_str = pool.add(cljs_ts.edn.FormKind.Str { val: vname }, span)
+            let reg_call = mk_call(mut pool, "cljs.core", "_register_test_var", [ns_str, nm_str, test_fn, getter_fn], span)
+            let prop_t = mk_call(mut pool, "", ".-cljs$$lang$$var", [name_id], span)
+            let set_var = mk_call(mut pool, "", "set!", [prop_t, reg_call], span)
+            .Some(mk_do(mut pool, [def_form, set_var], span))
+        }
+        "async" => {
+            if items.len() < 2 { return .Some(mk_nil(mut pool, span)) }
+            let done_sym = items[1]
+            let self_sym = ctx.gensym(mut pool, "self", span)
+            let pvec = pool.vec([self_sym, done_sym], span)
+            let inv_items: Vec<u32> = Vec.with_capacity(items.len())
+            inv_items.push(pool.sym("", "-invoke", span))
+            inv_items.push(pvec)
+            for i in 2..items.len() { inv_items.push(items[i]) }
+            let inv_method = pool.list(move inv_items, span)
+            let p_async = pool.sym("cljs.test", "IAsyncTest", span)
+            let p_ifn = pool.sym("cljs.core", "IFn", span)
+            .Some(mk_call(mut pool, "", "reify", [p_async, p_ifn, inv_method], span))
+        }
+        "use-fixtures" => {
+            if items.len() < 2 { return .Some(mk_nil(mut pool, span)) }
+            let is_once = pool.is_kw(items[1], "", "once")
+            let is_each = pool.is_kw(items[1], "", "each")
+            if !is_once && !is_each {
+                return .Some(mk_nil(mut pool, span))
+            }
+            let def_name = if is_once { "cljs-test-once-fixtures" } else { "cljs-test-each-fixtures" }
+            let def_sym = pool.sym("", def_name, span)
+            let fns_vec = pool.vec(slice_u32(items, 2), span)
+            let def_f = mk_call(mut pool, "", "def", [def_sym, fns_vec], span)
+            let ns_str = pool.add(cljs_ts.edn.FormKind.Str { val: ctx.ns.clone() }, span)
+            let reg_f = mk_call(mut pool, "cljs.core", "_register_test_fixtures", [ns_str, items[1], def_sym], span)
+            .Some(mk_do(mut pool, [def_f, reg_f], span))
+        }
+        "test-all-vars-block" => {
+            if items.len() < 2 { return .Some(pool.vec([], span)) }
+            let ns_s = ctx.gensym(mut pool, "ns", span)
+            let env_s = ctx.gensym(mut pool, "env", span)
+            let once_s = ctx.gensym(mut pool, "once", span)
+            let each_s = ctx.gensym(mut pool, "each", span)
+            let get_e = mk_call(mut pool, "cljs.test", "get-current-env", [], span)
+            let get_o = mk_call(mut pool, "cljs.core", "_cljs_test_once_fixtures", [ns_s], span)
+            let get_ea = mk_call(mut pool, "cljs.core", "_cljs_test_each_fixtures", [ns_s], span)
+
+            let is_nil1 = mk_call(mut pool, "cljs.core", "nil?", [env_s], span)
+            let emp_e = mk_call(mut pool, "cljs.test", "empty-env", [], span)
+            let set_e = mk_call(mut pool, "cljs.test", "set-env!", [emp_e], span)
+            let nv1 = mk_nil(mut pool, span)
+            let init_if = mk_if(mut pool, is_nil1, set_e, nv1, span)
+
+            let okw = pool.kw("", "once-fixtures", span)
+            let opath = pool.vec([okw], span)
+            let assoc_s1 = pool.sym("cljs.core", "assoc", span)
+            let set_o = mk_call(mut pool, "cljs.test", "update-current-env!", [opath, assoc_s1, ns_s, once_s], span)
+            let nv2 = mk_nil(mut pool, span)
+            let once_if = mk_if(mut pool, once_s, set_o, nv2, span)
+
+            let ekw = pool.kw("", "each-fixtures", span)
+            let epath = pool.vec([ekw], span)
+            let assoc_s2 = pool.sym("cljs.core", "assoc", span)
+            let set_ea = mk_call(mut pool, "cljs.test", "update-current-env!", [epath, assoc_s2, ns_s, each_s], span)
+            let nv3 = mk_nil(mut pool, span)
+            let each_if = mk_if(mut pool, each_s, set_ea, nv3, span)
+
+            let setup_body = mk_do(mut pool, [init_if, once_if, each_if], span)
+            let ev1 = pool.vec([], span)
+            let setup_fn = mk_call(mut pool, "", "fn*", [ev1, setup_body], span)
+            let setup_vec = pool.vec([setup_fn], span)
+
+            let vars_for = mk_call(mut pool, "cljs.core", "_cljs_test_vars_for_ns", [ns_s], span)
+            let tvb = mk_call(mut pool, "cljs.test", "test-vars-block", [vars_for], span)
+
+            let is_nil2 = mk_call(mut pool, "cljs.core", "nil?", [env_s], span)
+            let clr_e = mk_call(mut pool, "cljs.test", "clear-env!", [], span)
+            let nv4 = mk_nil(mut pool, span)
+            let clr_if = mk_if(mut pool, is_nil2, clr_e, nv4, span)
+            let ev2 = pool.vec([], span)
+            let teardown_fn = mk_call(mut pool, "", "fn*", [ev2, clr_if], span)
+            let teardown_vec = pool.vec([teardown_fn], span)
+
+            let cat_call = mk_call(mut pool, "cljs.core", "concat", [setup_vec, tvb, teardown_vec], span)
+            let lvec = pool.vec([ns_s, items[1], env_s, get_e, once_s, get_o, each_s, get_ea], span)
+            .Some(mk_call(mut pool, "", "let*", [lvec, cat_call], span))
+        }
+        "test-all-vars" => {
+            if items.len() < 2 { return .Some(mk_nil(mut pool, span)) }
+            let ns_s = ctx.gensym(mut pool, "ns", span)
+            let tavb = mk_call(mut pool, "cljs.test", "test-all-vars-block", [ns_s], span)
+            let rmap = pool.map([
+                pool.kw("", "type", span), pool.kw("", "end-test-all-vars", span),
+                pool.kw("", "ns", span), ns_s,
+            ], span)
+            let rep_c = mk_call(mut pool, "cljs.test", "report", [rmap], span)
+            let ev = pool.vec([], span)
+            let end_fn = mk_call(mut pool, "", "fn*", [ev, rep_c], span)
+            let end_v = pool.vec([end_fn], span)
+            let cat = mk_call(mut pool, "cljs.core", "concat", [tavb, end_v], span)
+            let rb = mk_call(mut pool, "cljs.test", "run-block", [cat], span)
+            .Some(mk_let1(mut pool, ns_s, items[1], rb, span))
+        }
+        "test-ns-block" => {
+            if items.len() < 3 { return .Some(pool.vec([], span)) }
+            let env_s = ctx.gensym(mut pool, "env", span)
+            let ns_s = ctx.gensym(mut pool, "ns", span)
+            let hk_s = ctx.gensym(mut pool, "hook", span)
+            let get_hk = mk_call(mut pool, "cljs.core", "_cljs_test_ns_hook", [ns_s], span)
+            let set_e = mk_call(mut pool, "cljs.test", "set-env!", [env_s], span)
+            let bmap = pool.map([
+                pool.kw("", "type", span), pool.kw("", "begin-test-ns", span),
+                pool.kw("", "ns", span), ns_s,
+            ], span)
+            let brep = mk_call(mut pool, "cljs.test", "do-report", [bmap], span)
+            let call_hk = pool.list([hk_s], span)
+            let tavb = mk_call(mut pool, "cljs.test", "test-all-vars-block", [ns_s], span)
+            let blk = mk_call(mut pool, "cljs.test", "block", [tavb], span)
+            let hk_if = mk_if(mut pool, hk_s, call_hk, blk, span)
+            let f1_body = mk_do(mut pool, [set_e, brep, hk_if], span)
+            let ev1 = pool.vec([], span)
+            let f1 = mk_call(mut pool, "", "fn*", [ev1, f1_body], span)
+
+            let emap = pool.map([
+                pool.kw("", "type", span), pool.kw("", "end-test-ns", span),
+                pool.kw("", "ns", span), ns_s,
+            ], span)
+            let erep = mk_call(mut pool, "cljs.test", "do-report", [emap], span)
+            let ev2 = pool.vec([], span)
+            let f2 = mk_call(mut pool, "", "fn*", [ev2, erep], span)
+            let pair_v = pool.vec([f1, f2], span)
+            let lvec = pool.vec([env_s, items[1], ns_s, items[2], hk_s, get_hk], span)
+            .Some(mk_call(mut pool, "", "let*", [lvec, pair_v], span))
+        }
+        "test-ns" => {
+            if items.len() == 2 {
+                let emp = mk_call(mut pool, "cljs.test", "empty-env", [], span)
+                return .Some(mk_call(mut pool, "cljs.test", "test-ns", [emp, items[1]], span))
+            }
+            if items.len() >= 3 {
+                let tnb = mk_call(mut pool, "cljs.test", "test-ns-block", [items[1], items[2]], span)
+                let clr = mk_call(mut pool, "cljs.test", "clear-env!", [], span)
+                let ev = pool.vec([], span)
+                let f = mk_call(mut pool, "", "fn*", [ev, clr], span)
+                let fv = pool.vec([f], span)
+                let cat = mk_call(mut pool, "cljs.core", "concat", [tnb, fv], span)
+                return .Some(mk_call(mut pool, "cljs.test", "run-block", [cat], span))
+            }
+            .Some(mk_nil(mut pool, span))
+        }
+        "run-tests-block" => {
+            if items.len() < 2 { return .Some(pool.vec([], span)) }
+            let first_s = ctx.gensym(mut pool, "env_or_ns", span)
+            let is_ns_s = ctx.gensym(mut pool, "is_ns", span)
+            let env_s = ctx.gensym(mut pool, "env", span)
+            let nss_s = ctx.gensym(mut pool, "ns_list", span)
+            let is_sym_c = mk_call(mut pool, "cljs.core", "symbol?", [first_s], span)
+            let emp = mk_call(mut pool, "cljs.test", "empty-env", [], span)
+            let env_init = mk_if(mut pool, is_ns_s, emp, first_s, span)
+            let rest_v = pool.vec(slice_u32(items, 2), span)
+            let cons_c = mk_call(mut pool, "cljs.core", "cons", [first_s, rest_v], span)
+            let nss_init = mk_if(mut pool, is_ns_s, cons_c, rest_v, span)
+            let inner = mk_run_ns_list_block(mut ctx, mut pool, env_s, nss_s, span)
+            let lvec = pool.vec([
+                first_s, items[1],
+                is_ns_s, is_sym_c,
+                env_s, env_init,
+                nss_s, nss_init,
+            ], span)
+            .Some(mk_call(mut pool, "", "let*", [lvec, inner], span))
+        }
+        "run-tests" => {
+            if items.len() == 1 {
+                let emp = mk_call(mut pool, "cljs.test", "empty-env", [], span)
+                let q = pool.sym("", "quote", span)
+                let cur_ns_sym = pool.sym("", ctx.ns, span)
+                let q_ns = pool.list([q, cur_ns_sym], span)
+                return .Some(mk_call(mut pool, "cljs.test", "run-tests", [emp, q_ns], span))
+            }
+            let rtb = mk_call(mut pool, "cljs.test", "run-tests-block", slice_u32(items, 1), span)
+            .Some(mk_call(mut pool, "cljs.test", "run-block", [rtb], span))
+        }
+        "run-all-tests" => {
+            let re_arg = if items.len() >= 2 { items[1] } else { mk_nil(mut pool, span) }
+            let env_arg = if items.len() >= 3 { items[2] } else { mk_call(mut pool, "cljs.test", "empty-env", [], span) }
+            let env_s = ctx.gensym(mut pool, "env", span)
+            let nss_s = ctx.gensym(mut pool, "ns_list", span)
+            let get_all = mk_call(mut pool, "cljs.core", "_cljs_test_all_ns_syms", [re_arg], span)
+            let blk = mk_run_ns_list_block(mut ctx, mut pool, env_s, nss_s, span)
+            let rb = mk_call(mut pool, "cljs.test", "run-block", [blk], span)
+            let lvec = pool.vec([env_s, env_arg, nss_s, get_all], span)
+            .Some(mk_call(mut pool, "", "let*", [lvec, rb], span))
+        }
+        "run-test" => {
+            if items.len() < 2 || !is_sym(pool, items[1]) {
+                return .Some(mk_nil(mut pool, span))
+            }
+            let v_sym = items[1]
+            let var_form = mk_call(mut pool, "", "var", [v_sym], span)
+            let tv_vec = pool.vec([var_form], span)
+            .Some(mk_call(mut pool, "cljs.test", "test-vars", [tv_vec], span))
+        }
+        _ => .None
+    }
 }
 
 /// Repeatedly macroexpands `form_id` at the top level until a fixed point (bounded to prevent runaway recursion).

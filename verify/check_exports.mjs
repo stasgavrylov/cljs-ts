@@ -86,6 +86,7 @@ function declaredValueKinds(ts, declarationPath, sourceText) {
     true,
   );
   const kinds = new Map();
+  const localKinds = new Map();
   const conflicts = [];
 
   const record = (name, kind) => {
@@ -98,20 +99,54 @@ function declaredValueKinds(ts, declarationPath, sourceText) {
   };
 
   for (const stmt of sourceFile.statements) {
-    if (!hasExportModifier(ts, stmt)) {
-      continue;
-    }
+    const isExported = hasExportModifier(ts, stmt);
     if (ts.isFunctionDeclaration(stmt) && stmt.name) {
-      record(stmt.name.text, "function");
+      localKinds.set(stmt.name.text, "function");
+      if (isExported) {
+        record(stmt.name.text, "function");
+      }
     } else if (ts.isVariableStatement(stmt)) {
       for (const decl of stmt.declarationList.declarations) {
         if (ts.isIdentifier(decl.name)) {
-          record(decl.name.text, "const");
+          localKinds.set(decl.name.text, "const");
+          if (isExported) {
+            record(decl.name.text, "const");
+          }
         }
       }
     } else if (ts.isClassDeclaration(stmt) && stmt.name) {
       // Classes have typeof === "function" at runtime.
-      record(stmt.name.text, "function");
+      localKinds.set(stmt.name.text, "function");
+      if (isExported) {
+        record(stmt.name.text, "function");
+      }
+    }
+  }
+
+  for (const stmt of sourceFile.statements) {
+    if (
+      ts.isExportDeclaration(stmt) &&
+      !stmt.isTypeOnly &&
+      stmt.exportClause &&
+      ts.isNamedExports(stmt.exportClause)
+    ) {
+      for (const el of stmt.exportClause.elements) {
+        if (el.isTypeOnly) {
+          continue;
+        }
+        const exportedName = ts.isStringLiteral(el.name)
+          ? el.name.text
+          : el.name.text;
+        const localName = el.propertyName
+          ? ts.isStringLiteral(el.propertyName)
+            ? el.propertyName.text
+            : el.propertyName.text
+          : exportedName;
+        const kind = localKinds.get(localName) ?? kinds.get(localName);
+        if (kind) {
+          record(exportedName, kind);
+        }
+      }
     }
   }
 

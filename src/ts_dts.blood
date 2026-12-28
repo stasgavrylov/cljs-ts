@@ -367,7 +367,8 @@ priv fn select_fragment_arglist_idx(
 priv fn emit_single_fn_overload(
     mut idx: cljs_ts.ts_schema.SchemaIndex,
     mut tp: cljs_ts.ts_type.TsPool,
-    js_name: str,
+    decl_kw: str,
+    decl_ident: str,
     arglists: Vec<Vec<str>>,
     preferred_ai: Option<u64>,
     args_s: u32,
@@ -534,9 +535,9 @@ priv fn emit_single_fn_overload(
         } else { "" }
         let params_joined = std.text.join(pparts, ", ")
         let sig = if pred_param_idx >= 0 && pred_param_idx.to_u64() < param_names.len() && !param_is_rest[pred_param_idx.to_u64()] {
-            "export function $js_name$gen_decl($params_joined): ${param_names[pred_param_idx.to_u64()]} is $pred_target_str;"
+            "$decl_kw function $decl_ident$gen_decl($params_joined): ${param_names[pred_param_idx.to_u64()]} is $pred_target_str;"
         } else {
-            "export function $js_name$gen_decl($params_joined): $ret_type_str;"
+            "$decl_kw function $decl_ident$gen_decl($params_joined): $ret_type_str;"
         }
         sigs.push(sig)
     }
@@ -591,7 +592,18 @@ priv fn compile_exported_def(
     rctx: cljs_ts.ts_type.RenderCtx,
     readonly: bool,
 ) -> CompiledDefDecl {
-    let js_name = cljs_ts.munge.munge_ident(d.name)
+    let pub_name = if !d.export_name.is_empty() {
+        d.export_name.clone()
+    } else {
+        cljs_ts.munge.munge_ident(d.name)
+    }
+    let direct_export = cljs_ts.munge.is_ts_ident(pub_name) && !cljs_ts.munge.is_js_reserved(pub_name)
+    let decl_kw = if direct_export { "export" } else { "declare" }
+    let decl_ident = if direct_export {
+        pub_name.clone()
+    } else {
+        "__export_${cljs_ts.munge.munge_ident(d.name)}"
+    }
     let agg_refs: Set<str> = Set.new()
     let agg_in_refs: Set<str> = Set.new()
     let agg_local: Map<str, u32> = Map.new()
@@ -649,7 +661,7 @@ priv fn compile_exported_def(
             let seen_sigs: Set<str> = Set.new()
             for ei in 0..eff_arities.len() {
                 let sigs = emit_single_fn_overload(
-                    mut idx, mut tp, js_name, d.arglists, eff_arities[ei].2,
+                    mut idx, mut tp, decl_kw, decl_ident, d.arglists, eff_arities[ei].2,
                     eff_arities[ei].0, eff_arities[ei].1, preserves_kind, clj_to_js_ret, rctx, readonly,
                     mut agg_refs, mut agg_in_refs, mut agg_local, mut agg_brands, mut agg_diags,
                 )
@@ -675,15 +687,23 @@ priv fn compile_exported_def(
                     pparts.push("...$rnm: unknown[]")
                 }
                 let joined = std.text.join(pparts, ", ")
-                lines.push("export function $js_name($joined): unknown;")
+                lines.push("$decl_kw function $decl_ident($joined): unknown;")
             }
         } else {
             // Exported fn with no arglist and no schema (e.g. `(def ^:export f (comp ...))`)
-            lines.push("export function $js_name(...args: unknown[]): unknown;")
+            lines.push("$decl_kw function $decl_ident(...args: unknown[]): unknown;")
+        }
+        if !direct_export {
+            let export_alias = if cljs_ts.munge.is_ts_ident(pub_name) {
+                pub_name.clone()
+            } else {
+                cljs_ts.ts_type.quote_ts_string(pub_name)
+            }
+            lines.push("export { $decl_ident as $export_alias };")
         }
         let body = std.text.join(lines, "\n")
         return CompiledDefDecl {
-            js_name
+            js_name: pub_name
             decl_text: "$jsdoc$body"
             registry_refs: move agg_refs
             input_registry_refs: move agg_in_refs
@@ -708,9 +728,19 @@ priv fn compile_exported_def(
     }
     cljs_ts.ts_refs.collect_opaque_brands(tp, ty, mut agg_brands)
     let ty_str = cljs_ts.ts_type.render(tp, ty, rctx)
+    let const_decl_text = if direct_export {
+        "${jsdoc}export const $pub_name: $ty_str;"
+    } else {
+        let export_alias = if cljs_ts.munge.is_ts_ident(pub_name) {
+            pub_name.clone()
+        } else {
+            cljs_ts.ts_type.quote_ts_string(pub_name)
+        }
+        "${jsdoc}declare const $decl_ident: $ty_str;\nexport { $decl_ident as $export_alias };"
+    }
     CompiledDefDecl {
-        js_name: js_name.clone()
-        decl_text: "${jsdoc}export const $js_name: $ty_str;"
+        js_name: pub_name
+        decl_text: const_decl_text
         registry_refs: move agg_refs
         input_registry_refs: move agg_in_refs
         local_defs: move agg_local

@@ -43,6 +43,7 @@ priv fn index_dir(
 /// Scores a `.cp` file's contents for CLJS compilation.
 /// Requires `src` (or `cljs/src`) and an existing `clojurescript` JAR; prefers `src`, `malli`, and `cljs/src`.
 priv fn score_cp_content(root_dir: str, content: str) -> Option<u64> needs { std.sys.Fs } {
+    let norm_root = std.path.normalize(root_dir)
     let parts = content.trim().split(":")
     let has_cljs_src = false
     let has_src = false
@@ -59,12 +60,12 @@ priv fn score_cp_content(root_dir: str, content: str) -> Option<u64> needs { std
             has_src = true
         } else if raw.ends_with(".jar") {
             if !has_cljs_jar && raw.contains("clojurescript") {
-                let full = if raw.starts_with("/") { raw } else { std.path.join(root_dir, raw) }
+                let full = if raw.starts_with("/") { std.path.normalize(raw) } else { std.path.normalize(std.path.join(norm_root, raw)) }
                 if std.sys.Fs.exists(full) ?? false {
                     has_cljs_jar = true
                 }
             } else if !has_malli_jar && raw.contains("malli") {
-                let full = if raw.starts_with("/") { raw } else { std.path.join(root_dir, raw) }
+                let full = if raw.starts_with("/") { std.path.normalize(raw) } else { std.path.normalize(std.path.join(norm_root, raw)) }
                 if std.sys.Fs.exists(full) ?? false {
                     has_malli_jar = true
                 }
@@ -140,6 +141,7 @@ pub fn discover_cp_file(project_dir: str) -> str needs { std.sys.Fs } fails { Cp
 
 /// Builds a Classpath index from a project root and a list of directory/JAR entries.
 pub fn Classpath.from_entries(root_dir: str, entries: Vec<str>) -> Classpath needs { std.sys.Fs } {
+    let norm_root = std.path.normalize(root_dir)
     let jars: Vec<cljs_ts.zip_reader.ZipArchive> = []
     let jar_paths: Vec<str> = []
     let files: Map<str, SourceLoc> = Map.new()
@@ -149,7 +151,7 @@ pub fn Classpath.from_entries(root_dir: str, entries: Vec<str>) -> Classpath nee
         if raw.is_empty() {
             continue
         }
-        let full = if raw.starts_with("/") { raw } else { std.path.join(root_dir, raw) }
+        let full = if raw.starts_with("/") { std.path.normalize(raw) } else { std.path.normalize(std.path.join(norm_root, raw)) }
         if !(std.sys.Fs.exists(full) ?? false) {
             continue
         }
@@ -171,7 +173,7 @@ pub fn Classpath.from_entries(root_dir: str, entries: Vec<str>) -> Classpath nee
             index_dir(full, "", mut files)
         }
     }
-    Classpath { root_dir: root_dir.clone(), jars: move jars, jar_paths: move jar_paths, files: move files }
+    Classpath { root_dir: move norm_root, jars: move jars, jar_paths: move jar_paths, files: move files }
 }
 
 /// Builds a Classpath index from a project root and a `.cp` file (colon-separated dirs & JARs).
@@ -336,16 +338,71 @@ priv fn parse_pom_deps(pom_xml: str, group: str, version: str) -> Vec<MvnCoord> 
     out
 }
 
+priv fn unwrap_cp_form(pool: cljs_ts.edn.FormPool, id: u32) -> u32 {
+    let cur = id
+    for _ in 0..8 {
+        let idx = cur.to_u64()
+        if idx >= pool.nodes.len() { return cur }
+        match pool.nodes[idx].kind {
+            .Tagged { tag, val } => {
+                if tag == "shadow/env" {
+                    let vidx = val.to_u64()
+                    if vidx < pool.nodes.len() {
+                        let picked: Option<u32> = match pool.nodes[vidx].kind {
+                            .Vector { items } => {
+                                let found: Option<u32> = .None
+                                let k: u64 = 1
+                                while k + 1 < items.len() {
+                                    if pool.is_kw(items[k], "", "default") {
+                                        found = .Some(items[k + 1])
+                                        break
+                                    }
+                                    k += 1
+                                }
+                                if found is .None && items.len() == 2 {
+                                    found = .Some(items[1])
+                                }
+                                found
+                            }
+                            _ => .None
+                        }
+                        if picked is .Some(d) {
+                            cur = d
+                            continue
+                        }
+                    }
+                }
+                cur = val
+            }
+            _ => return cur
+        }
+    }
+    cur
+}
+
 priv fn collect_edn_str_vec(pool: cljs_ts.edn.FormPool, form_id: u32, mut out: Vec<str>) {
-    let items: Vec<u32> = match pool.nodes[form_id.to_u64()].kind {
-        .Vector { items } | .List { items } => items.clone()
+    let uid = unwrap_cp_form(pool, form_id)
+    let idx = uid.to_u64()
+    if idx >= pool.nodes.len() { return }
+    let items: Vec<u32> = match pool.nodes[idx].kind {
+        .Vector { items } | .List { items } | .Set { items } => items.clone()
         _ => return
     }
     for i in 0..items.len() {
-        if pool.str_val(items[i]) is .Some(s) {
+        let it_id = unwrap_cp_form(pool, items[i])
+        if pool.str_val(it_id) is .Some(s) {
             out.push(s)
         }
     }
+}
+
+priv fn push_unique_str(mut xs: Vec<str>, s: str) {
+    let trimmed = s.trim()
+    if trimmed.is_empty() { return }
+    for i in 0..xs.len() {
+        if xs[i] == trimmed { return }
+    }
+    xs.push(trimmed)
 }
 
 priv fn collect_edn_deps(
@@ -370,17 +427,391 @@ priv fn collect_edn_deps(
             }
             _ => continue
         }
+        let git_sha_opt: Option<u32> = if pool.map_get_kw(v_id, "git", "sha") is .Some(sid) {
+            .Some(sid)
+        } else {
+            pool.map_get_kw(v_id, "", "sha")
+        }
         if pool.map_get_kw(v_id, "mvn", "version") is .Some(ver_id) {
             if pool.str_val(ver_id) is .Some(ver) {
                 coords.push(MvnCoord { group, artifact, version: ver })
             }
-        } else if pool.map_get_kw(v_id, "git", "sha") is .Some(sha_id) {
+        } else if git_sha_opt is .Some(sha_id) {
             if pool.str_val(sha_id) is .Some(sha) {
                 if !gitlibs_root.is_empty() {
-                    extra_dirs.push("$gitlibs_root/$group/$artifact/$sha/src")
+                    extra_dirs.push(std.path.join(gitlibs_root, "$group/$artifact/$sha/src"))
                 }
             }
         }
+    }
+}
+
+priv fn collect_lein_deps_vec(
+    pool: cljs_ts.edn.FormPool,
+    vec_id: u32,
+    mut coords: Vec<MvnCoord>,
+) {
+    let uid = unwrap_cp_form(pool, vec_id)
+    let idx = uid.to_u64()
+    if idx >= pool.nodes.len() { return }
+    let items: Vec<u32> = match pool.nodes[idx].kind {
+        .Vector { items } | .List { items } => items.clone()
+        _ => return
+    }
+    for i in 0..items.len() {
+        let dep_id = unwrap_cp_form(pool, items[i])
+        let didx = dep_id.to_u64()
+        if didx >= pool.nodes.len() { continue }
+        let ditems: Vec<u32> = match pool.nodes[didx].kind {
+            .Vector { items: vi } | .List { items: vi } => vi.clone()
+            _ => continue
+        }
+        if ditems.len() < 2 { continue }
+        let sym_id = unwrap_cp_form(pool, ditems[0])
+        let ver_id = unwrap_cp_form(pool, ditems[1])
+        let (group, artifact) = match pool.nodes[sym_id.to_u64()].kind {
+            .Symbol { ns, name } => {
+                if ns.is_empty() { (name.clone(), name.clone()) } else { (ns.clone(), name.clone()) }
+            }
+            _ => continue
+        }
+        if pool.str_val(ver_id) is .Some(ver) {
+            if !group.is_empty() && !artifact.is_empty() && !ver.is_empty() {
+                coords.push(MvnCoord { group, artifact, version: ver })
+            }
+        }
+    }
+}
+
+priv fn scan_project_clj_form(
+    pool: cljs_ts.edn.FormPool,
+    form_id: u32,
+    mut coords: Vec<MvnCoord>,
+) {
+    let uid = unwrap_cp_form(pool, form_id)
+    let idx = uid.to_u64()
+    if idx >= pool.nodes.len() { return }
+    match pool.nodes[idx].kind {
+        .List { items } | .Vector { items } => {
+            let xs = items.clone()
+            let i: u64 = 0
+            while i < xs.len() {
+                if pool.is_kw(xs[i], "", "dependencies") && i + 1 < xs.len() {
+                    collect_lein_deps_vec(pool, xs[i + 1], mut coords)
+                    i += 2
+                    continue
+                }
+                if pool.is_kw(xs[i], "", "profiles") && i + 1 < xs.len() {
+                    scan_project_clj_form(pool, xs[i + 1], mut coords)
+                    i += 2
+                    continue
+                }
+                i += 1
+            }
+        }
+        .Map { entries } => {
+            let es = entries.clone()
+            let i: u64 = 0
+            while i + 1 < es.len() {
+                if pool.is_kw(es[i], "", "dependencies") {
+                    collect_lein_deps_vec(pool, es[i + 1], mut coords)
+                } else {
+                    scan_project_clj_form(pool, es[i + 1], mut coords)
+                }
+                i += 2
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn resolve_m2_repo() -> str needs { std.sys.Env } {
+    let m2_env = std.sys.Env.var("M2_REPO") ?? ""
+    if !m2_env.is_empty() {
+        return m2_env
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.is_empty() { "" } else { std.path.join(home, ".m2/repository") }
+}
+
+priv fn resolve_maven_bfs(
+    m2_repo: str,
+    mut queue: Vec<MvnCoord>,
+    mut cp_entries: Vec<str>,
+) needs { std.sys.Fs } {
+    if m2_repo.is_empty() { return }
+    let seen: Set<str> = Set.new()
+    let qi: u64 = 0
+    while qi < queue.len() {
+        let coord = queue[qi]
+        qi += 1
+        let key = "${coord.group}/${coord.artifact}"
+        if seen.contains(key) { continue }
+        let _ = seen.insert(key)
+        let group_path = coord.group.replace(".", "/")
+        let exact_jar = std.path.join(m2_repo, "$group_path/${coord.artifact}/${coord.version}/${coord.artifact}-${coord.version}.jar")
+        let eff_ver = if std.sys.Fs.exists(exact_jar) ?? false {
+            coord.version.clone()
+        } else if find_highest_cached_jar(m2_repo, coord.group, coord.artifact) is .Some(fb) {
+            fb.version
+        } else {
+            coord.version.clone()
+        }
+        let dir = std.path.join(m2_repo, "$group_path/${coord.artifact}/$eff_ver")
+        let jar = std.path.join(dir, "${coord.artifact}-$eff_ver.jar")
+        if std.sys.Fs.exists(jar) ?? false {
+            cp_entries.push(jar)
+        }
+        let pom = std.path.join(dir, "${coord.artifact}-$eff_ver.pom")
+        let pom_opt: Option<str> = try { .Some(std.sys.Fs.read_text(pom)?) } catch {
+            std.sys.IoError { .. } => .None
+            Malformed { .. } => .None
+        }
+        if pom_opt is .Some(pom_xml) {
+            let sub = parse_pom_deps(pom_xml, coord.group, eff_ver)
+            for c in move sub {
+                let sk = "${c.group}/${c.artifact}"
+                if !seen.contains(sk) {
+                    queue.push(move c)
+                }
+            }
+        }
+    }
+}
+
+priv fn is_ver_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+priv fn split_version_segments(v: str) -> Vec<str> {
+    let b: [u8] = v
+    let out: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..b.len() {
+        if b[i] == '.' || b[i] == '-' || b[i] == '_' {
+            let seg: view str = v[start..i]
+            out.push(seg.to_owned())
+            start = i + 1
+        }
+    }
+    let tail: view str = v[start..b.len()]
+    out.push(tail.to_owned())
+    out
+}
+
+priv fn is_all_digits(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() == 0 { return false }
+    for i in 0..b.len() {
+        if !is_ver_digit(b[i]) { return false }
+    }
+    true
+}
+
+priv fn cmp_digit_slice(a: [u8], b: [u8]) -> Ordering {
+    let ia: u64 = 0
+    while ia < a.len() && a[ia] == '0' { ia += 1 }
+    let ib: u64 = 0
+    while ib < b.len() && b[ib] == '0' { ib += 1 }
+    let la = a.len() - ia
+    let lb = b.len() - ib
+    if la < lb { return Ordering.Less }
+    if la > lb { return Ordering.Greater }
+    for k in 0..la {
+        let ca = a[ia + k]
+        let cb = b[ib + k]
+        if ca < cb { return Ordering.Less }
+        if ca > cb { return Ordering.Greater }
+    }
+    Ordering.Equal
+}
+
+priv fn cmp_mixed_segment(a: str, b: str) -> Ordering {
+    let ba: [u8] = a
+    let bb: [u8] = b
+    let ia: u64 = 0
+    let ib: u64 = 0
+    while ia < ba.len() && ib < bb.len() {
+        let da = is_ver_digit(ba[ia])
+        let db = is_ver_digit(bb[ib])
+        if da && db {
+            let ea = ia
+            while ea < ba.len() && is_ver_digit(ba[ea]) { ea += 1 }
+            let eb = ib
+            while eb < bb.len() && is_ver_digit(bb[eb]) { eb += 1 }
+            let c = cmp_digit_slice(ba[ia..ea], bb[ib..eb])
+            if c != Ordering.Equal { return c }
+            ia = ea
+            ib = eb
+        } else {
+            let ca = ba[ia]
+            let cb = bb[ib]
+            if ca < cb { return Ordering.Less }
+            if ca > cb { return Ordering.Greater }
+            ia += 1
+            ib += 1
+        }
+    }
+    if ia < ba.len() { return Ordering.Greater }
+    if ib < bb.len() { return Ordering.Less }
+    Ordering.Equal
+}
+
+/// Compares Maven version strings numerically across dot/hyphen segments (`"1.12.134" > "1.7.170"`).
+pub fn compare_version_str(a: str, b: str) -> Ordering {
+    if a == b { return Ordering.Equal }
+    let sa = split_version_segments(a)
+    let sb = split_version_segments(b)
+    let max_len = if sa.len() > sb.len() { sa.len() } else { sb.len() }
+    for i in 0..max_len {
+        if i < sa.len() && i < sb.len() {
+            let xa = sa[i]
+            let xb = sb[i]
+            if xa == xb { continue }
+            let na = is_all_digits(xa)
+            let nb = is_all_digits(xb)
+            if na && nb {
+                let ba: [u8] = xa
+                let bb: [u8] = xb
+                let c = cmp_digit_slice(ba, bb)
+                if c != Ordering.Equal { return c }
+            } else if na && !nb {
+                return Ordering.Greater
+            } else if !na && nb {
+                return Ordering.Less
+            } else {
+                let c = cmp_mixed_segment(xa, xb)
+                if c != Ordering.Equal { return c }
+            }
+        } else if i < sa.len() {
+            let xa = sa[i]
+            if xa.is_empty() { continue }
+            if is_all_digits(xa) {
+                let ba: [u8] = xa
+                let z: [u8] = "0"
+                if cmp_digit_slice(ba, z) == Ordering.Greater {
+                    return Ordering.Greater
+                }
+            } else {
+                // Pre-release qualifier (e.g. 1.2.0-alpha1 < 1.2.0)
+                return Ordering.Less
+            }
+        } else {
+            let xb = sb[i]
+            if xb.is_empty() { continue }
+            if is_all_digits(xb) {
+                let bb: [u8] = xb
+                let z: [u8] = "0"
+                if cmp_digit_slice(bb, z) == Ordering.Greater {
+                    return Ordering.Less
+                }
+            } else {
+                return Ordering.Greater
+            }
+        }
+    }
+    Ordering.Equal
+}
+
+priv fn find_highest_cached_jar(
+    m2_repo: str,
+    group: str,
+    artifact: str,
+) -> Option<MvnCoord> needs { std.sys.Fs } {
+    if m2_repo.is_empty() { return .None }
+    let group_path = group.replace(".", "/")
+    let art_dir = std.path.join(m2_repo, "$group_path/$artifact")
+    let entries = try { std.sys.Fs.list(art_dir)? } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    let has_best = false
+    let best_ver = ""
+    for i in 0..entries.len() {
+        let name = entries[i].name.clone()
+        if !(entries[i].kind is .Dir) || name.starts_with(".") {
+            continue
+        }
+        let jar_path = std.path.join(art_dir, "$name/$artifact-$name.jar")
+        if !(std.sys.Fs.exists(jar_path) ?? false) {
+            continue
+        }
+        if !has_best || compare_version_str(name, best_ver) == Ordering.Greater {
+            has_best = true
+            best_ver = move name
+        }
+    }
+    if has_best {
+        .Some(MvnCoord { group: group.clone(), artifact: artifact.clone(), version: move best_ver })
+    } else {
+        .None
+    }
+}
+
+priv fn coord_jar_exists(m2_repo: str, c: MvnCoord) -> bool needs { std.sys.Fs } {
+    if m2_repo.is_empty() { return false }
+    let group_path = c.group.replace(".", "/")
+    let jar = std.path.join(m2_repo, "$group_path/${c.artifact}/${c.version}/${c.artifact}-${c.version}.jar")
+    std.sys.Fs.exists(jar) ?? false
+}
+
+priv fn queue_has_cached_coord(m2_repo: str, queue: Vec<MvnCoord>, group: str, artifact: str) -> bool needs { std.sys.Fs } {
+    for i in 0..queue.len() {
+        if queue[i].group == group && queue[i].artifact == artifact {
+            if coord_jar_exists(m2_repo, queue[i]) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn index_dir_prefer_disk(
+    root: str,
+    prefix: str,
+    mut files: Map<str, SourceLoc>,
+) needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(root)? } catch { std.sys.IoError { .. } => return }
+    for i in 0..entries.len() {
+        let name = entries[i].name.clone()
+        if name.starts_with(".") {
+            continue
+        }
+        let full = std.path.join(root, name)
+        let rel = if prefix.is_empty() { name.clone() } else { "$prefix/$name" }
+        if entries[i].kind is .Dir {
+            index_dir_prefer_disk(full, rel, mut files)
+        } else if name.ends_with(".cljs") || name.ends_with(".cljc") || name.ends_with(".clj") || name.ends_with(".js") {
+            let can_insert = match files.get_view(rel) {
+                .None => true
+                .Some(.Jar { .. }) => true
+                .Some(.Disk { .. }) => false
+            }
+            if can_insert {
+                files.insert(move rel, SourceLoc.Disk { full_path: move full })
+            }
+        }
+    }
+}
+
+priv fn append_jar_paths_to_cp(mut cp: Classpath, jar_paths_to_add: Vec<str>) needs { std.sys.Fs } {
+    for i in 0..jar_paths_to_add.len() {
+        let full = jar_paths_to_add[i].trim()
+        if full.is_empty() || !full.ends_with(".jar") { continue }
+        if cp.jar_paths.contains(full) { continue }
+        if !(std.sys.Fs.exists(full) ?? false) { continue }
+        let bytes = try { std.sys.Fs.read(full)? } catch { std.sys.IoError { .. } => continue }
+        let arch = try { cljs_ts.zip_reader.ZipArchive.from_bytes(move bytes)? } catch {
+            cljs_ts.zip_reader.ZipError { .. } => continue
+        }
+        let jar_idx = cp.jars.len()
+        let keys = arch.entries.keys_view()
+        for k in keys {
+            if !cp.files.contains(k) {
+                cp.files.insert(k.clone(), SourceLoc.Jar { jar_index: jar_idx, entry_name: k.clone() })
+            }
+        }
+        cp.jars.push(move arch)
+        cp.jar_paths.push(move full)
     }
 }
 
@@ -404,7 +835,7 @@ pub fn Classpath.from_deps_edn(
     }
     let root_map = forms[0]
     let home = std.sys.Env.var("HOME") ?? ""
-    let m2_repo = std.sys.Env.var("M2_REPO") ?? (if home.is_empty() { "" } else { "$home/.m2/repository" })
+    let m2_repo = resolve_m2_repo()
     let gitlibs_root = if home.is_empty() { "" } else { "$home/.gitlibs/libs" }
 
     let cp_entries: Vec<str> = []
@@ -445,55 +876,253 @@ pub fn Classpath.from_deps_edn(
         cp_entries.push(git_dirs[i].clone())
     }
 
-    // BFS transitive Maven POM resolution against local ~/.m2/repository
-    let seen: Set<str> = Set.new()
-    let qi: u64 = 0
-    while qi < queue.len() && !m2_repo.is_empty() {
-        let coord = queue[qi]
-        qi += 1
-        let key = "${coord.group}/${coord.artifact}"
-        if seen.contains(key) { continue }
-        let _ = seen.insert(key)
-        let group_path = coord.group.replace(".", "/")
-        let dir = "$m2_repo/$group_path/${coord.artifact}/${coord.version}"
-        let jar = "$dir/${coord.artifact}-${coord.version}.jar"
-        if std.sys.Fs.exists(jar) ?? false {
-            cp_entries.push(jar)
+    resolve_maven_bfs(m2_repo, mut queue, mut cp_entries)
+    Classpath.from_entries(project_dir, cp_entries)
+}
+
+/// Pure-Blood standalone `shadow-cljs.edn` classpath resolver (`:source-paths`, `:dependencies`,
+/// optional `project.clj` `:dependencies`, auto-seeded ClojureScript + `tools.reader`, and transitive Maven POMs).
+pub fn Classpath.from_shadow_edn(
+    project_dir: str,
+    shadow_edn_text: str,
+    extra_paths: Vec<str>,
+) -> Classpath needs { std.sys.Env, std.sys.Fs } fails { CpError } {
+    let eff_text = if !shadow_edn_text.trim().is_empty() {
+        shadow_edn_text.clone()
+    } else {
+        let shadow_path = std.path.join(project_dir, "shadow-cljs.edn")
+        try { std.sys.Fs.read_text(shadow_path)? } catch {
+            std.sys.IoError { .. } => "{}"
+            Malformed { .. } => fail CpError { message: "invalid UTF-8 in $shadow_path" }
         }
-        let pom = "$dir/${coord.artifact}-${coord.version}.pom"
-        let pom_opt: Option<str> = try { .Some(std.sys.Fs.read_text(pom)?) } catch {
+    }
+    let pool = cljs_ts.edn.FormPool.new()
+    let forms = cljs_ts.reader.read_all(eff_text, 0, ["clj"], mut pool) catch {
+        cljs_ts.reader.ReadError { message, .. } => fail CpError { message: "failed to parse shadow-cljs.edn: $message" }
+    }
+
+    let cp_entries: Vec<str> = []
+    let queue: Vec<MvnCoord> = []
+    let has_shadow_deps = false
+
+    if forms.len() > 0 {
+        let root_map = unwrap_cp_form(pool, forms[0])
+        let src_paths: Vec<str> = []
+        if pool.map_get_kw(root_map, "", "source-paths") is .Some(sp_id) {
+            collect_edn_str_vec(pool, sp_id, mut src_paths)
+        } else {
+            src_paths.push("src")
+        }
+        for i in 0..src_paths.len() {
+            push_unique_str(mut cp_entries, src_paths[i])
+        }
+        if pool.map_get_kw(root_map, "", "dependencies") is .Some(deps_id) {
+            has_shadow_deps = true
+            collect_lein_deps_vec(pool, deps_id, mut queue)
+        }
+    } else {
+        push_unique_str(mut cp_entries, "src")
+    }
+
+    for i in 0..extra_paths.len() {
+        push_unique_str(mut cp_entries, extra_paths[i])
+    }
+
+    // Fallback scan of project.clj :dependencies when shadow-cljs.edn omits :dependencies
+    if !has_shadow_deps {
+        let proj_clj = std.path.join(project_dir, "project.clj")
+        let ptxt_opt: Option<str> = try { .Some(std.sys.Fs.read_text(proj_clj)?) } catch {
             std.sys.IoError { .. } => .None
             Malformed { .. } => .None
         }
-        if pom_opt is .Some(pom_xml) {
-            let sub = parse_pom_deps(pom_xml, coord.group, coord.version)
-            for c in move sub {
-                let sk = "${c.group}/${c.artifact}"
-                if !seen.contains(sk) {
-                    queue.push(move c)
-                }
+        if ptxt_opt is .Some(ptxt) {
+            let p_pool = cljs_ts.edn.FormPool.new()
+            let p_forms = cljs_ts.reader.read_all(ptxt, 0, ["clj"], mut p_pool) catch {
+                cljs_ts.reader.ReadError { .. } => []
+            }
+            for fi in 0..p_forms.len() {
+                scan_project_clj_form(p_pool, p_forms[fi], mut queue)
             }
         }
     }
+
+    let m2_repo = resolve_m2_repo()
+    if !queue_has_cached_coord(m2_repo, queue, "org.clojure", "clojurescript") {
+        if find_highest_cached_jar(m2_repo, "org.clojure", "clojurescript") is .Some(c) {
+            queue.push(move c)
+        }
+    }
+    if !queue_has_cached_coord(m2_repo, queue, "org.clojure", "tools.reader") {
+        if find_highest_cached_jar(m2_repo, "org.clojure", "tools.reader") is .Some(c) {
+            queue.push(move c)
+        }
+    }
+
+    resolve_maven_bfs(m2_repo, mut queue, mut cp_entries)
     Classpath.from_entries(project_dir, cp_entries)
+}
+
+priv fn extract_shadow_source_paths(shadow_edn_text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if shadow_edn_text.trim().is_empty() { return out }
+    let pool = cljs_ts.edn.FormPool.new()
+    let forms = cljs_ts.reader.read_all(shadow_edn_text, 0, ["clj"], mut pool) catch {
+        cljs_ts.reader.ReadError { .. } => return out
+    }
+    if forms.len() == 0 { return out }
+    let root_map = unwrap_cp_form(pool, forms[0])
+    if pool.map_get_kw(root_map, "", "source-paths") is .Some(sp_id) {
+        collect_edn_str_vec(pool, sp_id, mut out)
+    }
+    out
+}
+
+/// Auto-resolves a project's CLJS classpath with `shadow-cljs.edn` awareness:
+/// prefers `.cpcache/*.cp`, then `deps.edn` (falling back to highest cached `clojurescript`/`tools.reader`
+/// if `cljs/core.cljs` is missing), then standalone `from_shadow_edn`, while ensuring all
+/// `shadow-cljs.edn` `:source-paths` and `extra_paths` directories are indexed.
+pub fn Classpath.auto_resolve_with_shadow(
+    project_dir: str,
+    aliases: Vec<str>,
+    shadow_edn_text: str,
+    extra_paths: Vec<str>,
+) -> Classpath needs { std.sys.Env, std.sys.Fs } fails { CpError } {
+    let shadow_paths = extract_shadow_source_paths(shadow_edn_text)
+    for i in 0..extra_paths.len() {
+        push_unique_str(mut shadow_paths, extra_paths[i])
+    }
+
+    let cp_opt: Option<str> = try { .Some(discover_cp_file(project_dir)?) } catch {
+        CpError { .. } => .None
+    }
+    let deps_path = std.path.join(project_dir, "deps.edn")
+    let cp = if cp_opt is .Some(cp_file) {
+        Classpath.from_cp_file(project_dir, cp_file)?
+    } else if std.sys.Fs.exists(deps_path) ?? false {
+        Classpath.from_deps_edn(project_dir, aliases)?
+    } else {
+        Classpath.from_shadow_edn(project_dir, shadow_edn_text, extra_paths)?
+    }
+
+    // Ensure shadow :source-paths and extra_paths are indexed as Disk entries
+    for i in 0..shadow_paths.len() {
+        let raw = shadow_paths[i].trim()
+        if raw.is_empty() { continue }
+        let full = if raw.starts_with("/") { std.path.normalize(raw) } else { std.path.normalize(std.path.join(cp.root_dir, raw)) }
+        if (std.sys.Fs.exists(full) ?? false) && !full.ends_with(".jar") {
+            index_dir_prefer_disk(full, "", mut cp.files)
+        }
+    }
+
+    // If cljs/core.cljs is still missing (e.g. deps.edn lacked clojurescript or pinned an uncached version),
+    // fall back to highest cached org.clojure/clojurescript and org.clojure/tools.reader in ~/.m2/repository.
+    if !cp.files.contains("cljs/core.cljs") {
+        let m2_repo = resolve_m2_repo()
+        let fb_queue: Vec<MvnCoord> = []
+        if find_highest_cached_jar(m2_repo, "org.clojure", "clojurescript") is .Some(c) {
+            fb_queue.push(move c)
+        }
+        if find_highest_cached_jar(m2_repo, "org.clojure", "tools.reader") is .Some(c) {
+            fb_queue.push(move c)
+        }
+        if fb_queue.len() > 0 {
+            let fb_jars: Vec<str> = []
+            resolve_maven_bfs(m2_repo, mut fb_queue, mut fb_jars)
+            append_jar_paths_to_cp(mut cp, fb_jars)
+        }
+    }
+
+    cp
 }
 
 /// Auto-resolves a project's CLJS classpath: prefers a valid `<project_dir>/.cpcache/*.cp`,
 /// falling back to pure-Blood `deps.edn` + `~/.m2/repository` resolution (zero JVM).
-pub fn Classpath.auto_resolve(
+priv fn Classpath.auto_resolve(
     project_dir: str,
     aliases: Vec<str>,
 ) -> Classpath needs { std.sys.Env, std.sys.Fs } fails { CpError } {
-    let cp_opt: Option<str> = try { .Some(discover_cp_file(project_dir)?) } catch {
-        CpError { .. } => .None
-    }
-    if cp_opt is .Some(cp_file) {
-        return Classpath.from_cp_file(project_dir, cp_file)?
-    }
-    Classpath.from_deps_edn(project_dir, aliases)?
+    Classpath.auto_resolve_with_shadow(project_dir, aliases, "", [])?
 }
 
-/// Resolves a CLJS runtime namespace (`.cljs`, then `.cljc`) to its relative classpath path.
+/// Returns the parent directory on disk for a local `.Disk` classpath entry, or `""` for JAR/missing entries.
+pub fn Classpath.disk_dir_of(cp: Classpath, rel_path: str) -> str {
+    let .Some(loc) = cp.files.get_view(rel_path) else {
+        return ""
+    }
+    match loc {
+        .Disk { full_path } => std.path.parent(full_path) ?? ""
+        .Jar { .. } => ""
+    }
+}
+
+priv fn path_stem_to_ns(rel_path: str) -> str {
+    let end: u64 = if rel_path.ends_with(".cljs") || rel_path.ends_with(".cljc") {
+        rel_path.len() - 5
+    } else if rel_path.ends_with(".clj") {
+        rel_path.len() - 4
+    } else {
+        rel_path.len()
+    }
+    let b: [u8] = rel_path
+    let out = std.bytes.Bytes.with_capacity(end)
+    for i in 0..end {
+        let c = b[i]
+        if c == '/' {
+            out.push_byte('.')
+        } else if c == '_' {
+            out.push_byte('-')
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Discovers all local `.Disk` `.cljs` and `.cljc` namespaces on the classpath (deduplicated and sorted).
+/// Retains the path-derived fallback namespace even if reading a source file fails with a `ReadError`.
+pub fn Classpath.discover_disk_namespaces(cp: Classpath) -> Vec<str> needs { std.sys.Fs } {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    let keys = cp.files.keys_view()
+    for rel_path in keys {
+        if !rel_path.ends_with(".cljs") && !rel_path.ends_with(".cljc") {
+            continue
+        }
+        let .Some(loc) = cp.files.get_view(rel_path) else { continue }
+        let full_path = match loc {
+            .Disk { full_path: fp } => fp.clone()
+            .Jar { .. } => continue
+        }
+        let fallback_ns = path_stem_to_ns(rel_path)
+        let src_opt: Option<str> = try { .Some(std.sys.Fs.read_text(full_path)?) } catch {
+            std.sys.IoError { .. } => .None
+            Malformed { .. } => .None
+        }
+        let ns_name = match src_opt {
+            .None => fallback_ns
+            .Some(src) => {
+                let pool = cljs_ts.edn.FormPool.new()
+                let forms_opt: Option<Vec<u32>> = try {
+                    .Some(cljs_ts.reader.read_all(src, 0, ["cljs", "cljs-release"], mut pool)?)
+                } catch {
+                    cljs_ts.reader.ReadError { .. } => .None
+                }
+                match forms_opt {
+                    .None => fallback_ns
+                    .Some(forms) => cljs_ts.ns_graph.parse_ns_decl(pool, forms, fallback_ns).ns
+                }
+            }
+        }
+        if !ns_name.is_empty() && !seen.contains(ns_name) {
+            let _ = seen.insert(ns_name.clone())
+            out.push(move ns_name)
+        }
+    }
+    out.sort()
+    out
+}
+
+/// Resolves a CLJS runtime namespace (`.cljs`, then `.cljc`, with `clojure.* -> cljs.*` fallback) to its relative classpath path.
 pub fn Classpath.resolve_cljs(cp: Classpath, ns: str) -> Option<str> {
     let stem = cljs_ts.munge.ns_to_path_stem(ns)
     let p_cljs = "$stem.cljs"
@@ -504,11 +1133,24 @@ pub fn Classpath.resolve_cljs(cp: Classpath, ns: str) -> Option<str> {
     if cp.files.contains(p_cljc) {
         return .Some(p_cljc)
     }
+    if ns.starts_with("clojure.") && ns != "clojure.core" {
+        let rest_v: view str = ns[8..ns.len()]
+        let alt_ns = "cljs.${rest_v}"
+        let alt_stem = cljs_ts.munge.ns_to_path_stem(alt_ns)
+        let alt_cljs = "$alt_stem.cljs"
+        if cp.files.contains(alt_cljs) {
+            return .Some(alt_cljs)
+        }
+        let alt_cljc = "$alt_stem.cljc"
+        if cp.files.contains(alt_cljc) {
+            return .Some(alt_cljc)
+        }
+    }
     .None
 }
 
-/// Resolves a macro namespace (`.clj`, then `.cljc`) to its relative classpath path.
-pub fn Classpath.resolve_macros(cp: Classpath, ns: str) -> Option<str> {
+/// Resolves a macro namespace (`.clj`, then `.cljc`, with `clojure.* -> cljs.*` fallback) to its relative classpath path.
+priv fn Classpath.resolve_macros(cp: Classpath, ns: str) -> Option<str> {
     let stem = cljs_ts.munge.ns_to_path_stem(ns)
     let p_clj = "$stem.clj"
     if cp.files.contains(p_clj) {
@@ -517,6 +1159,19 @@ pub fn Classpath.resolve_macros(cp: Classpath, ns: str) -> Option<str> {
     let p_cljc = "$stem.cljc"
     if cp.files.contains(p_cljc) {
         return .Some(p_cljc)
+    }
+    if ns.starts_with("clojure.") && ns != "clojure.core" {
+        let rest_v: view str = ns[8..ns.len()]
+        let alt_ns = "cljs.${rest_v}"
+        let alt_stem = cljs_ts.munge.ns_to_path_stem(alt_ns)
+        let alt_clj = "$alt_stem.clj"
+        if cp.files.contains(alt_clj) {
+            return .Some(alt_clj)
+        }
+        let alt_cljc = "$alt_stem.cljc"
+        if cp.files.contains(alt_cljc) {
+            return .Some(alt_cljc)
+        }
     }
     .None
 }
@@ -530,6 +1185,12 @@ pub fn Classpath.source_display_path(cp: Classpath, rel_path: str) -> str {
     }
     match loc {
         .Disk { full_path } => {
+            if cp.root_dir == "." || cp.root_dir.is_empty() {
+                if !full_path.starts_with("/") && !full_path.starts_with("../") {
+                    return full_path.clone()
+                }
+                return rel_path.clone()
+            }
             let prefix = if cp.root_dir.ends_with("/") { cp.root_dir.clone() } else { "${cp.root_dir}/" }
             if full_path.starts_with(prefix) {
                 let v: view str = full_path[prefix.len()..full_path.len()]
@@ -690,5 +1351,243 @@ test "from_deps_edn and parse_pom_deps resolve local paths and transitive Maven 
             assert cp.resolve_cljs("example.core") is .Some(_)
             assert cp.resolve_cljs("example.ui") is .Some(_)
         }?
+    }
+}
+
+priv fn build_test_jar(entries: Vec<(str, str)>) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    let offsets: Vec<u32> = []
+    for i in 0..entries.len() {
+        let (name, payload) = entries[i]
+        offsets.push(b.len().to_u32())
+        let name_len = name.len().to_u16()
+        let data_len = payload.len().to_u32()
+        b.push_u32_le(0x04034b50u32)
+        b.push_u16_le(20u16)
+        b.push_u16_le(0u16)
+        b.push_u16_le(0u16)
+        b.push_u16_le(0u16)
+        b.push_u16_le(0u16)
+        b.push_u32_le(0u32)
+        b.push_u32_le(data_len)
+        b.push_u32_le(data_len)
+        b.push_u16_le(name_len)
+        b.push_u16_le(0u16)
+        b.push_str(name)
+        b.push_str(payload)
+    }
+    let cd_offset = b.len().to_u32()
+    for i in 0..entries.len() {
+        let (name, payload) = entries[i]
+        let name_len = name.len().to_u16()
+        let data_len = payload.len().to_u32()
+        b.push_u32_le(0x02014b50u32)
+        b.push_u16_le(20u16)
+        b.push_u16_le(20u16)
+        b.push_u16_le(0u16)
+        b.push_u16_le(0u16)
+        b.push_u16_le(0u16)
+        b.push_u16_le(0u16)
+        b.push_u32_le(0u32)
+        b.push_u32_le(data_len)
+        b.push_u32_le(data_len)
+        b.push_u16_le(name_len)
+        b.push_u16_le(0u16)
+        b.push_u16_le(0u16)
+        b.push_u16_le(0u16)
+        b.push_u16_le(0u16)
+        b.push_u32_le(0u32)
+        b.push_u32_le(offsets[i])
+        b.push_str(name)
+    }
+    let cd_size = b.len().to_u32() - cd_offset
+    let cnt = entries.len().to_u16()
+    b.push_u32_le(0x06054b50u32)
+    b.push_u16_le(0u16)
+    b.push_u16_le(0u16)
+    b.push_u16_le(cnt)
+    b.push_u16_le(cnt)
+    b.push_u32_le(cd_size)
+    b.push_u32_le(cd_offset)
+    b.push_u16_le(0u16)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "compare_version_str compares numeric Maven version segments as integers" {
+    assert compare_version_str("1.12.134", "1.7.170") == Ordering.Greater
+    assert compare_version_str("1.7.170", "1.12.134") == Ordering.Less
+    assert compare_version_str("1.12.145", "1.12.134") == Ordering.Greater
+    assert compare_version_str("1.12.134", "1.12.134") == Ordering.Equal
+    assert compare_version_str("1.12.0", "1.12.0-alpha1") == Ordering.Greater
+    assert compare_version_str("1.12.0-alpha10", "1.12.0-alpha2") == Ordering.Greater
+}
+
+test "classpath resolves clojure.* fallback to cljs.* for runtime and macro namespaces" {
+    provide { std.sys.MemFs } {
+        let root = "/proj_fallback"
+        std.sys.Fs.make_dir_all("$root/src/cljs/core")?
+        std.sys.Fs.make_dir_all("$root/src/clojure")?
+        std.sys.Fs.write_atomic("$root/src/cljs/test.cljs", "(ns cljs.test)\n")?
+        std.sys.Fs.write_atomic("$root/src/cljs/test.clj", "(ns cljs.test)\n")?
+        std.sys.Fs.write_atomic("$root/src/cljs/pprint.cljs", "(ns cljs.pprint)\n")?
+        std.sys.Fs.write_atomic("$root/src/cljs/edn.cljc", "(ns cljs.edn)\n")?
+        std.sys.Fs.write_atomic("$root/src/cljs/core/async.cljs", "(ns cljs.core.async)\n")?
+        std.sys.Fs.write_atomic("$root/src/cljs/core/async.clj", "(ns cljs.core.async)\n")?
+        std.sys.Fs.write_atomic("$root/src/cljs/core.cljs", "(ns cljs.core)\n")?
+        std.sys.Fs.write_atomic("$root/src/clojure/string.cljs", "(ns clojure.string)\n")?
+
+        let cp = Classpath.from_entries(root, ["src"])
+        assert cp.resolve_cljs("clojure.string") == .Some("clojure/string.cljs")
+        assert cp.resolve_cljs("clojure.test") == .Some("cljs/test.cljs")
+        assert cp.resolve_macros("clojure.test") == .Some("cljs/test.clj")
+        assert cp.resolve_cljs("clojure.pprint") == .Some("cljs/pprint.cljs")
+        assert cp.resolve_cljs("clojure.edn") == .Some("cljs/edn.cljc")
+        assert cp.resolve_macros("clojure.edn") == .Some("cljs/edn.cljc")
+        assert cp.resolve_cljs("clojure.core.async") == .Some("cljs/core/async.cljs")
+        assert cp.resolve_macros("clojure.core.async") == .Some("cljs/core/async.clj")
+        assert cp.resolve_cljs("clojure.core") is .None
+        assert cp.resolve_macros("clojure.core") is .None
+    }
+}
+
+test "disk_dir_of and discover_disk_namespaces extract ns decls, ignore JARs, and retain syntax-error fallback" {
+    provide { std.sys.MemFs } {
+        let root = "/proj_discover"
+        std.sys.Fs.make_dir_all("$root/src/demo")?
+        std.sys.Fs.make_dir_all("$root/test/demo")?
+        std.sys.Fs.write_atomic("$root/src/demo/core.cljs", "(ns demo.core)\n(def a 1)\n")?
+        std.sys.Fs.write_atomic("$root/src/demo/custom_file.cljc", "(ns demo.explicit-ns)\n")?
+        std.sys.Fs.write_atomic("$root/test/demo/no_ns_form.cljs", "(def orphan 42)\n")?
+        std.sys.Fs.write_atomic("$root/test/demo/test_fail.cljs", "(ns demo.test-fail\n  (:require [unclosed\n")?
+
+        let jar_bytes = build_test_jar([("jarlib/only_in_jar.cljs", "(ns jarlib.only-in-jar)\n")])
+        std.sys.Fs.write("$root/lib.jar", jar_bytes)?
+
+        let cp = Classpath.from_entries(root, ["src", "test", "lib.jar"])
+        assert cp.disk_dir_of("demo/core.cljs") == "$root/src/demo"
+        assert cp.disk_dir_of("jarlib/only_in_jar.cljs") == ""
+        assert cp.disk_dir_of("missing/file.cljs") == ""
+
+        let discovered = cp.discover_disk_namespaces()
+        assert discovered.len() == 4
+        assert discovered[0] == "demo.core"
+        assert discovered[1] == "demo.explicit-ns"
+        assert discovered[2] == "demo.no-ns-form"
+        assert discovered[3] == "demo.test-fail"
+    }
+}
+
+test "from_shadow_edn and auto_resolve_with_shadow resolve Maven deps, highest cached cljs JAR, and shadow source-paths" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("M2_REPO", "/m2")
+        std.sys.Env.Test.set("HOME", "/home_test")
+        std.sys.Fs.make_dir_all("/home_test/.gitlibs/libs/org.example/gitlib/abc123sha/src/gitlib")?
+        std.sys.Fs.write_atomic("/home_test/.gitlibs/libs/org.example/gitlib/abc123sha/src/gitlib/core.cljc", "(ns gitlib.core)\n")?
+
+        // Populate /m2 with older 1.7.170 AND newer 1.12.134 clojurescript + tools.reader + reagent + bide + transitive dep
+        std.sys.Fs.make_dir_all("/m2/org/clojure/clojurescript/1.7.170")?
+        std.sys.Fs.write(
+            "/m2/org/clojure/clojurescript/1.7.170/clojurescript-1.7.170.jar",
+            build_test_jar([("cljs/core.cljs", "(ns cljs.core)\n"), ("cljs/old_marker.cljs", "(ns cljs.old-marker)\n")]),
+        )?
+        std.sys.Fs.make_dir_all("/m2/org/clojure/clojurescript/1.12.134")?
+        std.sys.Fs.write(
+            "/m2/org/clojure/clojurescript/1.12.134/clojurescript-1.12.134.jar",
+            build_test_jar([("cljs/core.cljs", "(ns cljs.core)\n"), ("cljs/test.cljs", "(ns cljs.test)\n")]),
+        )?
+        std.sys.Fs.make_dir_all("/m2/org/clojure/tools.reader/1.4.2")?
+        std.sys.Fs.write(
+            "/m2/org/clojure/tools.reader/1.4.2/tools.reader-1.4.2.jar",
+            build_test_jar([("cljs/tools/reader.cljs", "(ns cljs.tools.reader)\n")]),
+        )?
+        std.sys.Fs.make_dir_all("/m2/reagent/reagent/0.8.1")?
+        std.sys.Fs.write(
+            "/m2/reagent/reagent/0.8.1/reagent-0.8.1.jar",
+            build_test_jar([("reagent/core.cljs", "(ns reagent.core)\n")]),
+        )?
+        std.sys.Fs.write_atomic(
+            "/m2/reagent/reagent/0.8.1/reagent-0.8.1.pom",
+            "<project><dependencies><dependency><groupId>reagent</groupId><artifactId>dom</artifactId><version>0.8.1</version></dependency></dependencies></project>",
+        )?
+        std.sys.Fs.make_dir_all("/m2/reagent/dom/0.8.1")?
+        std.sys.Fs.write(
+            "/m2/reagent/dom/0.8.1/dom-0.8.1.jar",
+            build_test_jar([("reagent/dom.cljs", "(ns reagent.dom)\n")]),
+        )?
+        std.sys.Fs.make_dir_all("/m2/funcool/bide/1.6.0")?
+        std.sys.Fs.write(
+            "/m2/funcool/bide/1.6.0/bide-1.6.0.jar",
+            build_test_jar([("bide/core.cljs", "(ns bide.core)\n")]),
+        )?
+
+        // 1. Standalone shadow-cljs.edn project (no deps.edn, no .cpcache)
+        let p1 = "/proj_shadow_only"
+        std.sys.Fs.make_dir_all("$p1/src/main/demo")?
+        std.sys.Fs.make_dir_all("$p1/src/extra/demo")?
+        std.sys.Fs.write_atomic("$p1/src/main/demo/app.cljs", "(ns demo.app)\n")?
+        std.sys.Fs.write_atomic("$p1/src/extra/demo/app_test.cljs", "(ns demo.app-test)\n")?
+        let shadow_txt1 = """
+        {:source-paths ["src/main"]
+         :dependencies [[reagent "0.8.1"]
+                        [funcool/bide "1.6.0"]]
+         :builds {:app {:target :browser :modules {:main {:entries [demo.app]}}}}}
+        """
+        let cp1 = Classpath.from_shadow_edn(p1, shadow_txt1, ["src/extra"])?
+        assert cp1.resolve_cljs("demo.app") == .Some("demo/app.cljs")
+        assert cp1.resolve_cljs("demo.app-test") == .Some("demo/app_test.cljs")
+        assert cp1.resolve_cljs("reagent.core") == .Some("reagent/core.cljs")
+        assert cp1.resolve_cljs("reagent.dom") == .Some("reagent/dom.cljs")
+        assert cp1.resolve_cljs("bide.core") == .Some("bide/core.cljs")
+        // Picked 1.12.134 over 1.7.170!
+        assert cp1.resolve_cljs("cljs.test") == .Some("cljs/test.cljs")
+        assert cp1.resolve_cljs("cljs.old-marker") is .None
+        assert cp1.resolve_cljs("cljs.tools.reader") == .Some("cljs/tools/reader.cljs")
+
+        // 2. Hybrid deps.edn (with uncached clojurescript 1.12.145 and missing src/test) + shadow-cljs.edn
+        let p2 = "/proj_hybrid"
+        std.sys.Fs.make_dir_all("$p2/src/main/demo")?
+        std.sys.Fs.make_dir_all("$p2/src/test/demo")?
+        std.sys.Fs.write_atomic("$p2/src/main/demo/core.cljs", "(ns demo.core)\n")?
+        std.sys.Fs.write_atomic("$p2/src/test/demo/core_test.cljs", "(ns demo.core-test)\n")?
+        std.sys.Fs.write_atomic(
+            "$p2/deps.edn",
+            "{:paths [\"src/main\"] :deps {org.clojure/clojurescript {:mvn/version \"1.12.145\"} funcool/bide {:mvn/version \"1.7.0\"} org.example/gitlib {:git/url \"https://example.com/gitlib.git\" :sha \"abc123sha\"}}}\n",
+        )?
+        let shadow_txt2 = """
+        {:source-paths ["src/main" "src/test"]
+         :builds {:test {:target :node-test}}}
+        """
+        let cp2 = Classpath.auto_resolve_with_shadow(p2, ["cljs"], shadow_txt2, [])?
+        assert cp2.resolve_cljs("demo.core") == .Some("demo/core.cljs")
+        assert cp2.resolve_cljs("demo.core-test") == .Some("demo/core_test.cljs")
+        assert cp2.resolve_cljs("cljs.core") == .Some("cljs/core.cljs")
+        assert cp2.resolve_cljs("clojure.test") == .Some("cljs/test.cljs")
+        assert cp2.resolve_cljs("bide.core") == .Some("bide/core.cljs")
+        assert cp2.resolve_cljs("gitlib.core") == .Some("gitlib/core.cljc")
+
+        // 3. Leiningen project.clj :dependencies fallback when shadow-cljs.edn omits :dependencies
+        let p3 = "/proj_lein_shadow"
+        std.sys.Fs.make_dir_all("$p3/src/demo")?
+        std.sys.Fs.write_atomic("$p3/src/demo/lein_app.cljs", "(ns demo.lein-app)\n")?
+        std.sys.Fs.write_atomic(
+            "$p3/project.clj",
+            "(defproject demo \"0.1.0\" :dependencies [[funcool/bide \"1.6.0\"]] :profiles {:dev {:dependencies [[reagent \"0.8.1\"]]}})\n",
+        )?
+        let cp3 = Classpath.from_shadow_edn(p3, "{:builds {:app {:target :browser}}}", [])?
+        assert cp3.resolve_cljs("demo.lein-app") == .Some("demo/lein_app.cljs")
+        assert cp3.resolve_cljs("bide.core") == .Some("bide/core.cljs")
+        assert cp3.resolve_cljs("reagent.core") == .Some("reagent/core.cljs")
+    }
+}
+
+test "Classpath normalizes dirty root_dir and relative entries for disk_dir_of and source_display_path" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proj_norm/sub/src/demo")?
+        std.sys.Fs.write_atomic("/proj_norm/sub/src/demo/core.cljs", "(ns demo.core)\n")?
+
+        let cp = Classpath.from_entries("/proj_norm/./sub/", ["./src/"])
+        assert cp.root_dir == "/proj_norm/sub"
+        assert cp.disk_dir_of("demo/core.cljs") == "/proj_norm/sub/src/demo"
+        assert cp.source_display_path("demo/core.cljs") == "src/demo/core.cljs"
     }
 }

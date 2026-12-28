@@ -5,6 +5,17 @@ pub struct NpmRequire {
     alias: str
     default_alias: str
     refers: Vec<str>
+    renames: Vec<(str, str)> = []
+}
+
+/// Canonicalizes Clojure namespace names that map directly to `cljs.*` runtime namespaces in ClojureScript.
+pub fn canonicalize_cljs_ns(ns: str) -> str {
+    if ns == "clojure.test" { return "cljs.test" }
+    if ns == "clojure.pprint" { return "cljs.pprint" }
+    if ns == "clojure.reader" { return "cljs.reader" }
+    if ns == "clojure.core.async" { return "cljs.core.async" }
+    if ns == "clojure.core.async.macros" { return "cljs.core.async.macros" }
+    ns.clone()
 }
 
 pub struct NsDecl {
@@ -96,7 +107,8 @@ priv fn parse_require_spec(
     if idx >= pool.nodes.len() { return }
     // Bare symbol
     if pool.sym_full_name(spec_id) is .Some(sym) {
-        let full = if prefix.is_empty() { sym } else { "$prefix.$sym" }
+        let raw_full = if prefix.is_empty() { sym } else { "$prefix.$sym" }
+        let full = canonicalize_cljs_ns(raw_full)
         if is_macro_clause {
             push_unique(mut decl.require_macros, full)
         } else {
@@ -106,7 +118,7 @@ priv fn parse_require_spec(
     }
     // Bare string npm require
     if pool.str_val(spec_id) is .Some(pkg) {
-        decl.npm_requires.push(NpmRequire { pkg, alias: "", default_alias: "", refers: [] })
+        decl.npm_requires.push(NpmRequire { pkg, alias: "", default_alias: "", refers: [], renames: [] })
         return
     }
     let items: Vec<u32> = match pool.nodes[idx].kind {
@@ -120,6 +132,7 @@ priv fn parse_require_spec(
         let alias = ""
         let default_alias = ""
         let refers: Vec<str> = []
+        let renames: Vec<(str, str)> = []
         let i: u64 = 1
         while i + 1 < items.len() {
             let opt = pool.kw_full_name(items[i]) ?? ""
@@ -137,10 +150,24 @@ priv fn parse_require_spec(
                         refers.push(s)
                     }
                 }
+            } else if opt == "rename" {
+                let mentries: Vec<u32> = match pool.nodes[items[i + 1].to_u64()].kind {
+                    .Map { entries: me } => me.clone()
+                    _ => []
+                }
+                let k: u64 = 0
+                while k + 1 < mentries.len() {
+                    let orig = pool.sym_full_name(mentries[k]) ?? ""
+                    let ren = pool.sym_full_name(mentries[k + 1]) ?? ""
+                    if !orig.is_empty() && !ren.is_empty() {
+                        renames.push((orig, ren))
+                    }
+                    k += 2
+                }
             }
             i += 2
         }
-        decl.npm_requires.push(NpmRequire { pkg, alias, default_alias, refers: move refers })
+        decl.npm_requires.push(NpmRequire { pkg, alias, default_alias, refers: move refers, renames: move renames })
         return
     }
 
@@ -154,7 +181,8 @@ priv fn parse_require_spec(
         return
     }
 
-    let full = if prefix.is_empty() { head_sym } else { "$prefix.$head_sym" }
+    let raw_full = if prefix.is_empty() { head_sym } else { "$prefix.$head_sym" }
+    let full = canonicalize_cljs_ns(raw_full)
     let as_alias_only = false
     let i: u64 = 1
     while i + 1 < items.len() {
@@ -276,27 +304,6 @@ pub fn parse_ns_decl(pool: cljs_ts.edn.FormPool, forms: Vec<u32>, fallback_ns: s
     NsDecl.empty(fallback_ns)
 }
 
-/// Parses `:builds -> :app -> :entries` from `shadow-cljs.edn`.
-pub fn read_shadow_entries(shadow_edn_text: str) -> Vec<str> fails { cljs_ts.reader.ReadError } {
-    let pool = cljs_ts.edn.FormPool.new()
-    let forms = cljs_ts.reader.read_all(shadow_edn_text, 0, ["clj"], mut pool)?
-    let entries: Vec<str> = []
-    if forms.len() == 0 { return entries }
-    let .Some(builds) = pool.map_get_kw(forms[0], "", "builds") else { return entries }
-    let .Some(app) = pool.map_get_kw(builds, "", "app") else { return entries }
-    let .Some(ent_vec) = pool.map_get_kw(app, "", "entries") else { return entries }
-    let items: Vec<u32> = match pool.nodes[ent_vec.to_u64()].kind {
-        .Vector { items } | .List { items } => items.clone()
-        _ => return entries
-    }
-    for i in 0..items.len() {
-        if pool.sym_full_name(items[i]) is .Some(ns) {
-            entries.push(ns)
-        }
-    }
-    entries
-}
-
 pub fn read_shadow_aliases(shadow_edn_text: str) -> Vec<str> fails { cljs_ts.reader.ReadError } {
     let pool = cljs_ts.edn.FormPool.new()
     let forms = cljs_ts.reader.read_all(shadow_edn_text, 0, ["clj"], mut pool)?
@@ -327,12 +334,14 @@ pub fn read_shadow_aliases(shadow_edn_text: str) -> Vec<str> fails { cljs_ts.rea
 pub struct ParsedUnit {
     ns: str
     rel_path: str
+    disk_dir: str = ""
     source_path: str = ""
     source_text: str = ""
     source_hash: u64
     decl: NsDecl
     pool: cljs_ts.edn.FormPool
     forms: Vec<u32>
+    inlined_resources: Vec<(str, str)> = []
 }
 
 pub struct GraphError {
@@ -347,9 +356,15 @@ pub fn load_reachable_graph(
 ) -> Vec<ParsedUnit> needs { std.sys.Fs } fails { GraphError } {
     let visited: Set<str> = Set.new()
     let units_by_ns: Map<str, ParsedUnit> = Map.new()
+    let required_roots: Set<str> = Set.new()
     let queue: Vec<str> = []
     for i in 0..entries.len() {
-        queue.push(entries[i].clone())
+        let canon = canonicalize_cljs_ns(entries[i])
+        if !canon.is_empty() && canon != "cljs.core" && canon != "clojure.core" &&
+           canon != "goog" && !canon.starts_with("goog.") {
+            let _ = required_roots.insert(canon.clone())
+        }
+        queue.push(canon)
     }
     let next_file_id: u32 = 1
 
@@ -357,12 +372,15 @@ pub fn load_reachable_graph(
     while qi < queue.len() {
         let ns = queue[qi].clone()
         qi += 1
-        if visited.contains(ns) || ns == "cljs.core" || ns == "clojure.core" ||
+        if ns.is_empty() || visited.contains(ns) || ns == "cljs.core" || ns == "clojure.core" ||
            ns.starts_with("goog.") || ns == "goog" {
             continue
         }
         let _ = visited.insert(ns.clone())
         let .Some(rel_path) = cp.resolve_cljs(ns) else {
+            if required_roots.contains(ns) {
+                fail GraphError { message: "entry namespace not found on classpath: $ns" }
+            }
             // Skip host/js-only or missing optional namespaces cleanly
             continue
         }
@@ -370,6 +388,7 @@ pub fn load_reachable_graph(
             cljs_ts.classpath.CpError { message } => fail GraphError { message }
         }
         let source_path = cp.source_display_path(rel_path)
+        let disk_dir = cp.disk_dir_of(rel_path)
         let source_hash = std.hash.xxh64(src, 0u64)
         let pool = cljs_ts.edn.FormPool.new()
         let forms = cljs_ts.reader.read_all(src, next_file_id, features, mut pool) catch {
@@ -380,6 +399,7 @@ pub fn load_reachable_graph(
         next_file_id += 1
         let decl = parse_ns_decl(pool, forms, ns)
         pool.resolve_auto_keywords(decl.ns, decl.aliases)
+        let inlined_resources = cljs_ts.local_js.collect_inline_resources(disk_dir, cp.root_dir, pool, forms, decl).into_entries()
         for ri in 0..decl.req_ns.len() {
             let req = decl.req_ns[ri].clone()
             if !visited.contains(req) {
@@ -389,12 +409,14 @@ pub fn load_reachable_graph(
         let unit = ParsedUnit {
             ns: ns.clone()
             rel_path
+            disk_dir
             source_path
             source_text: move src
             source_hash
             decl
             pool
             forms
+            inlined_resources
         }
         units_by_ns.insert(ns, move unit)
     }
@@ -408,9 +430,10 @@ pub fn load_reachable_graph(
     sorted_ns.sort()
 
     let state: Map<str, u8> = Map.new() // 1 = visiting, 2 = done
+    let stack: Vec<str> = []
     let order: Vec<str> = []
     for i in 0..sorted_ns.len() {
-        topo_visit(sorted_ns[i], units_by_ns, mut state, mut order)
+        topo_visit(sorted_ns[i], units_by_ns, mut state, mut stack, mut order)?
     }
 
     let ordered: Vec<ParsedUnit> = Vec.with_capacity<ParsedUnit>(order.len())
@@ -426,19 +449,48 @@ priv fn topo_visit(
     ns: str,
     units: Map<str, ParsedUnit>,
     mut state: Map<str, u8>,
+    mut stack: Vec<str>,
     mut order: Vec<str>,
-) {
+) fails { GraphError } {
     let st: u8 = state.lookup(ns) ?? 0u8
     if st != 0u8 { return }
     state.insert(ns.clone(), 1u8)
+    stack.push(ns.clone())
     if units.get_view(ns) is .Some(u) {
         let reqs = u.decl.req_ns.clone()
         reqs.sort()
         for i in 0..reqs.len() {
-            if units.contains(reqs[i]) {
-                topo_visit(reqs[i], units, mut state, mut order)
+            let req = reqs[i]
+            if units.contains(req) {
+                let req_st: u8 = state.lookup(req) ?? 0u8
+                if req_st == 1u8 {
+                    let start_idx: u64 = 0
+                    for si in 0..stack.len() {
+                        if stack[si] == req {
+                            start_idx = si
+                            break
+                        }
+                    }
+                    let buf = std.bytes.Bytes.new()
+                    for si in start_idx..stack.len() {
+                        if si > start_idx {
+                            buf.push_str(" -> ")
+                        }
+                        buf.push_str(stack[si])
+                    }
+                    buf.push_str(" -> ")
+                    buf.push_str(req)
+                    let cycle_str = buf.to_str() ?? req.clone()
+                    fail GraphError { message: "Circular dependency detected: $cycle_str" }
+                }
+                if req_st == 0u8 {
+                    topo_visit(req, units, mut state, mut stack, mut order)?
+                }
             }
         }
+    }
+    if stack.len() > 0 {
+        stack.truncate(stack.len() - 1)
     }
     state.insert(ns.clone(), 2u8)
     order.push(ns.clone())
@@ -451,7 +503,7 @@ test "read shadow-cljs.edn entries/aliases and load reachable namespace graph" {
             {:deps {:aliases [:cljs]}
              :builds {:app {:entries [example.app example.util]}}}
             """
-            let entries = read_shadow_entries(shadow_txt)?
+            let entries = cljs_ts.shadow_config.resolve_build_plan(shadow_txt, "")?.entries
             assert entries.len() == 2
             let aliases = read_shadow_aliases(shadow_txt)?
             assert aliases.len() == 1 && aliases[0] == "cljs"
@@ -466,5 +518,59 @@ test "read shadow-cljs.edn entries/aliases and load reachable namespace graph" {
             assert units[1].ns == "example.app"
             assert units[1].source_path == "src/example/app.cljs"
         }?
+    }
+}
+
+test "load_reachable_graph detects and rejects circular namespace dependencies" {
+    provide { std.sys.MemFs } {
+        let root = "/proj_cycle"
+        std.sys.Fs.make_dir_all("$root/src/demo")?
+        std.sys.Fs.write_atomic("$root/src/demo/a.cljs", "(ns demo.a (:require [demo.b :as b]))\n")?
+        std.sys.Fs.write_atomic("$root/src/demo/b.cljs", "(ns demo.b (:require [demo.c :as c]))\n")?
+        std.sys.Fs.write_atomic("$root/src/demo/c.cljs", "(ns demo.c (:require [demo.b :as b]))\n")?
+        let cp = cljs_ts.classpath.Classpath.from_entries(root, ["src"])
+        let err_msg = try {
+            let _ = load_reachable_graph(cp, ["demo.a"], ["cljs"])?
+            ""
+        } catch {
+            GraphError { message } => message
+        }
+        assert err_msg.contains("Circular dependency detected:")
+        assert err_msg.contains("demo.b -> demo.c -> demo.b")
+    }
+}
+
+test "load_reachable_graph fails on missing required root entries while skipping missing transitive requires" {
+    provide { std.sys.MemFs } {
+        let root = "/proj_entries"
+        std.sys.Fs.make_dir_all("$root/src/valid")?
+        std.sys.Fs.write_atomic(
+            "$root/src/valid/entry.cljs",
+            "(ns valid.entry (:require [optional.host.lib :as h]))\n(def x 1)\n",
+        )?
+        let cp = cljs_ts.classpath.Classpath.from_entries(root, ["src"])
+
+        // 1. Valid root entry with missing optional/host-only transitive require succeeds
+        let ok_units = load_reachable_graph(cp, ["valid.entry", "cljs.core", "goog.object"], ["cljs"])?
+        assert ok_units.len() == 1
+        assert ok_units[0].ns == "valid.entry"
+
+        // 2. Missing explicit root entry fails
+        let single_err = try {
+            let _ = load_reachable_graph(cp, ["missing.entry"], ["cljs"])?
+            ""
+        } catch {
+            GraphError { message } => message
+        }
+        assert single_err.contains("entry namespace not found on classpath: missing.entry")
+
+        // 3. Mixed [valid.entry, missing.entry] fails
+        let mixed_err = try {
+            let _ = load_reachable_graph(cp, ["valid.entry", "missing.entry"], ["cljs"])?
+            ""
+        } catch {
+            GraphError { message } => message
+        }
+        assert mixed_err.contains("entry namespace not found on classpath: missing.entry")
     }
 }

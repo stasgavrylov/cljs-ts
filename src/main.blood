@@ -28,11 +28,36 @@ priv fn println_out(s: str) needs { std.sys.Stdio } {
 }
 
 pub struct CompileOptions {
+    build_id: str = ""
+    explicit_entries: Vec<str> = []
     emit_source_maps: bool = false
     print_timings: bool = false
     readonly_dts: bool = false
     shared_dts_name: str = "cljs.shared.d.ts"
     extra_opaque: Vec<str> = []
+}
+
+priv fn push_unique_entry(mut xs: Vec<str>, ns: str) {
+    if ns.is_empty() { return }
+    for i in 0..xs.len() {
+        if xs[i] == ns { return }
+    }
+    xs.push(ns.clone())
+}
+
+priv fn resolve_against_pwd(p: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if p.starts_with("/") {
+        return std.path.normalize(p)
+    }
+    let pwd = std.sys.Env.var("PWD") ?? ""
+    if pwd.starts_with("/") {
+        return std.path.normalize(std.path.join(pwd, p))
+    }
+    let fs_cwd = std.sys.Fs.resolve(".") ?? ""
+    if fs_cwd.starts_with("/") {
+        return std.path.normalize(std.path.join(fs_cwd, p))
+    }
+    std.path.normalize(p)
 }
 
 pub fn compile_project(
@@ -43,45 +68,92 @@ pub fn compile_project(
     opts: CompileOptions,
 ) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let t0 = std.perf.now_ns()
+    let norm_project_dir = resolve_against_pwd(project_dir)
+    let norm_out_dir = resolve_against_pwd(out_dir)
+    let norm_cp_file = if cp_file.is_empty() { "" } else { resolve_against_pwd(cp_file) }
 
-    let shadow_path = std.path.join(project_dir, "shadow-cljs.edn")
-    let shadow_txt = std.sys.Fs.read_text(shadow_path) catch {
-        std.sys.IoError { .. } => {
-            std.sys.Stdio.eprintln("error: cannot read $shadow_path")
-            return 1u8
+    let shadow_path = std.path.join(norm_project_dir, "shadow-cljs.edn")
+    let has_shadow = std.sys.Fs.exists(shadow_path) ?? false
+    let shadow_txt = if has_shadow {
+        std.sys.Fs.read_text(shadow_path) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("error: cannot read $shadow_path")
+                return 1u8
+            }
+            Malformed { .. } => {
+                std.sys.Stdio.eprintln("error: invalid UTF-8 in $shadow_path")
+                return 1u8
+            }
         }
-        Malformed { .. } => {
-            std.sys.Stdio.eprintln("error: invalid UTF-8 in $shadow_path")
-            return 1u8
-        }
+    } else if opts.explicit_entries.is_empty() {
+        std.sys.Stdio.eprintln("error: cannot read $shadow_path")
+        return 1u8
+    } else {
+        ""
     }
-    let entries = cljs_ts.ns_graph.read_shadow_entries(shadow_txt) catch {
-        cljs_ts.reader.ReadError { message, .. } => {
-            std.sys.Stdio.eprintln("error reading shadow-cljs.edn: $message")
-            return 1u8
+
+    let is_test_target = false
+    let extra_paths: Vec<str> = []
+    let entries: Vec<str> = []
+    let selected_plan_opt: Option<cljs_ts.shadow_config.BuildPlan> = if !opts.explicit_entries.is_empty() {
+        for i in 0..opts.explicit_entries.len() {
+            push_unique_entry(mut entries, opts.explicit_entries[i])
         }
+        .None
+    } else {
+        let plan = cljs_ts.shadow_config.resolve_build_plan(shadow_txt, opts.build_id) catch {
+            cljs_ts.shadow_config.ConfigError { message } => {
+                std.sys.Stdio.eprintln("error in shadow-cljs.edn: $message")
+                return 1u8
+            }
+        }
+        is_test_target = plan.is_test_target
+        for i in 0..plan.extra_paths.len() {
+            extra_paths.push(plan.extra_paths[i].clone())
+        }
+        for i in 0..plan.entries.len() {
+            push_unique_entry(mut entries, plan.entries[i])
+        }
+        .Some(plan)
     }
-    let aliases: Vec<str> = cljs_ts.ns_graph.read_shadow_aliases(shadow_txt) catch {
-        cljs_ts.reader.ReadError { .. } => {
-            let fallback: Vec<str> = ["cljs"]
-            fallback
+
+    let aliases: Vec<str> = if shadow_txt.is_empty() {
+        let fb: Vec<str> = ["cljs"]
+        fb
+    } else {
+        cljs_ts.ns_graph.read_shadow_aliases(shadow_txt) catch {
+            cljs_ts.reader.ReadError { .. } => {
+                let fallback: Vec<str> = ["cljs"]
+                fallback
+            }
         }
     }
 
     let t1 = std.perf.now_ns()
-    let cp = if cp_file.is_empty() {
-        cljs_ts.classpath.Classpath.auto_resolve(project_dir, aliases) catch {
+    let cp = if norm_cp_file.is_empty() {
+        cljs_ts.classpath.Classpath.auto_resolve_with_shadow(norm_project_dir, aliases, shadow_txt, extra_paths) catch {
             cljs_ts.classpath.CpError { message } => {
                 std.sys.Stdio.eprintln("error resolving classpath: $message")
                 return 1u8
             }
         }
     } else {
-        cljs_ts.classpath.Classpath.from_cp_file(project_dir, cp_file) catch {
+        cljs_ts.classpath.Classpath.from_cp_file(norm_project_dir, norm_cp_file) catch {
             cljs_ts.classpath.CpError { message } => {
                 std.sys.Stdio.eprintln("error indexing classpath: $message")
                 return 1u8
             }
+        }
+    }
+
+    let test_namespaces: Vec<str> = []
+    if selected_plan_opt is .Some(plan) && plan.is_test_target {
+        let disk_nss = cp.discover_disk_namespaces()
+        let picked_tests = cljs_ts.shadow_config.select_test_namespaces(plan, disk_nss)
+        push_unique_entry(mut entries, "cljs.test")
+        for i in 0..picked_tests.len() {
+            test_namespaces.push(picked_tests[i].clone())
+            push_unique_entry(mut entries, picked_tests[i])
         }
     }
     let t2 = std.perf.now_ns()
@@ -90,6 +162,47 @@ pub fn compile_project(
         cljs_ts.ns_graph.GraphError { message } => {
             std.sys.Stdio.eprintln("error loading namespace graph: $message")
             return 1u8
+        }
+    }
+
+    // Plan relative local CJS/ESM + goog:* modules across reachable units until fixed point
+    let js_plan = cljs_ts.local_js.LocalJsPlan {
+        resolved_specs: Map.new()
+        emitted_files: []
+        goog_namespaces: []
+    }
+    for step in 0..17 {
+        let js_reqs: Vec<(str, str)> = []
+        let existing_set: Set<str> = Set.new()
+        for ui in 0..units.len() {
+            let _ = existing_set.insert(units[ui].ns.clone())
+            for ni in 0..units[ui].decl.npm_requires.len() {
+                let (base_pkg, _) = cljs_ts.local_js.split_npm_spec(units[ui].decl.npm_requires[ni].pkg)
+                if cljs_ts.local_js.is_relative_js_spec(base_pkg) {
+                    js_reqs.push((units[ui].disk_dir.clone(), base_pkg))
+                }
+            }
+        }
+        js_plan = cljs_ts.local_js.plan_local_js_modules(js_reqs, norm_project_dir, norm_out_dir)
+        if step == 16 || js_plan.goog_namespaces.len() == 0 {
+            break
+        }
+        let added_goog = false
+        for gi in 0..js_plan.goog_namespaces.len() {
+            let canon_gns = cljs_ts.ns_graph.canonicalize_cljs_ns(js_plan.goog_namespaces[gi])
+            if !canon_gns.is_empty() && !existing_set.contains(canon_gns) {
+                push_unique_entry(mut entries, canon_gns)
+                added_goog = true
+            }
+        }
+        if !added_goog {
+            break
+        }
+        units = cljs_ts.ns_graph.load_reachable_graph(cp, entries, features) catch {
+            cljs_ts.ns_graph.GraphError { message } => {
+                std.sys.Stdio.eprintln("error loading namespace graph: $message")
+                return 1u8
+            }
         }
     }
     let t3 = std.perf.now_ns()
@@ -101,21 +214,33 @@ pub fn compile_project(
     }
 
     let irs: Vec<cljs_ts.ir.NsIr> = Vec.with_capacity<cljs_ts.ir.NsIr>(units.len())
+    let has_errors = false
     for u in move units {
-        irs.push(cljs_ts.analyzer.analyze_unit(move u))
+        let ir = cljs_ts.analyzer.analyze_unit(move u)
+        for di in 0..ir.diagnostics.len() {
+            let d = ir.diagnostics[di]
+            std.sys.Stdio.eprintln(d.format())
+            if d.severity == cljs_ts.span.Severity.Error {
+                has_errors = true
+            }
+        }
+        irs.push(move ir)
+    }
+    if has_errors {
+        return 1u8
     }
     let t4 = std.perf.now_ns()
 
     // Ensure output directory exists
-    let _ = try { std.sys.Fs.make_dir_all(out_dir)? } catch {
+    let _ = try { std.sys.Fs.make_dir_all(norm_out_dir)? } catch {
         std.sys.IoError { .. } => {
-            std.sys.Stdio.eprintln("error creating output directory: $out_dir")
+            std.sys.Stdio.eprintln("error creating output directory: $norm_out_dir")
             return 1u8
         }
     }
 
     // Load previous manifest for stale artifact cleanup
-    let prev_manifest = cljs_ts.incremental.load_manifest(out_dir)
+    let prev_manifest = cljs_ts.incremental.load_manifest(norm_out_dir)
 
     // Emit runtime cljs_rt.js
     let files_written: u64 = 0
@@ -127,7 +252,7 @@ pub fn compile_project(
     let current_maps: Set<str> = Set.new()
     let current_maps_list: Vec<str> = []
 
-    let rt_path = std.path.join(out_dir, "cljs_rt.js")
+    let rt_path = std.path.join(norm_out_dir, "cljs_rt.js")
     let rt_js = cljs_ts.cljs_rt_js.emit_runtime_js()
     let rt_wrote = try { write_if_changed(rt_path, rt_js)? } catch {
         std.sys.IoError { .. } => {
@@ -139,12 +264,37 @@ pub fn compile_project(
     let _ = current_js.insert("cljs_rt.js")
     current_js_list.push("cljs_rt.js")
 
+    // Emit bridged local ESM / goog:* JS modules
+    for li in 0..js_plan.emitted_files.len() {
+        let lf = js_plan.emitted_files[li]
+        let lpath = std.path.join(norm_out_dir, lf.filename)
+        let lwrote = try { write_if_changed(lpath, lf.content)? } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("error: failed to write $lpath")
+                return 1u8
+            }
+        }
+        if lwrote { files_written += 1 } else { files_skipped += 1 }
+        let _ = current_js.insert(lf.filename.clone())
+        current_js_list.push(lf.filename.clone())
+    }
+
     // Emit all compiled JS modules (and optional .js.map source maps)
     for i in 0..irs.len() {
         let mfile = cljs_ts.munge.munge_ns(irs[i].ns)
         let js_name = "$mfile.js"
-        let js_path = std.path.join(out_dir, js_name)
-        let emitted = cljs_ts.js_codegen.emit_module_js(irs[i], available_ns, js_name, opts.emit_source_maps)
+        let js_path = std.path.join(norm_out_dir, js_name)
+        let emitted = if js_plan.resolved_specs.len() == 0 {
+            cljs_ts.js_codegen.emit_module_js(irs[i], available_ns, js_name, opts.emit_source_maps)
+        } else {
+            cljs_ts.js_codegen.emit_module_js_with_local_map(
+                irs[i],
+                available_ns,
+                js_plan.resolved_specs,
+                js_name,
+                opts.emit_source_maps,
+            )
+        }
         let wrote = try { write_if_changed(js_path, emitted.js)? } catch {
             std.sys.IoError { .. } => {
                 std.sys.Stdio.eprintln("error: failed to write $js_path")
@@ -157,7 +307,7 @@ pub fn compile_project(
 
         if emitted.source_map is .Some(map_json) {
             let map_name = "${js_name}.map"
-            let map_path = std.path.join(out_dir, map_name)
+            let map_path = std.path.join(norm_out_dir, map_name)
             let mwrote = try { write_if_changed(map_path, map_json)? } catch {
                 std.sys.IoError { .. } => {
                     std.sys.Stdio.eprintln("error: failed to write $map_path")
@@ -168,6 +318,21 @@ pub fn compile_project(
             let _ = current_maps.insert(map_name.clone())
             current_maps_list.push(map_name)
         }
+    }
+
+    if is_test_target {
+        let runner_name = "node-test-runner.js"
+        let runner_path = std.path.join(norm_out_dir, runner_name)
+        let runner_js = cljs_ts.shadow_config.emit_node_test_runner_js(".", test_namespaces)
+        let rwrote = try { write_if_changed(runner_path, runner_js)? } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("error: failed to write $runner_path")
+                return 1u8
+            }
+        }
+        if rwrote { files_written += 1 } else { files_skipped += 1 }
+        let _ = current_js.insert(runner_name.clone())
+        current_js_list.push(runner_name)
     }
     let t5 = std.perf.now_ns()
 
@@ -188,7 +353,7 @@ pub fn compile_project(
     let dts_skipped: u64 = 0
     for i in 0..dts_out.files.len() {
         let f = dts_out.files[i]
-        let p = std.path.join(out_dir, f.filename)
+        let p = std.path.join(norm_out_dir, f.filename)
         let wrote = try { write_if_changed(p, f.content)? } catch {
             std.sys.IoError { .. } => {
                 std.sys.Stdio.eprintln("error: failed to write $p")
@@ -199,7 +364,7 @@ pub fn compile_project(
         let _ = current_dts.insert(f.filename.clone())
         current_dts_list.push(f.filename.clone())
     }
-    let manifest_path = std.path.join(out_dir, "cljs-dts-modules.txt")
+    let manifest_path = std.path.join(norm_out_dir, "cljs-dts-modules.txt")
     let m_wrote = try { write_if_changed(manifest_path, dts_out.manifest_txt)? } catch {
         std.sys.IoError { .. } => {
             std.sys.Stdio.eprintln("error: failed to write $manifest_path")
@@ -209,13 +374,13 @@ pub fn compile_project(
     if m_wrote { dts_written += 1 } else { dts_skipped += 1 }
 
     let stale_removed = cljs_ts.incremental.cleanup_stale(
-        out_dir,
+        norm_out_dir,
         prev_manifest,
         current_js,
         current_dts,
         current_maps,
     )
-    cljs_ts.incremental.save_manifest(out_dir, current_js_list, current_dts_list, current_maps_list)
+    cljs_ts.incremental.save_manifest(norm_out_dir, current_js_list, current_dts_list, current_maps_list)
     let t6 = std.perf.now_ns()
 
     if opts.print_timings {
@@ -234,12 +399,14 @@ pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
         if args.len() == 0 {
-            println_out("usage: cljs_ts compile --project DIR [--cp FILE] --out DIR [--shared-dts FILE] [--opaque SCHEMA]... [--readonly-dts] [--source-map | --no-source-map] [--timings]")
+            println_out("usage: cljs_ts compile --project DIR [--build ID] [--entry NS]... [--cp FILE] --out DIR [--shared-dts FILE] [--opaque SCHEMA]... [--readonly-dts] [--source-map | --no-source-map] [--timings]")
             return 0u8
         }
         let cmd = args[0]
         if cmd == "compile" {
             let project_dir = "."
+            let build_id = ""
+            let explicit_entries: Vec<str> = []
             let cp_file = ""
             let out_dir = "./out"
             let emit_source_maps = false
@@ -252,6 +419,12 @@ pub fn main() -> u8 {
                 let a = args[i]
                 if (a == "--project" || a == "--root" || a == "--worktree") && i + 1 < args.len() {
                     project_dir = args[i + 1].clone()
+                    i += 2
+                } else if a == "--build" && i + 1 < args.len() {
+                    build_id = args[i + 1].clone()
+                    i += 2
+                } else if a == "--entry" && i + 1 < args.len() {
+                    explicit_entries.push(args[i + 1].clone())
                     i += 2
                 } else if a == "--cp" && i + 1 < args.len() {
                     cp_file = args[i + 1].clone()
@@ -287,6 +460,8 @@ pub fn main() -> u8 {
                 out_dir,
                 ["cljs", "cljs-release"],
                 CompileOptions {
+                    build_id
+                    explicit_entries
                     emit_source_maps
                     print_timings
                     readonly_dts
@@ -300,6 +475,150 @@ pub fn main() -> u8 {
     }
 }
 
-test "smoke" {
-    assert 1u64 + 1u64 == 2u64
+test "compile_project fails with exit 1 on missing --entry and preserves previous build artifacts" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null } {
+        let proj = "/proj_ma1"
+        let out = "/proj_ma1/out"
+        std.sys.Fs.make_dir_all("$proj/src/demo")?
+        std.sys.Fs.write_atomic("$proj/deps.edn", "{:paths [\"src\"]}\n")?
+        std.sys.Fs.write_atomic(
+            "$proj/src/demo/ok.cljs",
+            "(ns demo.ok)\n(defn ^:export greet [] \"hello\")\n",
+        )?
+
+        let rc1 = compile_project(
+            proj,
+            "",
+            out,
+            ["cljs", "cljs-release"],
+            CompileOptions {
+                explicit_entries: ["demo.ok"]
+            },
+        )
+        assert rc1 == 0u8
+        let prev_js = std.sys.Fs.read_text("$out/demo.ok.js")?
+        let prev_dts = std.sys.Fs.read_text("$out/demo.ok.d.ts")?
+        let prev_manifest = std.sys.Fs.read_text("$out/.cljs-ts-manifest.txt")?
+        assert prev_js.contains("greet")
+        assert prev_dts.contains("greet")
+        assert prev_manifest.contains("demo.ok.js")
+
+        // Second build with missing --entry must return 1 and leave previous outputs intact
+        let rc2 = compile_project(
+            proj,
+            "",
+            out,
+            ["cljs", "cljs-release"],
+            CompileOptions {
+                explicit_entries: ["demo.does-not-exist"]
+            },
+        )
+        assert rc2 == 1u8
+        assert std.sys.Fs.read_text("$out/demo.ok.js")? == prev_js
+        assert std.sys.Fs.read_text("$out/demo.ok.d.ts")? == prev_dts
+        assert std.sys.Fs.read_text("$out/.cljs-ts-manifest.txt")? == prev_manifest
+    }
+}
+
+test "compile_project normalizes relative --project and --out against PWD for local CJS, ESM, and inline resources" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("cljs-ts-ma3") { root =>
+            let sub = std.path.join(root, "subproj")
+            let demo_dir = std.path.join(sub, "src/demo")
+            std.sys.Fs.make_dir_all(demo_dir)?
+            std.sys.Fs.write_atomic(std.path.join(sub, "deps.edn"), "{:paths [\"src\"]}\n")?
+            std.sys.Fs.write_atomic(
+                std.path.join(demo_dir, "cjs_util.js"),
+                "module.exports = { addOne: function(n) { return n + 1; } };\n",
+            )?
+            std.sys.Fs.write_atomic(
+                std.path.join(demo_dir, "esm_util.js"),
+                "export function doubleIt(n) { return n * 2; }\n",
+            )?
+            std.sys.Fs.write_atomic(std.path.join(demo_dir, "res.txt"), "inlined-from-subproj")?
+            std.sys.Fs.write_atomic(
+                std.path.join(demo_dir, "app.cljs"),
+                """
+                (ns demo.app
+                  (:require ["./cjs_util.js" :as cjs]
+                            ["./esm_util.js" :as esm]
+                            [shadow.resource :as rc]))
+                (def ^:export txt (rc/inline "./res.txt"))
+                (defn ^:export calc [x] (esm/doubleIt (cjs/addOne x)))
+                """,
+            )?
+
+            let rc = provide { std.sys.Env.Test, std.sys.Stdio.Null } {
+                std.sys.Env.Test.set("PWD", root)
+                compile_project(
+                    "subproj",
+                    "",
+                    "custom-out",
+                    ["cljs", "cljs-release"],
+                    CompileOptions {
+                        explicit_entries: ["demo.app"]
+                        emit_source_maps: true
+                    },
+                )
+            }
+            assert rc == 0u8
+            let out_abs = std.path.join(root, "custom-out")
+            let app_js = std.sys.Fs.read_text(std.path.join(out_abs, "demo.app.js"))?
+            assert app_js.contains("\"inlined-from-subproj\"")
+            assert app_js.contains("require(\"../subproj/src/demo/cjs_util.js\")")
+            assert app_js.contains("require(\"./__local_js_")
+
+            let map_json = std.sys.Fs.read_text(std.path.join(out_abs, "demo.app.js.map"))?
+            assert map_json.contains("\"src/demo/app.cljs\"")
+        }?
+    }
+}
+
+test "compile_project computes multi-hop CLJS -> ESM -> goog:CLJS -> local JS closure" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null } {
+        let proj = "/proj_ma5"
+        let out = "/proj_ma5/out"
+        std.sys.Fs.make_dir_all("$proj/src/demo")?
+        std.sys.Fs.write_atomic("$proj/deps.edn", "{:paths [\"src\"]}\n")?
+        std.sys.Fs.write_atomic(
+            "$proj/src/demo/entry.cljs",
+            "(ns demo.entry (:require [\"./helper.js\" :as h]))\n(defn ^:export run [] (h/callBackend))\n",
+        )?
+        std.sys.Fs.write_atomic(
+            "$proj/src/demo/helper.js",
+            "import backend from \"goog:demo.backend\";\nexport function callBackend() { return backend.compute(); }\n",
+        )?
+        std.sys.Fs.write_atomic(
+            "$proj/src/demo/backend.cljs",
+            """
+            (ns demo.backend
+              (:require ["./nested.js" :as nested]
+                        ["./nested_cjs.js" :as ncjs]))
+            (defn ^:export compute [] (+ (nested/nestedVal) (.-cjsVal ncjs)))
+            """,
+        )?
+        std.sys.Fs.write_atomic(
+            "$proj/src/demo/nested.js",
+            "export function nestedVal() { return 40; }\n",
+        )?
+        std.sys.Fs.write_atomic(
+            "$proj/src/demo/nested_cjs.js",
+            "module.exports = { cjsVal: 2 };\n",
+        )?
+
+        let rc = compile_project(
+            proj,
+            "",
+            out,
+            ["cljs", "cljs-release"],
+            CompileOptions {
+                explicit_entries: ["demo.entry"]
+            },
+        )
+        assert rc == 0u8
+        let backend_js = std.sys.Fs.read_text("$out/demo.backend.js")?
+        assert backend_js.contains("require(\"./__local_js_")
+        assert !backend_js.contains("require(\"./nested.js\")")
+        assert backend_js.contains("require(\"../src/demo/nested_cjs.js\")")
+    }
 }

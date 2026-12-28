@@ -1,0 +1,3281 @@
+namespace cljs_ts.local_js
+
+pub struct LocalJsFile {
+    filename: str
+    content: str
+}
+
+pub struct LocalJsPlan {
+    resolved_specs: Map<str, str>
+    emitted_files: Vec<LocalJsFile>
+    goog_namespaces: Vec<str>
+}
+
+/// Splits `shadow-cljs` `$property.path` require sugar on the first `$`.
+pub fn split_npm_spec(raw_spec: str) -> (str, str) {
+    let idx_opt: Option<u64> = try { .Some(raw_spec.find(r"$")?) } catch { NotFound => .None }
+    let .Some(idx) = idx_opt else {
+        return (raw_spec.clone(), "")
+    }
+    let base_v: view str = raw_spec[0..idx]
+    let prop_v: view str = raw_spec[(idx + 1)..raw_spec.len()]
+    (base_v.to_owned(), prop_v.to_owned())
+}
+
+priv fn push_js_prop_char(mut out: std.bytes.Bytes, c: u8) {
+    match c {
+        '-' => out.push_byte('_')
+        ':' => out.push_str("_COLON_")
+        '+' => out.push_str("_PLUS_")
+        '>' => out.push_str("_GT_")
+        '<' => out.push_str("_LT_")
+        '=' => out.push_str("_EQ_")
+        '~' => out.push_str("_TILDE_")
+        '!' => out.push_str("_BANG_")
+        '@' => out.push_str("_CIRCA_")
+        '#' => out.push_str("_SHARP_")
+        '\'' => out.push_str("_SINGLEQUOTE_")
+        '"' => out.push_str("_DOUBLEQUOTE_")
+        '%' => out.push_str("_PERCENT_")
+        '^' => out.push_str("_CARET_")
+        '&' => out.push_str("_AMPERSAND_")
+        '*' => out.push_str("_STAR_")
+        '|' => out.push_str("_BAR_")
+        '{' => out.push_str("_LBRACE_")
+        '}' => out.push_str("_RBRACE_")
+        '[' => out.push_str("_LBRACK_")
+        ']' => out.push_str("_RBRACK_")
+        '/' => out.push_str("_SLASH_")
+        '\\' => out.push_str("_BSLASH_")
+        '?' => out.push_str("_QMARK_")
+        '.' => out.push_byte('.')
+        '$' => out.push_byte('$')
+        _ => out.push_byte(c)
+    }
+}
+
+/// Munges a dotted JS property access path (`other-foo` -> `other_foo`, `default` -> `default`)
+/// without appending `$` for JS reserved words.
+pub fn munge_js_prop_path(prop: str) -> str {
+    if prop.is_empty() {
+        return ""
+    }
+    let raw: [u8] = prop
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 8)
+    for i in 0..raw.len() {
+        push_js_prop_char(mut out, raw[i])
+    }
+    out.to_str() ?? ""
+}
+
+/// Returns true iff `base_pkg` is a relative JS module specifier (`./...` or `../...`).
+pub fn is_relative_js_spec(base_pkg: str) -> bool {
+    base_pkg.starts_with("./") || base_pkg.starts_with("../")
+}
+
+priv fn is_existing_file(p: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(p)?
+        !(st.kind is .Dir)
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Resolves a relative JS module specifier from `from_dir` on disk, probing exact path,
+/// `.js`, `.cjs`, `.mjs`, and `/index.js`.
+pub fn resolve_disk_js_path(from_dir: str, base_pkg: str) -> Option<str> needs { std.sys.Fs } {
+    if from_dir.is_empty() || !is_relative_js_spec(base_pkg) {
+        return .None
+    }
+    let p = std.path.normalize(std.path.join(from_dir, base_pkg))
+    if is_existing_file(p) {
+        return .Some(p)
+    }
+    let p_js = "${p}.js"
+    if is_existing_file(p_js) {
+        return .Some(p_js)
+    }
+    let p_cjs = "${p}.cjs"
+    if is_existing_file(p_cjs) {
+        return .Some(p_cjs)
+    }
+    let p_mjs = "${p}.mjs"
+    if is_existing_file(p_mjs) {
+        return .Some(p_mjs)
+    }
+    let p_idx = std.path.join(p, "index.js")
+    if is_existing_file(p_idx) {
+        return .Some(p_idx)
+    }
+    .None
+}
+
+priv fn is_js_ident_start(c: u8) -> bool {
+    (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' || c == '$' || c >= 128u8
+}
+
+priv fn is_js_ident_cont(c: u8) -> bool {
+    is_js_ident_start(c) || (c >= '0' && c <= '9')
+}
+
+priv fn read_js_ident(src: str, start: u64) -> (str, u64) {
+    let b: [u8] = src
+    let n = b.len()
+    if start >= n || !is_js_ident_start(b[start]) {
+        return ("", start)
+    }
+    let i = start + 1
+    while i < n && is_js_ident_cont(b[i]) {
+        i += 1
+    }
+    let v: view str = src[start..i]
+    (v.to_owned(), i)
+}
+
+priv fn skip_ws_and_comments(src: str, start: u64) -> u64 {
+    let b: [u8] = src
+    let n = b.len()
+    let i = start
+    while i < n {
+        let c = b[i]
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+            i += 1
+        } else if c == '/' && i + 1 < n && b[i + 1] == '/' {
+            i += 2
+            while i < n && b[i] != '\n' {
+                i += 1
+            }
+        } else if c == '/' && i + 1 < n && b[i + 1] == '*' {
+            i += 2
+            while i + 1 < n && !(b[i] == '*' && b[i + 1] == '/') {
+                i += 1
+            }
+            i = if i + 1 < n { i + 2 } else { n }
+        } else {
+            break
+        }
+    }
+    i
+}
+
+priv fn skip_horiz_ws(src: str, start: u64) -> u64 {
+    let b: [u8] = src
+    let n = b.len()
+    let i = start
+    while i < n && (b[i] == ' ' || b[i] == '\t' || b[i] == '\r') {
+        i += 1
+    }
+    i
+}
+
+priv fn consume_semi_and_newline(src: str, start: u64) -> u64 {
+    let b: [u8] = src
+    let n = b.len()
+    let i = skip_horiz_ws(src, start)
+    if i < n && b[i] == ';' {
+        i += 1
+    }
+    i = skip_horiz_ws(src, i)
+    if i < n && b[i] == '\n' {
+        i += 1
+    }
+    i
+}
+
+priv fn scan_js_string(src: str, quote_pos: u64) -> (str, u64) {
+    let b: [u8] = src
+    let n = b.len()
+    if quote_pos >= n {
+        return ("", quote_pos)
+    }
+    let q = b[quote_pos]
+    let out = std.bytes.Bytes.new()
+    let i = quote_pos + 1
+    while i < n {
+        let c = b[i]
+        if c == q {
+            return (out.to_str() ?? "", i + 1)
+        }
+        if c == '\\' && i + 1 < n {
+            let esc = b[i + 1]
+            match esc {
+                'n' => out.push_byte('\n')
+                'r' => out.push_byte('\r')
+                't' => out.push_byte('\t')
+                '\\' => out.push_byte('\\')
+                '"' => out.push_byte('"')
+                '\'' => out.push_byte('\'')
+                _ => out.push_byte(esc)
+            }
+            i += 2
+        } else {
+            out.push_byte(c)
+            i += 1
+        }
+    }
+    (out.to_str() ?? "", n)
+}
+
+priv fn slash_starts_regex(prev_sig_byte: u8, prev_word: str) -> bool {
+    if !prev_word.is_empty() {
+        return match prev_word {
+            "return" | "throw" | "case" | "typeof" | "void" | "delete" |
+            "in" | "instanceof" | "new" | "await" | "yield" | "else" | "do" => true
+            _ => false
+        }
+    }
+    match prev_sig_byte {
+        0u8 | '(' | '[' | '{' | '}' | ',' | ';' | ':' | '=' | '!' |
+        '&' | '|' | '?' | '~' | '+' | '-' | '*' | '%' | '^' | '<' | '>' => true
+        _ => false
+    }
+}
+
+priv fn skip_js_regex(src: str, slash_pos: u64) -> u64 {
+    let b: [u8] = src
+    let n = b.len()
+    let i = slash_pos + 1
+    let in_class = false
+    while i < n {
+        let c = b[i]
+        if c == '\\' && i + 1 < n {
+            i += 2
+            continue
+        }
+        if c == '\n' {
+            return i
+        }
+        if c == '[' {
+            in_class = true
+        } else if c == ']' {
+            in_class = false
+        } else if c == '/' && !in_class {
+            i += 1
+            while i < n && is_js_ident_cont(b[i]) {
+                i += 1
+            }
+            return i
+        }
+        i += 1
+    }
+    n
+}
+
+priv fn skip_js_template(src: str, tick_pos: u64) -> (bool, u64) {
+    let b: [u8] = src
+    let n = b.len()
+    let i = tick_pos + 1
+    let found_goog = false
+    while i < n {
+        let c = b[i]
+        if c == '\\' && i + 1 < n {
+            i += 2
+            continue
+        }
+        if c == '`' {
+            return (found_goog, i + 1)
+        }
+        if c == '$' && i + 1 < n && b[i + 1] == '{' {
+            i += 2
+            let depth: u64 = 1
+            let prev_sig: u8 = '{'
+            let prev_w = ""
+            while i < n && depth > 0 {
+                let ic = b[i]
+                if ic == ' ' || ic == '\t' || ic == '\r' || ic == '\n' {
+                    i += 1
+                } else if ic == '/' && i + 1 < n && b[i + 1] == '/' {
+                    i += 2
+                    while i < n && b[i] != '\n' { i += 1 }
+                } else if ic == '/' && i + 1 < n && b[i + 1] == '*' {
+                    i += 2
+                    while i + 1 < n && !(b[i] == '*' && b[i + 1] == '/') { i += 1 }
+                    i = if i + 1 < n { i + 2 } else { n }
+                } else if ic == '"' || ic == '\'' {
+                    let (lit, next_i) = scan_js_string(src, i)
+                    if lit.starts_with("goog:") { found_goog = true }
+                    prev_sig = ic
+                    prev_w = ""
+                    i = next_i
+                } else if ic == '`' {
+                    let (sub_g, next_i) = skip_js_template(src, i)
+                    if sub_g { found_goog = true }
+                    prev_sig = '`'
+                    prev_w = ""
+                    i = next_i
+                } else if ic == '/' && slash_starts_regex(prev_sig, prev_w) {
+                    i = skip_js_regex(src, i)
+                    prev_sig = '/'
+                    prev_w = ""
+                } else if is_js_ident_start(ic) {
+                    let (w, next_i) = read_js_ident(src, i)
+                    prev_sig = b[next_i - 1]
+                    prev_w = w
+                    i = next_i
+                } else if ic == '{' {
+                    depth += 1
+                    prev_sig = '{'
+                    prev_w = ""
+                    i += 1
+                } else if ic == '}' {
+                    depth -= 1
+                    prev_sig = '}'
+                    prev_w = ""
+                    i += 1
+                } else {
+                    prev_sig = ic
+                    prev_w = ""
+                    i += 1
+                }
+            }
+            continue
+        }
+        i += 1
+    }
+    (found_goog, n)
+}
+
+priv fn skip_balanced(src: str, open_pos: u64, open_ch: u8, close_ch: u8) -> u64 {
+    let b: [u8] = src
+    let n = b.len()
+    if open_pos >= n || b[open_pos] != open_ch {
+        return open_pos
+    }
+    let depth: u64 = 1
+    let i = open_pos + 1
+    let prev_sig: u8 = open_ch
+    let prev_w = ""
+    while i < n && depth > 0 {
+        let c = b[i]
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+            i += 1
+        } else if c == '/' && i + 1 < n && b[i + 1] == '/' {
+            i += 2
+            while i < n && b[i] != '\n' { i += 1 }
+        } else if c == '/' && i + 1 < n && b[i + 1] == '*' {
+            i += 2
+            while i + 1 < n && !(b[i] == '*' && b[i + 1] == '/') { i += 1 }
+            i = if i + 1 < n { i + 2 } else { n }
+        } else if c == '"' || c == '\'' {
+            let (_, next_i) = scan_js_string(src, i)
+            prev_sig = c
+            prev_w = ""
+            i = next_i
+        } else if c == '`' {
+            let (_, next_i) = skip_js_template(src, i)
+            prev_sig = '`'
+            prev_w = ""
+            i = next_i
+        } else if c == '/' && slash_starts_regex(prev_sig, prev_w) {
+            i = skip_js_regex(src, i)
+            prev_sig = '/'
+            prev_w = ""
+        } else if is_js_ident_start(c) {
+            let (w, next_i) = read_js_ident(src, i)
+            prev_sig = b[next_i - 1]
+            prev_w = w
+            i = next_i
+        } else if c == open_ch {
+            depth += 1
+            prev_sig = c
+            prev_w = ""
+            i += 1
+        } else if c == close_ch {
+            depth -= 1
+            prev_sig = c
+            prev_w = ""
+            i += 1
+        } else {
+            prev_sig = c
+            prev_w = ""
+            i += 1
+        }
+    }
+    i
+}
+
+/// Returns true if `js_src` contains ESM `import`/`export` statements or `"goog:*"` specifiers.
+pub fn needs_esm_or_goog_bridge(js_src: str) -> bool {
+    let b: [u8] = js_src
+    let n = b.len()
+    let i: u64 = 0
+    let prev_sig_byte: u8 = 0u8
+    let prev_word = ""
+
+    while i < n {
+        let c = b[i]
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+            i += 1
+            continue
+        }
+        if c == '/' && i + 1 < n && b[i + 1] == '/' {
+            i += 2
+            while i < n && b[i] != '\n' {
+                i += 1
+            }
+            continue
+        }
+        if c == '/' && i + 1 < n && b[i + 1] == '*' {
+            i += 2
+            while i + 1 < n && !(b[i] == '*' && b[i + 1] == '/') {
+                i += 1
+            }
+            i = if i + 1 < n { i + 2 } else { n }
+            continue
+        }
+        if c == '"' || c == '\'' {
+            let (lit, next_i) = scan_js_string(js_src, i)
+            if lit.starts_with("goog:") {
+                return true
+            }
+            prev_sig_byte = c
+            prev_word = ""
+            i = next_i
+            continue
+        }
+        if c == '`' {
+            let (has_goog, next_i) = skip_js_template(js_src, i)
+            if has_goog {
+                return true
+            }
+            prev_sig_byte = '`'
+            prev_word = ""
+            i = next_i
+            continue
+        }
+        if c == '/' && slash_starts_regex(prev_sig_byte, prev_word) {
+            i = skip_js_regex(js_src, i)
+            prev_sig_byte = '/'
+            prev_word = ""
+            continue
+        }
+        if is_js_ident_start(c) {
+            let (word, end_i) = read_js_ident(js_src, i)
+            if prev_sig_byte != '.' {
+                if word == "import" {
+                    let p = skip_ws_and_comments(js_src, end_i)
+                    if p < n {
+                        let nc = b[p]
+                        if nc == '"' || nc == '\'' || nc == '{' || nc == '*' || is_js_ident_start(nc) {
+                            return true
+                        }
+                    }
+                } else if word == "export" {
+                    let p = skip_ws_and_comments(js_src, end_i)
+                    if p < n {
+                        let nc = b[p]
+                        if nc == '{' || nc == '*' {
+                            return true
+                        }
+                        if is_js_ident_start(nc) {
+                            let (kw, _) = read_js_ident(js_src, p)
+                            match kw {
+                                "default" | "let" | "const" | "var" |
+                                "function" | "async" | "class" => return true
+                                _ => ()
+                            }
+                        }
+                    }
+                }
+            }
+            prev_sig_byte = b[end_i - 1]
+            prev_word = word
+            i = end_i
+            continue
+        }
+        prev_sig_byte = c
+        prev_word = ""
+        i += 1
+    }
+    false
+}
+
+priv fn hex_u64(v: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(16)
+    for i in 0u64..16u64 {
+        let shift = (15u64 - i) * 4u64
+        let nib = ((v >> shift) & 15u64).to_u8()
+        out.push_byte(if nib < 10u8 { '0' + nib } else { 'a' + (nib - 10u8) })
+    }
+    out.to_str() ?? ""
+}
+
+priv fn push_js_quoted(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    let b: [u8] = s
+    for i in 0..b.len() {
+        let c = b[i]
+        match c {
+            '"' => out.push_str("\\\"")
+            '\\' => out.push_str("\\\\")
+            '\n' => out.push_str("\\n")
+            '\r' => out.push_str("\\r")
+            '\t' => out.push_str("\\t")
+            _ => out.push_byte(c)
+        }
+    }
+    out.push_byte('"')
+}
+
+priv fn parent_dir_or_dot(path: str) -> str {
+    match std.path.parent_view_in(std.path.host_flavor(), path) {
+        .Some(p) => p.to_owned()
+        .None => "."
+    }
+}
+
+priv fn rel_require_from_out(abs_out_dir: str, target_abs: str) -> str needs { std.sys.Fs } {
+    let rel = std.path.relative(abs_out_dir, target_abs)
+    let eff_rel = if rel.is_empty() {
+        try {
+            let ro = std.path.resolve(abs_out_dir)?
+            let rt = std.path.resolve(target_abs)?
+            std.path.relative(ro, rt)
+        } catch {
+            std.sys.IoError { .. } => target_abs.clone()
+        }
+    } else {
+        rel
+    }
+    if !eff_rel.starts_with("./") && !eff_rel.starts_with("../") && !eff_rel.starts_with("/") {
+        "./$eff_rel"
+    } else {
+        eff_rel
+    }
+}
+
+priv fn resolve_from_dir(from_dir: str, project_dir: str) -> str needs { std.sys.Fs } {
+    if from_dir.is_empty() {
+        return if project_dir.is_empty() { "" } else { std.path.normalize(project_dir) }
+    }
+    if from_dir.starts_with("/") {
+        return std.path.normalize(from_dir)
+    }
+    if project_dir.is_empty() {
+        return std.path.normalize(from_dir)
+    }
+    if project_dir.starts_with("/") {
+        let joined = std.path.normalize(std.path.join(project_dir, from_dir))
+        if (std.sys.Fs.exists(joined) ?? false) || !(std.sys.Fs.exists(from_dir) ?? false) {
+            return joined
+        }
+        return std.path.normalize(from_dir)
+    }
+    let norm_proj = std.path.normalize(project_dir)
+    let norm_from = std.path.normalize(from_dir)
+    if norm_proj == "." || norm_from == norm_proj || norm_from.starts_with("${norm_proj}/") {
+        return norm_from
+    }
+    let joined = std.path.normalize(std.path.join(norm_proj, norm_from))
+    if (std.sys.Fs.exists(norm_from) ?? false) && !(std.sys.Fs.exists(joined) ?? false) {
+        return norm_from
+    }
+    joined
+}
+
+priv fn resolve_out_dir(out_dir: str, project_dir: str) -> str {
+    if out_dir.starts_with("/") {
+        return std.path.normalize(out_dir)
+    }
+    if project_dir.starts_with("/") {
+        return std.path.normalize(std.path.join(project_dir, out_dir))
+    }
+    std.path.normalize(out_dir)
+}
+
+priv struct BridgeState {
+    abs_out_dir: str
+    needs_cache: Map<str, bool>
+    visiting_check: Set<str>
+    bridged_started: Set<str>
+    files_by_name: Map<str, str>
+    goog_namespaces: Vec<str>
+}
+
+priv fn record_goog_ns(mut st: BridgeState, gns: str) {
+    if gns.is_empty() || gns == "cljs.core" {
+        return
+    }
+    if !st.goog_namespaces.contains(gns) {
+        st.goog_namespaces.push(gns.clone())
+    }
+}
+
+priv fn collect_relative_require_specs(js_src: str) -> Vec<str> {
+    let b: [u8] = js_src
+    let n = b.len()
+    let specs: Vec<str> = []
+    let i: u64 = 0
+    let prev_sig: u8 = 0u8
+    let prev_w = ""
+    while i < n {
+        let c = b[i]
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+            i += 1
+        } else if c == '/' && i + 1 < n && b[i + 1] == '/' {
+            i += 2
+            while i < n && b[i] != '\n' { i += 1 }
+        } else if c == '/' && i + 1 < n && b[i + 1] == '*' {
+            i += 2
+            while i + 1 < n && !(b[i] == '*' && b[i + 1] == '/') { i += 1 }
+            i = if i + 1 < n { i + 2 } else { n }
+        } else if c == '"' || c == '\'' {
+            let (_, next_i) = scan_js_string(js_src, i)
+            prev_sig = c
+            prev_w = ""
+            i = next_i
+        } else if c == '`' {
+            let (_, next_i) = skip_js_template(js_src, i)
+            prev_sig = '`'
+            prev_w = ""
+            i = next_i
+        } else if c == '/' && slash_starts_regex(prev_sig, prev_w) {
+            i = skip_js_regex(js_src, i)
+            prev_sig = '/'
+            prev_w = ""
+        } else if is_js_ident_start(c) {
+            let (w, end_i) = read_js_ident(js_src, i)
+            if prev_sig != '.' && w == "require" {
+                let p1 = skip_ws_and_comments(js_src, end_i)
+                if p1 < n && b[p1] == '(' {
+                    let p2 = skip_ws_and_comments(js_src, p1 + 1)
+                    if p2 < n && (b[p2] == '"' || b[p2] == '\'') {
+                        let (spec, p3_raw) = scan_js_string(js_src, p2)
+                        let p3 = skip_ws_and_comments(js_src, p3_raw)
+                        if p3 < n && b[p3] == ')' {
+                            if is_relative_js_spec(spec) {
+                                specs.push(spec)
+                            }
+                            prev_sig = ')'
+                            prev_w = ""
+                            i = p3 + 1
+                            continue
+                        }
+                    }
+                }
+            }
+            prev_sig = b[end_i - 1]
+            prev_w = w
+            i = end_i
+        } else {
+            prev_sig = c
+            prev_w = ""
+            i += 1
+        }
+    }
+    specs
+}
+
+priv fn file_needs_bridge(mut st: BridgeState, abs_js: str) -> bool needs { std.sys.Fs } {
+    if st.needs_cache.lookup(abs_js) is .Some(cached) {
+        return cached
+    }
+    if st.visiting_check.contains(abs_js) {
+        return false
+    }
+    let _ = st.visiting_check.insert(abs_js.clone())
+    let src_opt: Option<str> = try { .Some(std.sys.Fs.read_text(abs_js)?) } catch {
+        std.sys.IoError { .. } => .None
+        Malformed { .. } => .None
+    }
+    let .Some(src) = src_opt else {
+        let _ = st.visiting_check.remove(abs_js)
+        st.needs_cache.insert(abs_js.clone(), false)
+        return false
+    }
+    if needs_esm_or_goog_bridge(src) {
+        let _ = st.visiting_check.remove(abs_js)
+        st.needs_cache.insert(abs_js.clone(), true)
+        return true
+    }
+    let js_dir = parent_dir_or_dot(abs_js)
+    let rel_reqs = collect_relative_require_specs(src)
+    let child_needs = for i in 0..rel_reqs.len() {
+        if resolve_disk_js_path(js_dir, rel_reqs[i]) is .Some(child_abs) {
+            if file_needs_bridge(mut st, child_abs) {
+                break true
+            }
+        }
+    } else {
+        false
+    }
+    let _ = st.visiting_check.remove(abs_js)
+    st.needs_cache.insert(abs_js.clone(), child_needs)
+    child_needs
+}
+
+priv fn parse_brace_specifiers(inner: str) -> Vec<(str, str)> {
+    let b: [u8] = inner
+    let n = b.len()
+    let specs: Vec<(str, str)> = []
+    let i: u64 = 0
+    while i < n {
+        i = skip_ws_and_comments(inner, i)
+        if i >= n { break }
+        if b[i] == ',' {
+            i += 1
+            continue
+        }
+        let (first, after_first) = if b[i] == '"' || b[i] == '\'' {
+            scan_js_string(inner, i)
+        } else {
+            read_js_ident(inner, i)
+        }
+        if first.is_empty() {
+            i += 1
+            continue
+        }
+        i = skip_ws_and_comments(inner, after_first)
+        let (maybe_as, after_as) = read_js_ident(inner, i)
+        if maybe_as == "as" {
+            i = skip_ws_and_comments(inner, after_as)
+            let (second, after_second) = if i < n && (b[i] == '"' || b[i] == '\'') {
+                scan_js_string(inner, i)
+            } else {
+                read_js_ident(inner, i)
+            }
+            i = after_second
+            if !second.is_empty() {
+                specs.push((first, second))
+            } else {
+                specs.push((first.clone(), first))
+            }
+        } else {
+            specs.push((first.clone(), first))
+        }
+        i = skip_ws_and_comments(inner, i)
+        if i < n && b[i] == ',' {
+            i += 1
+        }
+    }
+    specs
+}
+
+priv fn expr_continues_on_next_line(src: str, next_p: u64) -> bool {
+    let b: [u8] = src
+    let n = b.len()
+    if next_p >= n {
+        return false
+    }
+    let nc = b[next_p]
+    match nc {
+        '.' | '?' | ':' | '&' | '|' | '^' | '=' | '*' | '%' | '<' | '>' => true
+        '/' => {
+            if next_p + 1 < n && (b[next_p + 1] == '/' || b[next_p + 1] == '*') {
+                false
+            } else {
+                true
+            }
+        }
+        '!' => next_p + 1 < n && b[next_p + 1] == '='
+        _ => {
+            if is_js_ident_start(nc) {
+                let (w, _) = read_js_ident(src, next_p)
+                w == "in" || w == "instanceof"
+            } else {
+                false
+            }
+        }
+    }
+}
+
+/// Scans an expression starting at `start` up to its statement end (or `,` at depth 0 if `stop_at_comma`).
+priv fn scan_expr_end(src: str, start: u64, stop_at_comma: bool) -> u64 {
+    let b: [u8] = src
+    let n = b.len()
+    let pos = start
+    let can_end_expr = false
+    let prev_sig: u8 = '='
+    let prev_w = ""
+
+    while pos < n {
+        let c = b[pos]
+        if c == ' ' || c == '\t' || c == '\r' {
+            pos += 1
+            continue
+        }
+        if c == '/' && pos + 1 < n && b[pos + 1] == '/' {
+            pos += 2
+            while pos < n && b[pos] != '\n' {
+                pos += 1
+            }
+            continue
+        }
+        if c == '/' && pos + 1 < n && b[pos + 1] == '*' {
+            let had_nl = false
+            pos += 2
+            while pos + 1 < n && !(b[pos] == '*' && b[pos + 1] == '/') {
+                if b[pos] == '\n' { had_nl = true }
+                pos += 1
+            }
+            pos = if pos + 1 < n { pos + 2 } else { n }
+            if had_nl {
+                let next_p = skip_ws_and_comments(src, pos)
+                if next_p >= n { return pos }
+                if can_end_expr && b[next_p] != ';' && !(stop_at_comma && b[next_p] == ',') && !expr_continues_on_next_line(src, next_p) {
+                    return pos
+                }
+            }
+            continue
+        }
+        if c == ';' {
+            return pos
+        }
+        if c == ',' {
+            if stop_at_comma {
+                return pos
+            }
+            can_end_expr = false
+            prev_sig = ','
+            prev_w = ""
+            pos += 1
+            continue
+        }
+        if c == '\n' {
+            let next_p = skip_ws_and_comments(src, pos + 1)
+            if next_p >= n {
+                return pos
+            }
+            if !can_end_expr {
+                pos = next_p
+                continue
+            }
+            if b[next_p] == ';' || (stop_at_comma && b[next_p] == ',') {
+                return next_p
+            }
+            if expr_continues_on_next_line(src, next_p) {
+                pos = next_p
+                continue
+            }
+            return pos
+        }
+        if c == '"' || c == '\'' {
+            let (_, next_p) = scan_js_string(src, pos)
+            can_end_expr = true
+            prev_sig = c
+            prev_w = ""
+            pos = next_p
+            continue
+        }
+        if c == '`' {
+            let (_, next_p) = skip_js_template(src, pos)
+            can_end_expr = true
+            prev_sig = '`'
+            prev_w = ""
+            pos = next_p
+            continue
+        }
+        if c == '/' && !can_end_expr && slash_starts_regex(prev_sig, prev_w) {
+            pos = skip_js_regex(src, pos)
+            can_end_expr = true
+            prev_sig = '/'
+            prev_w = ""
+            continue
+        }
+        if c == '{' || c == '(' || c == '[' {
+            let close_c = if c == '{' { '}' } else if c == '(' { ')' } else { ']' }
+            pos = skip_balanced(src, pos, c, close_c)
+            can_end_expr = true
+            prev_sig = close_c
+            prev_w = ""
+            continue
+        }
+        if is_js_ident_start(c) {
+            let (w, end_w) = read_js_ident(src, pos)
+            if prev_sig != '.' && (w == "function" || w == "async") {
+                if scan_function_decl(src, pos) is .Some(fn_pair) {
+                    pos = fn_pair.1
+                    can_end_expr = true
+                    prev_sig = '}'
+                    prev_w = ""
+                    continue
+                }
+            }
+            if prev_sig != '.' && w == "class" {
+                if scan_class_decl(src, pos) is .Some(cls_pair) {
+                    pos = cls_pair.1
+                    can_end_expr = true
+                    prev_sig = '}'
+                    prev_w = ""
+                    continue
+                }
+            }
+            pos = end_w
+            prev_sig = b[end_w - 1]
+            prev_w = w.clone()
+            match w {
+                "typeof" | "void" | "delete" | "new" | "await" | "yield" |
+                "in" | "instanceof" | "async" | "function" | "class" => {
+                    can_end_expr = false
+                }
+                _ => {
+                    can_end_expr = true
+                }
+            }
+            continue
+        }
+        if c >= '0' && c <= '9' {
+            pos += 1
+            while pos < n && (is_js_ident_cont(b[pos]) || b[pos] == '.') {
+                pos += 1
+            }
+            can_end_expr = true
+            prev_sig = b[pos - 1]
+            prev_w = ""
+            continue
+        }
+        if (c == '+' || c == '-') && pos + 1 < n && b[pos + 1] == c {
+            pos += 2
+            prev_sig = c
+            prev_w = ""
+            continue
+        }
+        can_end_expr = false
+        prev_sig = c
+        prev_w = ""
+        pos += 1
+    }
+    pos
+}
+
+priv fn collect_pattern_names(pat: str, mut names: Vec<str>) {
+    let b: [u8] = pat
+    let n = b.len()
+    let i = skip_ws_and_comments(pat, 0)
+    if i >= n { return }
+    if b[i] == '[' {
+        let close_b = skip_balanced(pat, i, '[', ']')
+        let end_in = if close_b > i + 1 { close_b - 1 } else { i + 1 }
+        let p = i + 1
+        while p < end_in {
+            p = skip_ws_and_comments(pat, p)
+            if p >= end_in { break }
+            if b[p] == ',' {
+                p += 1
+                continue
+            }
+            if p + 2 < end_in && b[p] == '.' && b[p + 1] == '.' && b[p + 2] == '.' {
+                p = skip_ws_and_comments(pat, p + 3)
+            }
+            let elem_start = p
+            while p < end_in && b[p] != ',' && b[p] != '=' {
+                if b[p] == '{' || b[p] == '[' || b[p] == '(' {
+                    let cc = if b[p] == '{' { '}' } else if b[p] == '[' { ']' } else { ')' }
+                    p = skip_balanced(pat, p, b[p], cc)
+                } else {
+                    p += 1
+                }
+            }
+            let elem_v: view str = pat[elem_start..p]
+            collect_pattern_names(elem_v.to_owned(), mut names)
+            while p < end_in && b[p] != ',' {
+                if b[p] == '{' || b[p] == '[' || b[p] == '(' {
+                    let cc = if b[p] == '{' { '}' } else if b[p] == '[' { ']' } else { ')' }
+                    p = skip_balanced(pat, p, b[p], cc)
+                } else if b[p] == '"' || b[p] == '\'' {
+                    let (_, np) = scan_js_string(pat, p)
+                    p = np
+                } else {
+                    p += 1
+                }
+            }
+            if p < end_in && b[p] == ',' { p += 1 }
+        }
+        return
+    }
+    if b[i] == '{' {
+        let close_b = skip_balanced(pat, i, '{', '}')
+        let end_in = if close_b > i + 1 { close_b - 1 } else { i + 1 }
+        let p = i + 1
+        while p < end_in {
+            p = skip_ws_and_comments(pat, p)
+            if p >= end_in { break }
+            if b[p] == ',' {
+                p += 1
+                continue
+            }
+            if p + 2 < end_in && b[p] == '.' && b[p + 1] == '.' && b[p + 2] == '.' {
+                p = skip_ws_and_comments(pat, p + 3)
+                let (rname, after_r) = read_js_ident(pat, p)
+                if !rname.is_empty() { names.push(rname) }
+                p = after_r
+                continue
+            }
+            // Key (computed `[...]`, string, or identifier)
+            let key_ident = ""
+            if b[p] == '[' {
+                p = skip_balanced(pat, p, '[', ']')
+            } else if b[p] == '"' || b[p] == '\'' {
+                let (_, np) = scan_js_string(pat, p)
+                p = np
+            } else {
+                let (k, np) = read_js_ident(pat, p)
+                key_ident = k
+                p = np
+            }
+            p = skip_ws_and_comments(pat, p)
+            if p < end_in && b[p] == ':' {
+                p = skip_ws_and_comments(pat, p + 1)
+                let val_start = p
+                while p < end_in && b[p] != ',' && b[p] != '=' {
+                    if b[p] == '{' || b[p] == '[' || b[p] == '(' {
+                        let cc = if b[p] == '{' { '}' } else if b[p] == '[' { ']' } else { ')' }
+                        p = skip_balanced(pat, p, b[p], cc)
+                    } else {
+                        p += 1
+                    }
+                }
+                let val_v: view str = pat[val_start..p]
+                collect_pattern_names(val_v.to_owned(), mut names)
+            } else if !key_ident.is_empty() {
+                names.push(key_ident)
+            }
+            while p < end_in && b[p] != ',' {
+                if b[p] == '{' || b[p] == '[' || b[p] == '(' {
+                    let cc = if b[p] == '{' { '}' } else if b[p] == '[' { ']' } else { ')' }
+                    p = skip_balanced(pat, p, b[p], cc)
+                } else if b[p] == '"' || b[p] == '\'' {
+                    let (_, np) = scan_js_string(pat, p)
+                    p = np
+                } else {
+                    p += 1
+                }
+            }
+            if p < end_in && b[p] == ',' { p += 1 }
+        }
+        return
+    }
+    let (id, _) = read_js_ident(pat, i)
+    if !id.is_empty() {
+        names.push(id)
+    }
+}
+
+priv fn map_import_spec(
+    mut st: BridgeState,
+    js_dir: str,
+    spec: str,
+) -> str needs { std.sys.Fs } {
+    if is_relative_js_spec(spec) && !js_dir.is_empty() {
+        if resolve_disk_js_path(js_dir, spec) is .Some(target_abs) {
+            if file_needs_bridge(mut st, target_abs) {
+                return bridge_file(mut st, target_abs)
+            } else {
+                return rel_require_from_out(st.abs_out_dir, target_abs)
+            }
+        }
+        let fallback_abs = std.path.normalize(std.path.join(js_dir, spec))
+        return rel_require_from_out(st.abs_out_dir, fallback_abs)
+    }
+    spec.clone()
+}
+
+priv fn try_rewrite_require_call(
+    mut st: BridgeState,
+    js_dir: str,
+    src: str,
+    req_pos: u64,
+    mut out: std.bytes.Bytes,
+) -> Option<u64> needs { std.sys.Fs } {
+    let b: [u8] = src
+    let n = b.len()
+    let p1 = skip_ws_and_comments(src, req_pos + 7)
+    if p1 >= n || b[p1] != '(' {
+        return .None
+    }
+    let p2 = skip_ws_and_comments(src, p1 + 1)
+    if p2 >= n || (b[p2] != '"' && b[p2] != '\'') {
+        return .None
+    }
+    let (spec, p3_raw) = scan_js_string(src, p2)
+    let p3 = skip_ws_and_comments(src, p3_raw)
+    if p3 >= n || b[p3] != ')' {
+        return .None
+    }
+    let end_p = p3 + 1
+    if spec == "goog:cljs.core" {
+        out.push_str("$$RT.core")
+        return .Some(end_p)
+    }
+    if spec.starts_with("goog:") {
+        let gns_v: view str = spec[5..spec.len()]
+        let gns = gns_v.to_owned()
+        record_goog_ns(mut st, gns)
+        let mfile = cljs_ts.munge.munge_ns(gns)
+        out.push_str("(require(\"./")
+        out.push_str(mfile)
+        out.push_str(".js\"), $$RT.ensureNs(")
+        push_js_quoted(mut out, gns)
+        out.push_str("))")
+        return .Some(end_p)
+    }
+    if is_relative_js_spec(spec) {
+        let mapped = map_import_spec(mut st, js_dir, spec)
+        out.push_str("require(")
+        push_js_quoted(mut out, mapped)
+        out.push_byte(')')
+        return .Some(end_p)
+    }
+    .None
+}
+
+priv struct ImportBinding {
+    val_expr: str
+    call_expr: str
+}
+
+priv enum EsmSegment {
+    Synthetic { text: str }
+    UserCode { text: str }
+}
+
+@derive(Copy, Eq)
+priv enum DelimKind {
+    Paren
+    Bracket
+    BlockBrace
+    ObjectBrace
+    ClassBrace
+}
+
+priv struct ScopeFrame {
+    names: Set<str>
+    pop_at_delim_len: u64
+    is_expr_arrow: bool
+    awaiting_body_brace: bool
+}
+
+priv fn format_member_access(obj_var: str, prop: str) -> str {
+    if cljs_ts.munge.is_ts_ident(prop) {
+        "$obj_var.$prop"
+    } else {
+        let b = std.bytes.Bytes.with_capacity(obj_var.len() + prop.len() + 4)
+        b.push_str(obj_var)
+        b.push_byte('[')
+        push_js_quoted(mut b, prop)
+        b.push_byte(']')
+        b.to_str() ?? "$obj_var.$prop"
+    }
+}
+
+priv fn record_export_getter(
+    mut order: Vec<str>,
+    mut getters: Map<str, str>,
+    exp_name: str,
+    ret_expr: str,
+) {
+    if !getters.contains(exp_name) {
+        order.push(exp_name.clone())
+    }
+    getters.insert(exp_name.clone(), ret_expr.clone())
+}
+
+priv fn collect_param_list_names(params_src: str) -> Set<str> {
+    let vec_names: Vec<str> = []
+    collect_pattern_names("[$params_src]", mut vec_names)
+    let out: Set<str> = Set.new()
+    for i in 0..vec_names.len() {
+        let _ = out.insert(vec_names[i].clone())
+    }
+    out
+}
+
+priv fn collect_var_decl_names(src: str, after_kw: u64) -> Vec<str> {
+    let b: [u8] = src
+    let n = b.len()
+    let decl_names: Vec<str> = []
+    let cur = after_kw
+    while cur < n {
+        cur = skip_ws_and_comments(src, cur)
+        if cur >= n { break }
+        if b[cur] == '{' || b[cur] == '[' {
+            let cc = if b[cur] == '{' { '}' } else { ']' }
+            let pat_end = skip_balanced(src, cur, b[cur], cc)
+            let pat_v: view str = src[cur..pat_end]
+            collect_pattern_names(pat_v.to_owned(), mut decl_names)
+            cur = pat_end
+        } else {
+            let (vname, after_v) = read_js_ident(src, cur)
+            if vname.is_empty() { break }
+            decl_names.push(vname)
+            cur = after_v
+        }
+        let after_pat = skip_ws_and_comments(src, cur)
+        if after_pat < n && b[after_pat] == '=' {
+            cur = scan_expr_end(src, after_pat + 1, true)
+        }
+        let sep_p = skip_ws_and_comments(src, cur)
+        if sep_p < n && b[sep_p] == ',' {
+            cur = sep_p + 1
+            continue
+        }
+        break
+    }
+    decl_names
+}
+
+priv fn is_name_shadowed(scopes: Vec<ScopeFrame>, name: str) -> bool {
+    for i in 0..scopes.len() {
+        if scopes[i].names.contains(name) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn pop_expr_arrows_at_or_above(mut scopes: Vec<ScopeFrame>, min_delim_len: u64) {
+    while scopes.len() > 1 {
+        let last = scopes.len() - 1
+        if scopes[last].is_expr_arrow && !scopes[last].awaiting_body_brace && scopes[last].pop_at_delim_len >= min_delim_len {
+            scopes.truncate(last)
+        } else {
+            break
+        }
+    }
+}
+
+priv fn brace_is_object_literal(prev_sig_byte: u8, prev_word: str, prev_was_arrow: bool) -> bool {
+    if prev_was_arrow {
+        return false
+    }
+    if !prev_word.is_empty() {
+        return match prev_word {
+            "return" | "throw" | "case" | "typeof" | "void" | "delete" |
+            "in" | "instanceof" | "new" | "await" | "yield" | "of" => true
+            _ => false
+        }
+    }
+    match prev_sig_byte {
+        '(' | '[' | ',' | ':' | '=' | '?' | '!' | '~' | '+' | '-' |
+        '*' | '/' | '%' | '&' | '|' | '^' | '<' | '>' => true
+        _ => false
+    }
+}
+
+priv fn rewrite_user_code_chunk(
+    mut st: BridgeState,
+    js_dir: str,
+    import_bindings: Map<str, ImportBinding>,
+    mut scopes: Vec<ScopeFrame>,
+    code: str,
+) -> str needs { std.sys.Fs } {
+    let b: [u8] = code
+    let n = b.len()
+    let out = std.bytes.Bytes.with_capacity(n + 64)
+    let delim_stack: Vec<DelimKind> = []
+    let i: u64 = 0
+    let prev_sig: u8 = 0u8
+    let prev_w = ""
+    let is_member_dot = false
+    let prev_was_arrow = false
+    let can_end_expr = false
+    let pending_class_brace_depth: u64 = std.u64.MAX
+    let next_param_paren_pos: u64 = std.u64.MAX
+    let next_param_extra_name = ""
+    let for_close_paren_pos: u64 = std.u64.MAX
+
+    while i < n {
+        let c = b[i]
+        if c == ' ' || c == '\t' || c == '\r' {
+            out.push_byte(c)
+            i += 1
+            continue
+        }
+        if c == '\n' {
+            let next_p = skip_ws_and_comments(code, i + 1)
+            if can_end_expr && next_p < n && !expr_continues_on_next_line(code, next_p) {
+                pop_expr_arrows_at_or_above(mut scopes, delim_stack.len() + 1)
+                if scopes.len() > 1 {
+                    let last = scopes.len() - 1
+                    if scopes[last].is_expr_arrow && !scopes[last].awaiting_body_brace && scopes[last].pop_at_delim_len == delim_stack.len() {
+                        scopes.truncate(last)
+                    }
+                }
+            }
+            out.push_byte('\n')
+            i += 1
+            continue
+        }
+        if c == '/' && i + 1 < n && b[i + 1] == '/' {
+            let s = i
+            i += 2
+            while i < n && b[i] != '\n' { i += 1 }
+            let v: view str = code[s..i]
+            out.push_str(v)
+            continue
+        }
+        if c == '/' && i + 1 < n && b[i + 1] == '*' {
+            let s = i
+            i += 2
+            while i + 1 < n && !(b[i] == '*' && b[i + 1] == '/') { i += 1 }
+            i = if i + 1 < n { i + 2 } else { n }
+            let v: view str = code[s..i]
+            out.push_str(v)
+            continue
+        }
+        if c == '"' || c == '\'' {
+            let (_, next_i) = scan_js_string(code, i)
+            let v: view str = code[i..next_i]
+            out.push_str(v)
+            prev_sig = c
+            prev_w = ""
+            is_member_dot = false
+            prev_was_arrow = false
+            can_end_expr = true
+            i = next_i
+            continue
+        }
+        if c == '`' {
+            out.push_byte('`')
+            i += 1
+            while i < n {
+                let tc = b[i]
+                if tc == '\\' && i + 1 < n {
+                    out.push_byte(tc)
+                    out.push_byte(b[i + 1])
+                    i += 2
+                    continue
+                }
+                if tc == '`' {
+                    out.push_byte('`')
+                    i += 1
+                    break
+                }
+                if tc == '$' && i + 1 < n && b[i + 1] == '{' {
+                    out.push_str("$${")
+                    let after_brace = skip_balanced(code, i + 1, '{', '}')
+                    let inner_end = if after_brace > i + 2 { after_brace - 1 } else { i + 2 }
+                    let inner_v: view str = code[(i + 2)..inner_end]
+                    let saved_scopes_len = scopes.len()
+                    scopes.push(ScopeFrame {
+                        names: Set.new()
+                        pop_at_delim_len: std.u64.MAX
+                        is_expr_arrow: false
+                        awaiting_body_brace: false
+                    })
+                    let rewritten_inner = rewrite_user_code_chunk(
+                        mut st, js_dir, import_bindings, mut scopes, inner_v.to_owned(),
+                    )
+                    scopes.truncate(saved_scopes_len)
+                    out.push_str(rewritten_inner)
+                    out.push_byte('}')
+                    i = after_brace
+                    continue
+                }
+                out.push_byte(tc)
+                i += 1
+            }
+            prev_sig = '`'
+            prev_w = ""
+            is_member_dot = false
+            prev_was_arrow = false
+            can_end_expr = true
+            continue
+        }
+        if c == '/' && slash_starts_regex(prev_sig, prev_w) {
+            let next_i = skip_js_regex(code, i)
+            let v: view str = code[i..next_i]
+            out.push_str(v)
+            prev_sig = '/'
+            prev_w = ""
+            is_member_dot = false
+            prev_was_arrow = false
+            can_end_expr = true
+            i = next_i
+            continue
+        }
+        if c == '.' {
+            if i + 2 < n && b[i + 1] == '.' && b[i + 2] == '.' {
+                out.push_str("...")
+                prev_sig = '~'
+                prev_w = ""
+                is_member_dot = false
+                prev_was_arrow = false
+                can_end_expr = false
+                i += 3
+                continue
+            }
+            out.push_byte('.')
+            prev_sig = '.'
+            prev_w = ""
+            is_member_dot = true
+            prev_was_arrow = false
+            can_end_expr = false
+            i += 1
+            continue
+        }
+        if c == '=' && i + 1 < n && b[i + 1] == '>' {
+            out.push_str("=>")
+            let after_arrow = skip_ws_and_comments(code, i + 2)
+            if scopes.len() > 1 {
+                let last = scopes.len() - 1
+                if scopes[last].awaiting_body_brace && scopes[last].pop_at_delim_len == delim_stack.len() {
+                    if after_arrow >= n || b[after_arrow] != '{' {
+                        scopes[last].awaiting_body_brace = false
+                        scopes[last].is_expr_arrow = true
+                    }
+                }
+            }
+            prev_sig = '>'
+            prev_w = ""
+            is_member_dot = false
+            prev_was_arrow = true
+            can_end_expr = false
+            i += 2
+            continue
+        }
+        if c == '(' {
+            let close_p = skip_balanced(code, i, '(', ')')
+            let after_p = skip_ws_and_comments(code, close_p)
+            let is_arrow_params = after_p + 1 < n && b[after_p] == '=' && b[after_p + 1] == '>'
+            let in_obj_or_cls = if delim_stack.len() > 0 {
+                let td = delim_stack[delim_stack.len() - 1]
+                td == DelimKind.ObjectBrace || td == DelimKind.ClassBrace
+            } else { false }
+            let is_method_params = in_obj_or_cls && after_p < n && b[after_p] == '{'
+            if i == next_param_paren_pos || is_arrow_params || is_method_params {
+                let inner_end = if close_p > i + 1 { close_p - 1 } else { i + 1 }
+                let params_v: view str = code[(i + 1)..inner_end]
+                let pnames = collect_param_list_names(params_v.to_owned())
+                if i == next_param_paren_pos && !next_param_extra_name.is_empty() {
+                    let _ = pnames.insert(next_param_extra_name.clone())
+                }
+                next_param_paren_pos = std.u64.MAX
+                next_param_extra_name = ""
+                scopes.push(ScopeFrame {
+                    names: move pnames
+                    pop_at_delim_len: delim_stack.len()
+                    is_expr_arrow: false
+                    awaiting_body_brace: true
+                })
+            }
+            delim_stack.push(DelimKind.Paren)
+            out.push_byte('(')
+            prev_sig = '('
+            prev_w = ""
+            is_member_dot = false
+            prev_was_arrow = false
+            can_end_expr = false
+            i += 1
+            continue
+        }
+        if c == ')' {
+            pop_expr_arrows_at_or_above(mut scopes, delim_stack.len())
+            if delim_stack.len() > 0 {
+                delim_stack.truncate(delim_stack.len() - 1)
+            }
+            if i + 1 == for_close_paren_pos {
+                for_close_paren_pos = std.u64.MAX
+                let after_for = skip_ws_and_comments(code, i + 1)
+                if scopes.len() > 1 {
+                    let last = scopes.len() - 1
+                    if scopes[last].awaiting_body_brace && scopes[last].pop_at_delim_len == delim_stack.len() {
+                        if after_for >= n || b[after_for] != '{' {
+                            scopes[last].awaiting_body_brace = false
+                            scopes[last].is_expr_arrow = true
+                        }
+                    }
+                }
+            }
+            out.push_byte(')')
+            prev_sig = ')'
+            prev_w = ""
+            is_member_dot = false
+            prev_was_arrow = false
+            can_end_expr = true
+            i += 1
+            continue
+        }
+        if c == '[' {
+            delim_stack.push(DelimKind.Bracket)
+            out.push_byte('[')
+            prev_sig = '['
+            prev_w = ""
+            is_member_dot = false
+            prev_was_arrow = false
+            can_end_expr = false
+            i += 1
+            continue
+        }
+        if c == ']' {
+            pop_expr_arrows_at_or_above(mut scopes, delim_stack.len())
+            if delim_stack.len() > 0 {
+                delim_stack.truncate(delim_stack.len() - 1)
+            }
+            out.push_byte(']')
+            prev_sig = ']'
+            prev_w = ""
+            is_member_dot = false
+            prev_was_arrow = false
+            can_end_expr = true
+            i += 1
+            continue
+        }
+        if c == '{' {
+            let claimed_pending = if scopes.len() > 1 {
+                let last = scopes.len() - 1
+                if scopes[last].awaiting_body_brace && scopes[last].pop_at_delim_len == delim_stack.len() {
+                    scopes[last].awaiting_body_brace = false
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+            if claimed_pending {
+                delim_stack.push(DelimKind.BlockBrace)
+            } else if delim_stack.len() == pending_class_brace_depth {
+                pending_class_brace_depth = std.u64.MAX
+                delim_stack.push(DelimKind.ClassBrace)
+            } else if brace_is_object_literal(prev_sig, prev_w, prev_was_arrow) {
+                delim_stack.push(DelimKind.ObjectBrace)
+            } else {
+                scopes.push(ScopeFrame {
+                    names: Set.new()
+                    pop_at_delim_len: delim_stack.len()
+                    is_expr_arrow: false
+                    awaiting_body_brace: false
+                })
+                delim_stack.push(DelimKind.BlockBrace)
+            }
+            out.push_byte('{')
+            prev_sig = '{'
+            prev_w = ""
+            is_member_dot = false
+            prev_was_arrow = false
+            can_end_expr = false
+            i += 1
+            continue
+        }
+        if c == '}' {
+            pop_expr_arrows_at_or_above(mut scopes, delim_stack.len())
+            if delim_stack.len() > 0 {
+                delim_stack.truncate(delim_stack.len() - 1)
+            }
+            while scopes.len() > 1 {
+                let last = scopes.len() - 1
+                if !scopes[last].awaiting_body_brace && !scopes[last].is_expr_arrow && scopes[last].pop_at_delim_len == delim_stack.len() {
+                    scopes.truncate(last)
+                } else {
+                    break
+                }
+            }
+            out.push_byte('}')
+            prev_sig = '}'
+            prev_w = ""
+            is_member_dot = false
+            prev_was_arrow = false
+            can_end_expr = true
+            i += 1
+            continue
+        }
+        if c == ',' || c == ';' {
+            pop_expr_arrows_at_or_above(mut scopes, delim_stack.len() + 1)
+            if scopes.len() > 1 {
+                let last = scopes.len() - 1
+                if scopes[last].is_expr_arrow && !scopes[last].awaiting_body_brace && scopes[last].pop_at_delim_len == delim_stack.len() {
+                    scopes.truncate(last)
+                }
+            }
+            out.push_byte(c)
+            prev_sig = c
+            prev_w = ""
+            is_member_dot = false
+            prev_was_arrow = false
+            can_end_expr = false
+            i += 1
+            continue
+        }
+        if is_js_ident_start(c) {
+            let (w, end_i) = read_js_ident(code, i)
+            if !is_member_dot && w == "require" {
+                if try_rewrite_require_call(mut st, js_dir, code, i, mut out) is .Some(next_i) {
+                    prev_sig = ')'
+                    prev_w = ""
+                    is_member_dot = false
+                    prev_was_arrow = false
+                    can_end_expr = true
+                    i = next_i
+                    continue
+                }
+            }
+
+            // Detect declarations & scope openers when not after `.`
+            if !is_member_dot {
+                if w == "let" || w == "const" || w == "var" {
+                    let p_next = skip_ws_and_comments(code, end_i)
+                    if p_next < n && (b[p_next] == '{' || b[p_next] == '[' || is_js_ident_start(b[p_next])) {
+                        let dnames = collect_var_decl_names(code, end_i)
+                        let top_idx = scopes.len() - 1
+                        for di in 0..dnames.len() {
+                            let _ = scopes[top_idx].names.insert(dnames[di].clone())
+                        }
+                        out.push_str(w)
+                        prev_sig = b[end_i - 1]
+                        prev_w = w
+                        is_member_dot = false
+                        prev_was_arrow = false
+                        can_end_expr = false
+                        i = end_i
+                        continue
+                    }
+                }
+                if w == "function" {
+                    let is_decl = prev_w == "async" || (prev_w.is_empty() && (prev_sig == 0u8 || prev_sig == ';' || prev_sig == '{' || prev_sig == '}'))
+                    let p = skip_ws_and_comments(code, end_i)
+                    out.push_str("function")
+                    let cur_p = end_i
+                    if p < n && b[p] == '*' {
+                        let star_slice: view str = code[cur_p..(p + 1)]
+                        out.push_str(star_slice)
+                        cur_p = p + 1
+                    }
+                    let p_name = skip_ws_and_comments(code, cur_p)
+                    let (fname, after_name) = read_js_ident(code, p_name)
+                    if !fname.is_empty() {
+                        if is_decl {
+                            let top_idx = scopes.len() - 1
+                            let _ = scopes[top_idx].names.insert(fname.clone())
+                        }
+                        let name_slice: view str = code[cur_p..after_name]
+                        out.push_str(name_slice)
+                        cur_p = after_name
+                    }
+                    let p_open = skip_ws_and_comments(code, cur_p)
+                    if p_open < n && b[p_open] == '(' {
+                        next_param_paren_pos = p_open
+                        next_param_extra_name = fname
+                    }
+                    prev_sig = b[cur_p - 1]
+                    prev_w = "function"
+                    is_member_dot = false
+                    prev_was_arrow = false
+                    can_end_expr = false
+                    i = cur_p
+                    continue
+                }
+                if w == "class" {
+                    let is_decl = prev_w.is_empty() && (prev_sig == 0u8 || prev_sig == ';' || prev_sig == '{' || prev_sig == '}')
+                    pending_class_brace_depth = delim_stack.len()
+                    out.push_str("class")
+                    let cur_p = end_i
+                    let p_name = skip_ws_and_comments(code, cur_p)
+                    let (raw_cname, after_name) = read_js_ident(code, p_name)
+                    if !raw_cname.is_empty() && raw_cname != "extends" {
+                        if is_decl {
+                            let top_idx = scopes.len() - 1
+                            let _ = scopes[top_idx].names.insert(raw_cname.clone())
+                        } else {
+                            // Bind class-expression name in a scope closing at the ClassBrace `}`
+                            let cset: Set<str> = Set.new()
+                            let _ = cset.insert(raw_cname)
+                            scopes.push(ScopeFrame {
+                                names: move cset
+                                pop_at_delim_len: delim_stack.len()
+                                is_expr_arrow: false
+                                awaiting_body_brace: false
+                            })
+                        }
+                        let name_slice: view str = code[cur_p..after_name]
+                        out.push_str(name_slice)
+                        cur_p = after_name
+                    }
+                    prev_sig = b[cur_p - 1]
+                    prev_w = "class"
+                    is_member_dot = false
+                    prev_was_arrow = false
+                    can_end_expr = false
+                    i = cur_p
+                    continue
+                }
+                if w == "catch" {
+                    let p_open = skip_ws_and_comments(code, end_i)
+                    if p_open < n && b[p_open] == '(' {
+                        next_param_paren_pos = p_open
+                        next_param_extra_name = ""
+                    }
+                    out.push_str("catch")
+                    prev_sig = 'h'
+                    prev_w = "catch"
+                    is_member_dot = false
+                    prev_was_arrow = false
+                    can_end_expr = false
+                    i = end_i
+                    continue
+                }
+                if w == "for" {
+                    let p1 = skip_ws_and_comments(code, end_i)
+                    let (maybe_aw, after_aw) = read_js_ident(code, p1)
+                    let p_open = if maybe_aw == "await" { skip_ws_and_comments(code, after_aw) } else { p1 }
+                    if p_open < n && b[p_open] == '(' {
+                        for_close_paren_pos = skip_balanced(code, p_open, '(', ')')
+                        scopes.push(ScopeFrame {
+                            names: Set.new()
+                            pop_at_delim_len: delim_stack.len()
+                            is_expr_arrow: false
+                            awaiting_body_brace: true
+                        })
+                    }
+                    out.push_str("for")
+                    prev_sig = 'r'
+                    prev_w = "for"
+                    is_member_dot = false
+                    prev_was_arrow = false
+                    can_end_expr = false
+                    i = end_i
+                    continue
+                }
+
+                // Single-identifier arrow parameter `param => ...`
+                if w != "async" {
+                    let p_arrow = skip_ws_and_comments(code, end_i)
+                    if p_arrow + 1 < n && b[p_arrow] == '=' && b[p_arrow + 1] == '>' {
+                        let aset: Set<str> = Set.new()
+                        let _ = aset.insert(w.clone())
+                        scopes.push(ScopeFrame {
+                            names: move aset
+                            pop_at_delim_len: delim_stack.len()
+                            is_expr_arrow: false
+                            awaiting_body_brace: true
+                        })
+                        out.push_str(w)
+                        prev_sig = b[end_i - 1]
+                        prev_w = w
+                        is_member_dot = false
+                        prev_was_arrow = false
+                        can_end_expr = false
+                        i = end_i
+                        continue
+                    }
+                }
+            }
+
+            // Rewrite live imported identifier reference when not member access, not property/method key, and not shadowed!
+            if !is_member_dot && !is_name_shadowed(scopes, w) {
+                if import_bindings.get_view(w) is .Some(ib) {
+                    let next_p = skip_ws_and_comments(code, end_i)
+                    let next_ch: u8 = if next_p < n { b[next_p] } else { 0u8 }
+                    let top_d: Option<DelimKind> = if delim_stack.len() > 0 {
+                        .Some(delim_stack[delim_stack.len() - 1])
+                    } else { .None }
+
+                    // 1) Inside ClassBrace: class method/field declaration names (`foo() {}`, `foo = 1;`, `foo;`)
+                    let is_class_member_name = (top_d == .Some(DelimKind.ClassBrace)) &&
+                        (prev_sig == '{' || prev_sig == ';' || prev_sig == '}' || prev_sig == '*' ||
+                         prev_w == "static" || prev_w == "async" || prev_w == "get" || prev_w == "set")
+                    // 2) Property key or statement label (`{ a: 1 }`, `, a: 1`, `label: stmt`)
+                    let is_prop_or_label_key = (prev_sig == '{' || prev_sig == ',') && next_ch == ':'
+                    // 3) Object literal method / accessor name (`{ a() {} }`, `{ get a() {} }`, `{ async a() {} }`, `{ *a() {} }`)
+                    let is_obj_method_name = (top_d == .Some(DelimKind.ObjectBrace)) && next_ch == '(' &&
+                        (prev_sig == '{' || prev_sig == ',' || prev_sig == '*' ||
+                         prev_w == "get" || prev_w == "set" || prev_w == "async")
+                    // 4) Object literal shorthand property (`{ a }` or `{ x: 1, a, y: 2 }`)
+                    let is_obj_shorthand = (top_d == .Some(DelimKind.ObjectBrace)) &&
+                        (prev_sig == '{' || prev_sig == ',') && (next_ch == ',' || next_ch == '}')
+
+                    if is_class_member_name || is_prop_or_label_key || is_obj_method_name {
+                        out.push_str(w)
+                    } else if is_obj_shorthand {
+                        out.push_str(w)
+                        out.push_str(": ")
+                        out.push_str(ib.val_expr)
+                    } else if next_ch == '(' && prev_w != "new" {
+                        out.push_str(ib.call_expr)
+                    } else {
+                        out.push_str(ib.val_expr)
+                    }
+                    prev_sig = ')'
+                    prev_w = ""
+                    is_member_dot = false
+                    prev_was_arrow = false
+                    can_end_expr = true
+                    i = end_i
+                    continue
+                }
+            }
+
+            out.push_str(w)
+            prev_sig = b[end_i - 1]
+            prev_w = w.clone()
+            is_member_dot = false
+            prev_was_arrow = false
+            can_end_expr = match w {
+                "typeof" | "void" | "delete" | "new" | "await" | "yield" |
+                "in" | "instanceof" | "async" | "function" | "class" |
+                "return" | "throw" | "case" | "else" | "do" => false
+                _ => true
+            }
+            i = end_i
+            continue
+        }
+
+        out.push_byte(c)
+        prev_sig = c
+        prev_w = ""
+        is_member_dot = false
+        prev_was_arrow = false
+        can_end_expr = (c >= '0' && c <= '9')
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn emit_module_binding(
+    mut st: BridgeState,
+    js_dir: str,
+    var_name: str,
+    spec: str,
+    mut out: std.bytes.Bytes,
+) needs { std.sys.Fs } {
+    if spec == "goog:cljs.core" {
+        out.push_str("const ")
+        out.push_str(var_name)
+        out.push_str(" = $$RT.core;\n")
+    } else if spec.starts_with("goog:") {
+        let gns_v: view str = spec[5..spec.len()]
+        let gns = gns_v.to_owned()
+        record_goog_ns(mut st, gns)
+        let mfile = cljs_ts.munge.munge_ns(gns)
+        out.push_str("require(\"./")
+        out.push_str(mfile)
+        out.push_str(".js\");\nconst ")
+        out.push_str(var_name)
+        out.push_str(" = $$RT.ensureNs(")
+        push_js_quoted(mut out, gns)
+        out.push_str(");\n")
+    } else {
+        let mapped = map_import_spec(mut st, js_dir, spec)
+        out.push_str("const ")
+        out.push_str(var_name)
+        out.push_str(" = require(")
+        push_js_quoted(mut out, mapped)
+        out.push_str(");\n")
+    }
+}
+
+priv fn emit_import_bindings(
+    mut st: BridgeState,
+    js_dir: str,
+    def_name: str,
+    ns_alias: str,
+    specs: Vec<(str, str)>,
+    spec: str,
+    mut esm_id: u64,
+    mut import_bindings: Map<str, ImportBinding>,
+    mut segments: Vec<EsmSegment>,
+) needs { std.sys.Fs } {
+    let is_goog = spec.starts_with("goog:")
+    let syn = std.bytes.Bytes.new()
+    if is_goog && !def_name.is_empty() && ns_alias.is_empty() && specs.len() == 0 {
+        // `goog:cljs.core` and `goog:some.ns` namespace objects are already live `$NS` objects.
+        emit_module_binding(mut st, js_dir, def_name, spec, mut syn)
+        segments.push(EsmSegment.Synthetic { text: syn.to_str() ?? "" })
+        return
+    }
+    let mod_var = if !ns_alias.is_empty() {
+        ns_alias.clone()
+    } else {
+        let id = esm_id
+        esm_id += 1
+        "__esm_$id"
+    }
+    emit_module_binding(mut st, js_dir, mod_var, spec, mut syn)
+    segments.push(EsmSegment.Synthetic { text: syn.to_str() ?? "" })
+
+    if !def_name.is_empty() {
+        if is_goog {
+            import_bindings.insert(def_name.clone(), ImportBinding {
+                val_expr: mod_var.clone()
+                call_expr: mod_var.clone()
+            })
+        } else {
+            let expr = "($$RT.npmDefault($mod_var))"
+            import_bindings.insert(def_name.clone(), ImportBinding {
+                val_expr: expr.clone()
+                call_expr: expr
+            })
+        }
+    }
+    for i in 0..specs.len() {
+        let imp = specs[i].0
+        let loc = specs[i].1
+        if imp == "default" && !is_goog {
+            let expr = "($$RT.npmDefault($mod_var))"
+            import_bindings.insert(loc.clone(), ImportBinding {
+                val_expr: expr.clone()
+                call_expr: expr
+            })
+        } else {
+            let mem = format_member_access(mod_var, imp)
+            import_bindings.insert(loc.clone(), ImportBinding {
+                val_expr: mem.clone()
+                call_expr: "(0, $mem)"
+            })
+        }
+    }
+}
+
+priv fn try_transpile_import(
+    mut st: BridgeState,
+    js_dir: str,
+    src: str,
+    import_pos: u64,
+    mut esm_id: u64,
+    mut import_bindings: Map<str, ImportBinding>,
+    mut segments: Vec<EsmSegment>,
+) -> Option<u64> needs { std.sys.Fs } {
+    let b: [u8] = src
+    let n = b.len()
+    let p1 = skip_ws_and_comments(src, import_pos + 6)
+    if p1 >= n {
+        return .None
+    }
+    let c1 = b[p1]
+    if c1 == '(' || c1 == '.' || c1 == ':' || c1 == '=' {
+        return .None
+    }
+    // 1) Side-effect import: `import "<spec>";`
+    if c1 == '"' || c1 == '\'' {
+        let (spec, after_str) = scan_js_string(src, p1)
+        let end_p = consume_semi_and_newline(src, after_str)
+        let syn = std.bytes.Bytes.new()
+        if spec == "goog:cljs.core" {
+            // $RT is already required at top of bridged module
+        } else if spec.starts_with("goog:") {
+            let gns_v: view str = spec[5..spec.len()]
+            let gns = gns_v.to_owned()
+            record_goog_ns(mut st, gns)
+            let mfile = cljs_ts.munge.munge_ns(gns)
+            syn.push_str("require(\"./")
+            syn.push_str(mfile)
+            syn.push_str(".js\");\n")
+        } else {
+            let mapped = map_import_spec(mut st, js_dir, spec)
+            syn.push_str("require(")
+            push_js_quoted(mut syn, mapped)
+            syn.push_str(");\n")
+        }
+        if !syn.is_empty() {
+            segments.push(EsmSegment.Synthetic { text: syn.to_str() ?? "" })
+        }
+        return .Some(end_p)
+    }
+    // 2) Namespace import: `import * as ns from "<spec>";`
+    if c1 == '*' {
+        let p2 = skip_ws_and_comments(src, p1 + 1)
+        let (kw_as, p3) = read_js_ident(src, p2)
+        if kw_as != "as" { return .None }
+        let p4 = skip_ws_and_comments(src, p3)
+        let (ns_alias, p5) = read_js_ident(src, p4)
+        if ns_alias.is_empty() { return .None }
+        let p6 = skip_ws_and_comments(src, p5)
+        let (kw_from, p7) = read_js_ident(src, p6)
+        if kw_from != "from" { return .None }
+        let p8 = skip_ws_and_comments(src, p7)
+        if p8 >= n || (b[p8] != '"' && b[p8] != '\'') { return .None }
+        let (spec, after_str) = scan_js_string(src, p8)
+        let end_p = consume_semi_and_newline(src, after_str)
+        emit_import_bindings(mut st, js_dir, "", ns_alias, [], spec, mut esm_id, mut import_bindings, mut segments)
+        return .Some(end_p)
+    }
+    // 3) Named import: `import { a, b as c } from "<spec>";`
+    if c1 == '{' {
+        let close_brace = skip_balanced(src, p1, '{', '}')
+        let inner_end = if close_brace > p1 + 1 { close_brace - 1 } else { p1 + 1 }
+        let inner_v: view str = src[(p1 + 1)..inner_end]
+        let specs = parse_brace_specifiers(inner_v.to_owned())
+        let p2 = skip_ws_and_comments(src, close_brace)
+        let (kw_from, p3) = read_js_ident(src, p2)
+        if kw_from != "from" { return .None }
+        let p4 = skip_ws_and_comments(src, p3)
+        if p4 >= n || (b[p4] != '"' && b[p4] != '\'') { return .None }
+        let (spec, after_str) = scan_js_string(src, p4)
+        let end_p = consume_semi_and_newline(src, after_str)
+        emit_import_bindings(mut st, js_dir, "", "", specs, spec, mut esm_id, mut import_bindings, mut segments)
+        return .Some(end_p)
+    }
+    // 4) Default import (alone or combined with `, { ... }` or `, * as ns`)
+    if is_js_ident_start(c1) {
+        let (def_name, p2_raw) = read_js_ident(src, p1)
+        let p2 = skip_ws_and_comments(src, p2_raw)
+        if p2 < n && b[p2] == ',' {
+            let p3 = skip_ws_and_comments(src, p2 + 1)
+            if p3 < n && b[p3] == '{' {
+                let close_brace = skip_balanced(src, p3, '{', '}')
+                let inner_end = if close_brace > p3 + 1 { close_brace - 1 } else { p3 + 1 }
+                let inner_v: view str = src[(p3 + 1)..inner_end]
+                let specs = parse_brace_specifiers(inner_v.to_owned())
+                let p4 = skip_ws_and_comments(src, close_brace)
+                let (kw_from, p5) = read_js_ident(src, p4)
+                if kw_from != "from" { return .None }
+                let p6 = skip_ws_and_comments(src, p5)
+                if p6 >= n || (b[p6] != '"' && b[p6] != '\'') { return .None }
+                let (spec, after_str) = scan_js_string(src, p6)
+                let end_p = consume_semi_and_newline(src, after_str)
+                emit_import_bindings(mut st, js_dir, def_name, "", specs, spec, mut esm_id, mut import_bindings, mut segments)
+                return .Some(end_p)
+            }
+            if p3 < n && b[p3] == '*' {
+                let p4 = skip_ws_and_comments(src, p3 + 1)
+                let (kw_as, p5) = read_js_ident(src, p4)
+                if kw_as != "as" { return .None }
+                let p6 = skip_ws_and_comments(src, p5)
+                let (ns_alias, p7) = read_js_ident(src, p6)
+                if ns_alias.is_empty() { return .None }
+                let p8 = skip_ws_and_comments(src, p7)
+                let (kw_from, p9) = read_js_ident(src, p8)
+                if kw_from != "from" { return .None }
+                let p10 = skip_ws_and_comments(src, p9)
+                if p10 >= n || (b[p10] != '"' && b[p10] != '\'') { return .None }
+                let (spec, after_str) = scan_js_string(src, p10)
+                let end_p = consume_semi_and_newline(src, after_str)
+                emit_import_bindings(mut st, js_dir, def_name, ns_alias, [], spec, mut esm_id, mut import_bindings, mut segments)
+                return .Some(end_p)
+            }
+            return .None
+        }
+        let (kw_from, p3) = read_js_ident(src, p2)
+        if kw_from != "from" { return .None }
+        let p4 = skip_ws_and_comments(src, p3)
+        if p4 >= n || (b[p4] != '"' && b[p4] != '\'') { return .None }
+        let (spec, after_str) = scan_js_string(src, p4)
+        let end_p = consume_semi_and_newline(src, after_str)
+        emit_import_bindings(mut st, js_dir, def_name, "", [], spec, mut esm_id, mut import_bindings, mut segments)
+        return .Some(end_p)
+    }
+    .None
+}
+
+/// Scans `[async] function[*] [name](...) { ... }`, returning `(name, end_pos_after_body)`.
+priv fn scan_function_decl(src: str, start: u64) -> Option<(str, u64)> {
+    let b: [u8] = src
+    let n = b.len()
+    let (w1, p1) = read_js_ident(src, start)
+    let after_fn_kw = if w1 == "async" {
+        let p_fn = skip_ws_and_comments(src, p1)
+        let (w2, p2) = read_js_ident(src, p_fn)
+        if w2 != "function" { return .None }
+        p2
+    } else if w1 == "function" {
+        p1
+    } else {
+        return .None
+    }
+    let p = skip_ws_and_comments(src, after_fn_kw)
+    if p < n && b[p] == '*' {
+        p = skip_ws_and_comments(src, p + 1)
+    }
+    let (fname, after_name) = read_js_ident(src, p)
+    p = skip_ws_and_comments(src, after_name)
+    if p >= n || b[p] != '(' {
+        return .None
+    }
+    let after_params = skip_balanced(src, p, '(', ')')
+    let p_body = skip_ws_and_comments(src, after_params)
+    if p_body >= n || b[p_body] != '{' {
+        return .None
+    }
+    let end_body = skip_balanced(src, p_body, '{', '}')
+    .Some((fname, end_body))
+}
+
+/// Scans `class [name] [extends ...] { ... }`, returning `(name, end_pos_after_body)`.
+priv fn scan_class_decl(src: str, start: u64) -> Option<(str, u64)> {
+    let b: [u8] = src
+    let n = b.len()
+    let (w1, p1) = read_js_ident(src, start)
+    if w1 != "class" {
+        return .None
+    }
+    let p = skip_ws_and_comments(src, p1)
+    let (raw_name, after_name) = read_js_ident(src, p)
+    let cname = if raw_name == "extends" { "" } else { raw_name }
+    if !cname.is_empty() {
+        p = after_name
+    }
+    while p < n {
+        p = skip_ws_and_comments(src, p)
+        if p >= n { return .None }
+        let c = b[p]
+        if c == '{' {
+            let end_body = skip_balanced(src, p, '{', '}')
+            return .Some((cname, end_body))
+        }
+        if c == '(' || c == '[' {
+            let cc = if c == '(' { ')' } else { ']' }
+            p = skip_balanced(src, p, c, cc)
+        } else if c == '"' || c == '\'' {
+            let (_, np) = scan_js_string(src, p)
+            p = np
+        } else {
+            p += 1
+        }
+    }
+    .None
+}
+
+priv fn try_transpile_export(
+    mut st: BridgeState,
+    js_dir: str,
+    src: str,
+    export_pos: u64,
+    mut reexp_id: u64,
+    mut export_order: Vec<str>,
+    mut export_getters: Map<str, str>,
+    mut deferred_local_exports: Vec<(str, str)>,
+    mut segments: Vec<EsmSegment>,
+) -> Option<u64> needs { std.sys.Fs } {
+    let b: [u8] = src
+    let n = b.len()
+    let p1 = skip_ws_and_comments(src, export_pos + 6)
+    if p1 >= n {
+        return .None
+    }
+    let c1 = b[p1]
+
+    // 1) `export { a, b as c };` or `export { a, b as c } from "<spec>";`
+    if c1 == '{' {
+        let close_brace = skip_balanced(src, p1, '{', '}')
+        let inner_end = if close_brace > p1 + 1 { close_brace - 1 } else { p1 + 1 }
+        let inner_v: view str = src[(p1 + 1)..inner_end]
+        let specs = parse_brace_specifiers(inner_v.to_owned())
+        let p2 = skip_ws_and_comments(src, close_brace)
+        let (maybe_from, p3) = read_js_ident(src, p2)
+        if maybe_from == "from" {
+            let p4 = skip_ws_and_comments(src, p3)
+            if p4 >= n || (b[p4] != '"' && b[p4] != '\'') { return .None }
+            let (spec, after_str) = scan_js_string(src, p4)
+            let end_p = consume_semi_and_newline(src, after_str)
+            let id = reexp_id
+            reexp_id += 1
+            let tmp = "__reexp_$id"
+            let is_goog = spec.starts_with("goog:")
+            let syn = std.bytes.Bytes.new()
+            emit_module_binding(mut st, js_dir, tmp, spec, mut syn)
+            segments.push(EsmSegment.Synthetic { text: syn.to_str() ?? "" })
+            for k in 0..specs.len() {
+                let src_name = specs[k].0
+                let exp_name = specs[k].1
+                let ret_expr = if src_name == "default" && !is_goog {
+                    "$$RT.npmDefault($tmp)"
+                } else {
+                    format_member_access(tmp, src_name)
+                }
+                record_export_getter(mut export_order, mut export_getters, exp_name, ret_expr)
+            }
+            return .Some(end_p)
+        }
+        let end_p = consume_semi_and_newline(src, close_brace)
+        for k in 0..specs.len() {
+            deferred_local_exports.push((specs[k].0.clone(), specs[k].1.clone()))
+        }
+        return .Some(end_p)
+    }
+
+    // 2) `export * from "<spec>";` or `export * as ns from "<spec>";`
+    if c1 == '*' {
+        let p2 = skip_ws_and_comments(src, p1 + 1)
+        let (kw1, p3) = read_js_ident(src, p2)
+        let as_name = ""
+        let after_from = p3
+        if kw1 == "as" {
+            let p4 = skip_ws_and_comments(src, p3)
+            let (an, p5) = read_js_ident(src, p4)
+            if an.is_empty() { return .None }
+            as_name = an
+            let p6 = skip_ws_and_comments(src, p5)
+            let (kw2, p7) = read_js_ident(src, p6)
+            if kw2 != "from" { return .None }
+            after_from = p7
+        } else if kw1 != "from" {
+            return .None
+        }
+        let p_str = skip_ws_and_comments(src, after_from)
+        if p_str >= n || (b[p_str] != '"' && b[p_str] != '\'') { return .None }
+        let (spec, after_str) = scan_js_string(src, p_str)
+        let end_p = consume_semi_and_newline(src, after_str)
+        let id = reexp_id
+        reexp_id += 1
+        let tmp = "__reexp_$id"
+        let syn = std.bytes.Bytes.new()
+        emit_module_binding(mut st, js_dir, tmp, spec, mut syn)
+        if !as_name.is_empty() {
+            record_export_getter(mut export_order, mut export_getters, as_name, tmp)
+        } else {
+            syn.push_str("Object.keys(")
+            syn.push_str(tmp)
+            syn.push_str(").forEach(function(k) { if (k !== \"default\" && k !== \"__esModule\") Object.defineProperty(exports, k, { enumerable: true, configurable: true, get: function() { return ")
+            syn.push_str(tmp)
+            syn.push_str("[k]; } }); });\n")
+        }
+        segments.push(EsmSegment.Synthetic { text: syn.to_str() ?? "" })
+        return .Some(end_p)
+    }
+
+    if !is_js_ident_start(c1) {
+        return .None
+    }
+    let (kw, after_kw) = read_js_ident(src, p1)
+
+    // 3) `export default ...`
+    if kw == "default" {
+        let p_expr = skip_ws_and_comments(src, after_kw)
+        if p_expr >= n { return .None }
+        if scan_function_decl(src, p_expr) is .Some(fn_pair) {
+            let fn_v: view str = src[p_expr..fn_pair.1]
+            if !fn_pair.0.is_empty() {
+                let fn_txt = fn_v.to_owned()
+                fn_txt.push("\n")
+                segments.push(EsmSegment.UserCode { text: fn_txt })
+                record_export_getter(mut export_order, mut export_getters, "default", fn_pair.0)
+            } else {
+                segments.push(EsmSegment.Synthetic { text: "const __esm_default = " })
+                segments.push(EsmSegment.UserCode { text: fn_v.to_owned() })
+                segments.push(EsmSegment.Synthetic { text: ";\n" })
+                record_export_getter(mut export_order, mut export_getters, "default", "__esm_default")
+            }
+            return .Some(consume_semi_and_newline(src, fn_pair.1))
+        }
+        if scan_class_decl(src, p_expr) is .Some(cls_pair) {
+            let cls_v: view str = src[p_expr..cls_pair.1]
+            if !cls_pair.0.is_empty() {
+                let cls_txt = cls_v.to_owned()
+                cls_txt.push("\n")
+                segments.push(EsmSegment.UserCode { text: cls_txt })
+                record_export_getter(mut export_order, mut export_getters, "default", cls_pair.0)
+            } else {
+                segments.push(EsmSegment.Synthetic { text: "const __esm_default = " })
+                segments.push(EsmSegment.UserCode { text: cls_v.to_owned() })
+                segments.push(EsmSegment.Synthetic { text: ";\n" })
+                record_export_getter(mut export_order, mut export_getters, "default", "__esm_default")
+            }
+            return .Some(consume_semi_and_newline(src, cls_pair.1))
+        }
+        let expr_end = scan_expr_end(src, p_expr, false)
+        let expr_v: view str = src[p_expr..expr_end]
+        segments.push(EsmSegment.Synthetic { text: "const __esm_default = " })
+        segments.push(EsmSegment.UserCode { text: expr_v.to_owned().trim() })
+        segments.push(EsmSegment.Synthetic { text: ";\n" })
+        record_export_getter(mut export_order, mut export_getters, "default", "__esm_default")
+        return .Some(consume_semi_and_newline(src, expr_end))
+    }
+
+    // 4) `export [async] function fname(...) { ... }`
+    if kw == "function" || kw == "async" {
+        let .Some(fn_pair) = scan_function_decl(src, p1) else { return .None }
+        if fn_pair.0.is_empty() { return .None }
+        let fn_v: view str = src[p1..fn_pair.1]
+        let fn_txt = fn_v.to_owned()
+        fn_txt.push("\n")
+        segments.push(EsmSegment.UserCode { text: fn_txt })
+        record_export_getter(mut export_order, mut export_getters, fn_pair.0, fn_pair.0)
+        return .Some(consume_semi_and_newline(src, fn_pair.1))
+    }
+
+    // 5) `export class Cname ... { ... }`
+    if kw == "class" {
+        let .Some(cls_pair) = scan_class_decl(src, p1) else { return .None }
+        if cls_pair.0.is_empty() { return .None }
+        let cls_v: view str = src[p1..cls_pair.1]
+        let cls_txt = cls_v.to_owned()
+        cls_txt.push("\n")
+        segments.push(EsmSegment.UserCode { text: cls_txt })
+        record_export_getter(mut export_order, mut export_getters, cls_pair.0, cls_pair.0)
+        return .Some(consume_semi_and_newline(src, cls_pair.1))
+    }
+
+    // 6) `export let/const/var ...`
+    if kw == "let" || kw == "const" || kw == "var" {
+        let decl_names: Vec<str> = []
+        let cur = after_kw
+        while cur < n {
+            cur = skip_ws_and_comments(src, cur)
+            if cur >= n { break }
+            if b[cur] == '{' || b[cur] == '[' {
+                let cc = if b[cur] == '{' { '}' } else { ']' }
+                let pat_end = skip_balanced(src, cur, b[cur], cc)
+                let pat_v: view str = src[cur..pat_end]
+                collect_pattern_names(pat_v.to_owned(), mut decl_names)
+                cur = pat_end
+            } else {
+                let (vname, after_v) = read_js_ident(src, cur)
+                if !vname.is_empty() {
+                    decl_names.push(vname)
+                }
+                cur = after_v
+            }
+            let after_pat = skip_ws_and_comments(src, cur)
+            if after_pat < n && b[after_pat] == '=' {
+                cur = scan_expr_end(src, after_pat + 1, true)
+            }
+            let sep_p = skip_horiz_ws(src, cur)
+            if sep_p < n && b[sep_p] == ',' {
+                cur = sep_p + 1
+                continue
+            }
+            break
+        }
+        let stmt_v: view str = src[p1..cur]
+        segments.push(EsmSegment.UserCode { text: stmt_v.to_owned().trim() })
+        segments.push(EsmSegment.Synthetic { text: ";\n" })
+        for di in 0..decl_names.len() {
+            let dn = decl_names[di]
+            record_export_getter(mut export_order, mut export_getters, dn, dn)
+        }
+        return .Some(consume_semi_and_newline(src, cur))
+    }
+
+    .None
+}
+
+priv fn transpile_esm_to_cjs(
+    mut st: BridgeState,
+    js_dir: str,
+    src: str,
+) -> str needs { std.sys.Fs } {
+    let b: [u8] = src
+    let n = b.len()
+    let segments: Vec<EsmSegment> = []
+    let import_bindings: Map<str, ImportBinding> = Map.new()
+    let export_order: Vec<str> = []
+    let export_getters: Map<str, str> = Map.new()
+    let deferred_local_exports: Vec<(str, str)> = []
+    let user_buf = std.bytes.Bytes.new()
+
+    let i: u64 = 0
+    let depth: u64 = 0
+    let prev_sig_byte: u8 = 0u8
+    let prev_word = ""
+    let esm_id: u64 = 0
+    let reexp_id: u64 = 0
+
+    while i < n {
+        let c = b[i]
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+            user_buf.push_byte(c)
+            i += 1
+            continue
+        }
+        if c == '/' && i + 1 < n && b[i + 1] == '/' {
+            let s = i
+            i += 2
+            while i < n && b[i] != '\n' { i += 1 }
+            let v: view str = src[s..i]
+            user_buf.push_str(v)
+            continue
+        }
+        if c == '/' && i + 1 < n && b[i + 1] == '*' {
+            let s = i
+            i += 2
+            while i + 1 < n && !(b[i] == '*' && b[i + 1] == '/') { i += 1 }
+            i = if i + 1 < n { i + 2 } else { n }
+            let v: view str = src[s..i]
+            user_buf.push_str(v)
+            continue
+        }
+        if c == '"' || c == '\'' {
+            let (_, next_i) = scan_js_string(src, i)
+            let v: view str = src[i..next_i]
+            user_buf.push_str(v)
+            prev_sig_byte = c
+            prev_word = ""
+            i = next_i
+            continue
+        }
+        if c == '`' {
+            let (_, next_i) = skip_js_template(src, i)
+            let v: view str = src[i..next_i]
+            user_buf.push_str(v)
+            prev_sig_byte = '`'
+            prev_word = ""
+            i = next_i
+            continue
+        }
+        if c == '/' && slash_starts_regex(prev_sig_byte, prev_word) {
+            let next_i = skip_js_regex(src, i)
+            let v: view str = src[i..next_i]
+            user_buf.push_str(v)
+            prev_sig_byte = '/'
+            prev_word = ""
+            i = next_i
+            continue
+        }
+        if is_js_ident_start(c) {
+            let (word, end_i) = read_js_ident(src, i)
+            if depth == 0 && prev_sig_byte != '.' && word == "import" {
+                let pre_len = segments.len()
+                let flush_txt = user_buf.to_str() ?? ""
+                let next_opt = try_transpile_import(
+                    mut st, js_dir, src, i, mut esm_id, mut import_bindings, mut segments,
+                )
+                if next_opt is .Some(next_i) {
+                    if !flush_txt.is_empty() {
+                        // Insert buffered user code right before any synthetic segments just pushed
+                        let added: Vec<EsmSegment> = []
+                        while segments.len() > pre_len {
+                            if (try segments.pop()).ok() is .Some(seg) {
+                                added.push(move seg)
+                            }
+                        }
+                        segments.push(EsmSegment.UserCode { text: flush_txt })
+                        while (try added.pop()).ok() is .Some(seg) {
+                            segments.push(move seg)
+                        }
+                        user_buf.clear()
+                    }
+                    prev_sig_byte = ';'
+                    prev_word = ""
+                    i = next_i
+                    continue
+                }
+            } else if depth == 0 && prev_sig_byte != '.' && word == "export" {
+                let pre_len = segments.len()
+                let flush_txt = user_buf.to_str() ?? ""
+                let next_opt = try_transpile_export(
+                    mut st, js_dir, src, i, mut reexp_id,
+                    mut export_order, mut export_getters, mut deferred_local_exports, mut segments,
+                )
+                if next_opt is .Some(next_i) {
+                    if !flush_txt.is_empty() {
+                        let added: Vec<EsmSegment> = []
+                        while segments.len() > pre_len {
+                            if (try segments.pop()).ok() is .Some(seg) {
+                                added.push(move seg)
+                            }
+                        }
+                        segments.push(EsmSegment.UserCode { text: flush_txt })
+                        while (try added.pop()).ok() is .Some(seg) {
+                            segments.push(move seg)
+                        }
+                        user_buf.clear()
+                    }
+                    prev_sig_byte = ';'
+                    prev_word = ""
+                    i = next_i
+                    continue
+                }
+            }
+            user_buf.push_str(word)
+            prev_sig_byte = b[end_i - 1]
+            prev_word = word
+            i = end_i
+            continue
+        }
+        if c == '{' || c == '(' || c == '[' {
+            depth += 1
+        } else if c == '}' || c == ')' || c == ']' {
+            if depth > 0 { depth -= 1 }
+        }
+        user_buf.push_byte(c)
+        prev_sig_byte = c
+        prev_word = ""
+        i += 1
+    }
+
+    if !user_buf.is_empty() {
+        segments.push(EsmSegment.UserCode { text: user_buf.to_str() ?? "" })
+    }
+
+    for k in 0..deferred_local_exports.len() {
+        let local_name = deferred_local_exports[k].0.clone()
+        let exp_name = deferred_local_exports[k].1.clone()
+        let ret_expr = if import_bindings.get_view(local_name) is .Some(ib) {
+            ib.val_expr.clone()
+        } else {
+            local_name
+        }
+        record_export_getter(mut export_order, mut export_getters, exp_name, ret_expr)
+    }
+
+    let out = std.bytes.Bytes.with_capacity(n + 512)
+    out.push_str("\"use strict\";\nObject.defineProperty(exports, \"__esModule\", { value: true });\nconst $$RT = require(\"./cljs_rt.js\");\n")
+
+    for k in 0..export_order.len() {
+        let exp_name = export_order[k]
+        if export_getters.get_view(exp_name) is .Some(ret_expr) {
+            out.push_str("Object.defineProperty(exports, ")
+            push_js_quoted(mut out, exp_name)
+            out.push_str(", { enumerable: true, configurable: true, get: function() { try { return ")
+            out.push_str(ret_expr)
+            out.push_str("; } catch (_) { return undefined; } } });\n")
+        }
+    }
+
+    let scopes: Vec<ScopeFrame> = [
+        ScopeFrame {
+            names: Set.new()
+            pop_at_delim_len: std.u64.MAX
+            is_expr_arrow: false
+            awaiting_body_brace: false
+        }
+    ]
+
+    for k in 0..segments.len() {
+        match segments[k] {
+            .Synthetic { text } => out.push_str(text)
+            .UserCode { text } => {
+                let rewritten = rewrite_user_code_chunk(
+                    mut st, js_dir, import_bindings, mut scopes, text,
+                )
+                out.push_str(rewritten)
+            }
+        }
+    }
+
+    let res = out.to_str() ?? ""
+    if !res.ends_with("\n") {
+        let with_nl = res
+        with_nl.push("\n")
+        with_nl
+    } else {
+        res
+    }
+}
+
+priv fn bridge_file(mut st: BridgeState, abs_js: str) -> str needs { std.sys.Fs } {
+    let hash_hex = hex_u64(std.hash.xxh64(abs_js, 0u64))
+    let filename = "__local_js_${hash_hex}.js"
+    let out_spec = "./$filename"
+    if st.bridged_started.contains(abs_js) {
+        return out_spec
+    }
+    let _ = st.bridged_started.insert(abs_js.clone())
+    let src_opt: Option<str> = try { .Some(std.sys.Fs.read_text(abs_js)?) } catch {
+        std.sys.IoError { .. } => .None
+        Malformed { .. } => .None
+    }
+    let .Some(src) = src_opt else {
+        return out_spec
+    }
+    let js_dir = parent_dir_or_dot(abs_js)
+    let content = transpile_esm_to_cjs(mut st, js_dir, src)
+    st.files_by_name.insert(filename, content)
+    out_spec
+}
+
+/// Plans relative JS module requires: computes relative paths for plain CJS files and
+/// transpiles ESM / `"goog:*"` modules (plus transitive imports) into deterministic bridged files.
+pub fn plan_local_js_modules(
+    requests: Vec<(str, str)>,
+    project_dir: str,
+    out_dir: str,
+) -> LocalJsPlan needs { std.sys.Fs } {
+    let abs_out_dir = resolve_out_dir(out_dir, project_dir)
+
+    let st = BridgeState {
+        abs_out_dir: abs_out_dir.clone()
+        needs_cache: Map.new()
+        visiting_check: Set.new()
+        bridged_started: Set.new()
+        files_by_name: Map.new()
+        goog_namespaces: []
+    }
+    let resolved_specs: Map<str, str> = Map.new()
+
+    for i in 0..requests.len() {
+        let from_dir = requests[i].0
+        let base_pkg = requests[i].1
+        if from_dir.is_empty() || !is_relative_js_spec(base_pkg) {
+            continue
+        }
+        let abs_from_dir = resolve_from_dir(from_dir, project_dir)
+        let .Some(abs_js) = resolve_disk_js_path(abs_from_dir, base_pkg) else {
+            continue
+        }
+        let key = "$from_dir\n$base_pkg"
+        if file_needs_bridge(mut st, abs_js) {
+            let bridged_spec = bridge_file(mut st, abs_js)
+            resolved_specs.insert(key, bridged_spec)
+        } else {
+            let rel = rel_require_from_out(abs_out_dir, abs_js)
+            resolved_specs.insert(key, rel)
+        }
+    }
+
+    let filenames: Vec<str> = []
+    for fname in st.files_by_name.keys_view() {
+        filenames.push(fname.clone())
+    }
+    filenames.sort()
+
+    let emitted_files: Vec<LocalJsFile> = Vec.with_capacity(filenames.len())
+    for i in 0..filenames.len() {
+        let fname = filenames[i].clone()
+        let content = st.files_by_name.remove(fname) ?? ""
+        emitted_files.push(LocalJsFile { filename: fname, content })
+    }
+
+    LocalJsPlan {
+        resolved_specs
+        emitted_files
+        goog_namespaces: st.goog_namespaces
+    }
+}
+
+priv fn is_shadow_inline_head(
+    pool: cljs_ts.edn.FormPool,
+    head_id: u32,
+    decl: cljs_ts.ns_graph.NsDecl,
+) -> bool {
+    let idx = head_id.to_u64()
+    if idx >= pool.nodes.len() {
+        return false
+    }
+    match pool.nodes[idx].kind {
+        .Symbol { ns, name } => {
+            if !ns.is_empty() {
+                if name != "inline" {
+                    return false
+                }
+                if ns == "shadow.resource" {
+                    return true
+                }
+                if decl.aliases.get_view(ns) is .Some(target) && target == "shadow.resource" {
+                    return true
+                }
+                if decl.macro_aliases.get_view(ns) is .Some(target) && target == "shadow.resource" {
+                    return true
+                }
+                false
+            } else {
+                if decl.refers.get_view(name) is .Some(pair) {
+                    if pair.0 == "shadow.resource" && pair.1 == "inline" {
+                        return true
+                    }
+                }
+                if decl.macro_refers.get_view(name) is .Some(mpair) {
+                    if mpair.0 == "shadow.resource" && mpair.1 == "inline" {
+                        return true
+                    }
+                }
+                false
+            }
+        }
+        _ => false
+    }
+}
+
+priv fn walk_inline_form(
+    base_dir: str,
+    pool: cljs_ts.edn.FormPool,
+    form_id: u32,
+    decl: cljs_ts.ns_graph.NsDecl,
+    mut out: Map<str, str>,
+) needs { std.sys.Fs } {
+    let idx = form_id.to_u64()
+    if idx >= pool.nodes.len() {
+        return
+    }
+    match pool.nodes[idx].kind {
+        .List { items } => {
+            if items.len() == 2 && pool.is_sym(items[0], "quote") {
+                return
+            }
+            if items.len() == 2 && is_shadow_inline_head(pool, items[0], decl) {
+                if pool.str_val(items[1]) is .Some(rel_path) {
+                    if !out.contains(rel_path) && !base_dir.is_empty() {
+                        let full_path = std.path.normalize(std.path.join(base_dir, rel_path))
+                        if is_existing_file(full_path) {
+                            let txt_opt: Option<str> = try { .Some(std.sys.Fs.read_text(full_path)?) } catch {
+                                std.sys.IoError { .. } => .None
+                                Malformed { .. } => .None
+                            }
+                            if txt_opt is .Some(txt) {
+                                out.insert(rel_path, txt)
+                            }
+                        }
+                    }
+                }
+            }
+            for i in 0..items.len() {
+                walk_inline_form(base_dir, pool, items[i], decl, mut out)
+            }
+        }
+        .Vector { items } => {
+            for i in 0..items.len() {
+                walk_inline_form(base_dir, pool, items[i], decl, mut out)
+            }
+        }
+        .Map { entries } => {
+            for i in 0..entries.len() {
+                walk_inline_form(base_dir, pool, entries[i], decl, mut out)
+            }
+        }
+        .Set { items } => {
+            for i in 0..items.len() {
+                walk_inline_form(base_dir, pool, items[i], decl, mut out)
+            }
+        }
+        .Tagged { val, .. } => {
+            walk_inline_form(base_dir, pool, val, decl, mut out)
+        }
+        _ => ()
+    }
+}
+
+/// Walks `forms` in `pool` for `(shadow.resource/inline "<rel_path>")` calls (via aliases, refers,
+/// macro aliases/refers, or direct namespace) and reads existing UTF-8 resource files relative to `from_dir`.
+pub fn collect_inline_resources(
+    from_dir: str,
+    project_dir: str,
+    pool: cljs_ts.edn.FormPool,
+    forms: Vec<u32>,
+    decl: cljs_ts.ns_graph.NsDecl,
+) -> Map<str, str> needs { std.sys.Fs } {
+    let out: Map<str, str> = Map.new()
+    let base_dir = resolve_from_dir(from_dir, project_dir)
+    if base_dir.is_empty() {
+        return out
+    }
+    for i in 0..forms.len() {
+        walk_inline_form(base_dir, pool, forms[i], decl, mut out)
+    }
+    out
+}
+
+test "split_npm_spec splits on first dollar for shadow-cljs property sugar" {
+    let p1 = split_npm_spec("./es6.js$$default")
+    assert p1.0 == "./es6.js" && p1.1 == "default"
+
+    let p2 = split_npm_spec("./es6.js$$nested.extra.bar")
+    assert p2.0 == "./es6.js" && p2.1 == "nested.extra.bar"
+
+    let p3 = split_npm_spec("react")
+    assert p3.0 == "react" && p3.1 == ""
+
+    let p4 = split_npm_spec("@scope/pkg$$foo.bar")
+    assert p4.0 == "@scope/pkg" && p4.1 == "foo.bar"
+
+    let p5 = split_npm_spec("./multi$$first$$second")
+    assert p5.0 == "./multi" && p5.1 == "first$$second"
+}
+
+test "munge_js_prop_path munges punctuation without reserved-word dollar suffix" {
+    assert munge_js_prop_path("") == ""
+    assert munge_js_prop_path("other-foo") == "other_foo"
+    assert munge_js_prop_path("nested.extra.bar") == "nested.extra.bar"
+    assert munge_js_prop_path("nested.other-foo.valid?") == "nested.other_foo.valid_QMARK_"
+    assert munge_js_prop_path("bang!.star*.plus+.cmp<=>") == "bang_BANG_.star_STAR_.plus_PLUS_.cmp_LT__EQ__GT_"
+    assert munge_js_prop_path("default") == "default"
+    assert munge_js_prop_path("delete") == "delete"
+    assert munge_js_prop_path("catch") == "catch"
+    assert munge_js_prop_path("for") == "for"
+    assert munge_js_prop_path("import") == "import"
+    assert munge_js_prop_path("nested.default.catch") == "nested.default.catch"
+}
+
+test "is_relative_js_spec and resolve_disk_js_path resolve exact, extensionless, and index.js" {
+    assert is_relative_js_spec("./foo")
+    assert is_relative_js_spec("../bar.js")
+    assert !is_relative_js_spec("react")
+    assert !is_relative_js_spec("@scope/pkg")
+    assert !is_relative_js_spec("/abs/path.js")
+
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proj/src/demo/pkgdir")?
+        std.sys.Fs.make_dir_all("/proj/src/demo/both")?
+        std.sys.Fs.write_atomic("/proj/src/demo/foo.js", "module.exports = 1;\n")?
+        std.sys.Fs.write_atomic("/proj/src/demo/cjs_mod.cjs", "module.exports = 2;\n")?
+        std.sys.Fs.write_atomic("/proj/src/demo/mjs_mod.mjs", "export default 3;\n")?
+        std.sys.Fs.write_atomic("/proj/src/demo/pkgdir/index.js", "module.exports = 4;\n")?
+        std.sys.Fs.write_atomic("/proj/src/demo/both.js", "module.exports = 5;\n")?
+
+        assert resolve_disk_js_path("", "./foo") is .None
+        assert resolve_disk_js_path("/proj/src/demo", "react") is .None
+        assert (resolve_disk_js_path("/proj/src/demo", "./foo.js") ?? "") == "/proj/src/demo/foo.js"
+        assert (resolve_disk_js_path("/proj/src/demo", "./foo") ?? "") == "/proj/src/demo/foo.js"
+        assert (resolve_disk_js_path("/proj/src/demo", "./cjs_mod") ?? "") == "/proj/src/demo/cjs_mod.cjs"
+        assert (resolve_disk_js_path("/proj/src/demo", "./mjs_mod") ?? "") == "/proj/src/demo/mjs_mod.mjs"
+        assert (resolve_disk_js_path("/proj/src/demo", "./pkgdir") ?? "") == "/proj/src/demo/pkgdir/index.js"
+        assert (resolve_disk_js_path("/proj/src/demo", "./both") ?? "") == "/proj/src/demo/both.js"
+        assert (resolve_disk_js_path("/proj/src/demo/pkgdir", "../foo") ?? "") == "/proj/src/demo/foo.js"
+        assert resolve_disk_js_path("/proj/src/demo", "./nonexistent") is .None
+    }
+}
+
+test "needs_esm_or_goog_bridge distinguishes CJS and converted-esm from ESM and goog imports" {
+    let cjs_src = """
+    module.exports = {
+      hello: function() { return "world"; }
+    };
+    """
+    assert !needs_esm_or_goog_bridge(cjs_src)
+
+    let converted_esm_src = """
+    "use strict";
+    Object.defineProperty(exports, "__esModule", {
+      value: true
+    });
+    exports.default = void 0;
+    exports.other_foo = other_foo;
+    function other_foo() {
+      return "other-foo";
+    }
+    var _default = "default-val";
+    exports.default = _default;
+    """
+    assert !needs_esm_or_goog_bridge(converted_esm_src)
+
+    let tricky_cjs = r#"
+    // import x from "./a.js";
+    /* export default 1; "goog:cljs.core" */
+    const s = "export default 1; import y from './b.js'";
+    const t = `import z from "./c.js"`;
+    const o = { import: 1, export: 2 };
+    const dyn = () => import("./lazy.js");
+    module.exports = o.export + o.import;
+    "#
+    assert !needs_esm_or_goog_bridge(tricky_cjs)
+
+    let es6_src = """
+    import cljs from "goog:cljs.core";
+    export let nested = { extra: { bar: 1 }};
+    export default function() { return cljs.vector(1); }
+    export function other_foo() { return "ok"; }
+    """
+    assert needs_esm_or_goog_bridge(es6_src)
+    assert needs_esm_or_goog_bridge("import { a } from './x.js';")
+    assert needs_esm_or_goog_bridge("import * as ns from './x.js';")
+    assert needs_esm_or_goog_bridge("import './side.js';")
+    assert needs_esm_or_goog_bridge("export const k = 1;")
+    assert needs_esm_or_goog_bridge("export async function f() {}")
+    assert needs_esm_or_goog_bridge("export class C {}")
+    assert needs_esm_or_goog_bridge("export { a };")
+    assert needs_esm_or_goog_bridge("export * from './other.js';")
+    assert needs_esm_or_goog_bridge("const core = require('goog:cljs.core');")
+}
+
+test "plan_local_js_modules resolves plain CJS relatively and bridges ESM and goog modules" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proj/src/main/test")?
+        std.sys.Fs.make_dir_all("/proj/src/main/demo")?
+        std.sys.Fs.make_dir_all("/proj/out")?
+
+        std.sys.Fs.write_atomic(
+            "/proj/src/main/test/cjs.js",
+            "module.exports = { cjsVal: 7 };\n",
+        )?
+        std.sys.Fs.write_atomic(
+            "/proj/src/main/test/converted-esm.js",
+            "\"use strict\";\nObject.defineProperty(exports, \"__esModule\", { value: true });\nexports.default = \"conv\";\n",
+        )?
+        std.sys.Fs.write_atomic(
+            "/proj/src/main/test/esm_other.js",
+            """
+            import helper from "goog:my-app.helper";
+            export function from_other() {
+              return helper.run();
+            }
+            export const other_const = 99;
+            """,
+        )?
+        std.sys.Fs.write_atomic(
+            "/proj/src/main/test/es6.js",
+            """
+            import cljs from "goog:cljs.core";
+            import { from_other as imported_other, other_const } from "./esm_other.js";
+            import cjsDef, { cjsVal } from "./cjs.js";
+            import * as cjsNs from "./cjs.js";
+            import "./cjs.js";
+
+            export let nested = {
+              extra: {
+                bar: 1
+              }
+            };
+
+            export function other_foo() {
+              return imported_other();
+            }
+
+            export async function async_fn(x) {
+              return x;
+            }
+
+            export class Widget {
+              constructor(v) { this.v = v; }
+            }
+
+            const local_a = 10;
+            const local_b = 20;
+            export { local_a, local_b as renamed_b };
+            export { other_const as reexported_const } from "./esm_other.js";
+
+            export default function() {
+              return cljs.vector(other_const, cjsVal, cjsDef, cjsNs);
+            }
+            """,
+        )?
+        std.sys.Fs.write_atomic(
+            "/proj/src/main/demo/foo.js",
+            "module.exports = function() { return \"foo\"; };\n",
+        )?
+
+        let reqs: Vec<(str, str)> = [
+            ("src/main/test", "./cjs.js")
+            ("src/main/test", "./converted-esm.js")
+            ("src/main/test", "./es6.js")
+            ("src/main/demo", "./foo")
+            ("src/main/demo", "react")
+        ]
+        let plan = plan_local_js_modules(reqs, "/proj", "out")
+
+        assert plan.resolved_specs.get_view("src/main/test\n./cjs.js") == .Some("../src/main/test/cjs.js")
+        assert plan.resolved_specs.get_view("src/main/test\n./converted-esm.js") == .Some("../src/main/test/converted-esm.js")
+        assert plan.resolved_specs.get_view("src/main/demo\n./foo") == .Some("../src/main/demo/foo.js")
+        assert plan.resolved_specs.get_view("src/main/demo\nreact") is .None
+
+        let es6_spec = plan.resolved_specs.lookup("src/main/test\n./es6.js") ?? ""
+        assert es6_spec.starts_with("./__local_js_") && es6_spec.ends_with(".js")
+
+        // Only es6.js and transitively imported esm_other.js are emitted as bridged files, sorted deterministically
+        assert plan.emitted_files.len() == 2
+        assert plan.emitted_files[0].filename < plan.emitted_files[1].filename
+
+        // goog_namespaces includes my-app.helper, NOT cljs.core
+        assert plan.goog_namespaces.len() == 1
+        assert plan.goog_namespaces[0] == "my-app.helper"
+
+        let es6_fname_v: view str = es6_spec[2..es6_spec.len()]
+        let es6_fname = es6_fname_v.to_owned()
+        let es6_js = ""
+        let other_fname = ""
+        let other_js = ""
+        for i in 0..plan.emitted_files.len() {
+            if plan.emitted_files[i].filename == es6_fname {
+                es6_js = plan.emitted_files[i].content.clone()
+            } else {
+                other_fname = plan.emitted_files[i].filename.clone()
+                other_js = plan.emitted_files[i].content.clone()
+            }
+        }
+
+        assert other_js.contains("\"use strict\";\nObject.defineProperty(exports, \"__esModule\", { value: true });\nconst $$RT = require(\"./cljs_rt.js\");\n")
+        assert other_js.contains("require(\"./my_app.helper.js\");")
+        assert other_js.contains("const helper = $$RT.ensureNs(\"my-app.helper\");")
+        assert other_js.contains("Object.defineProperty(exports, \"from_other\"")
+        assert other_js.contains("Object.defineProperty(exports, \"other_const\"")
+
+        assert es6_js.contains("const cljs = $$RT.core;")
+        assert es6_js.contains("require(\"./$other_fname\")")
+        assert es6_js.contains("require(\"../src/main/test/cjs.js\")")
+        assert es6_js.contains("($$RT.npmDefault(__esm_1))")
+        assert es6_js.contains("const cjsNs = require(\"../src/main/test/cjs.js\");")
+        assert es6_js.contains("(0, __esm_0.from_other)()")
+        assert es6_js.contains("Object.defineProperty(exports, \"nested\"")
+        assert es6_js.contains("Object.defineProperty(exports, \"other_foo\"")
+        assert es6_js.contains("Object.defineProperty(exports, \"async_fn\"")
+        assert es6_js.contains("Object.defineProperty(exports, \"Widget\"")
+        assert es6_js.contains("Object.defineProperty(exports, \"local_a\"")
+        assert es6_js.contains("Object.defineProperty(exports, \"renamed_b\"")
+        assert es6_js.contains("Object.defineProperty(exports, \"reexported_const\"")
+        assert es6_js.contains("Object.defineProperty(exports, \"default\"")
+    }
+}
+
+test "collect_inline_resources extracts shadow.resource/inline across aliases and refers" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proj/src/demo/sub")?
+        std.sys.Fs.write_atomic("/proj/src/demo/lib.cljs", "(defn helper [] 42)\n")?
+        std.sys.Fs.write_atomic("/proj/src/demo/sub/msg.txt", "hello inline")?
+        std.sys.Fs.write_atomic("/proj/src/demo/macro_res.txt", "from macro alias")?
+
+        let src = """
+        (ns demo.core
+          (:require [shadow.resource :as rc :refer [inline]])
+          (:require-macros [shadow.resource :as mrc :refer [inline-m] :rename {inline inline-m}]))
+        (def a (rc/inline "./lib.cljs"))
+        (def b {:nested [(inline "./sub/msg.txt") (shadow.resource/inline "./lib.cljs")]})
+        (def c (mrc/inline "./macro_res.txt"))
+        (def d (rc/inline "./does_not_exist.txt"))
+        """
+        let pool = cljs_ts.edn.FormPool.new()
+        let forms = cljs_ts.reader.read_all(src, 1, ["cljs"], mut pool)?
+        let decl = cljs_ts.ns_graph.parse_ns_decl(pool, forms, "demo.core")
+
+        let res = collect_inline_resources("src/demo", "/proj", pool, forms, decl)
+        assert res.get_view("./lib.cljs") == .Some("(defn helper [] 42)\n")
+        assert res.get_view("./sub/msg.txt") == .Some("hello inline")
+        assert res.get_view("./macro_res.txt") == .Some("from macro alias")
+        assert res.get_view("./does_not_exist.txt") is .None
+    }
+}
+
+test "transpiles ASI without semicolons, Allman function exprs, destructuring exports, and circular ESM" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proj/src")?
+        std.sys.Fs.make_dir_all("/proj/out")?
+
+        std.sys.Fs.write_atomic(
+            "/proj/src/cycle_a.js",
+            """
+            import { b_val } from "./cycle_b"
+            export const a_val = 1
+            export const fnExpr = function(x)
+            {
+              return x + b_val
+            }
+            export const { alpha, beta: renamedBeta } = { alpha: 10, beta: 20 }
+            export default function mainEntry() {
+              return a_val + fnExpr(2)
+            }
+            """,
+        )?
+        std.sys.Fs.write_atomic(
+            "/proj/src/cycle_b.js",
+            """
+            import aDef, { a_val } from "./cycle_a.js"
+            export const b_val = 2
+            export function use_a() { return a_val + (typeof aDef === "function" ? 1 : 0) }
+            """,
+        )?
+
+        let reqs: Vec<(str, str)> = [
+            ("src", "./cycle_a.js")
+            ("src", "./cycle_a")
+        ]
+        let plan = plan_local_js_modules(reqs, "/proj", "out")
+
+        // "./cycle_a.js" and "./cycle_a" resolve to the exact same bridged module
+        let spec_a1 = plan.resolved_specs.lookup("src\n./cycle_a.js") ?? ""
+        assert !spec_a1.is_empty() && plan.resolved_specs.get_view("src\n./cycle_a") == .Some(spec_a1)
+        assert plan.emitted_files.len() == 2
+
+        let a_fname_v: view str = spec_a1[2..spec_a1.len()]
+        let a_fname = a_fname_v.to_owned()
+        let a_js = ""
+        for i in 0..plan.emitted_files.len() {
+            if plan.emitted_files[i].filename == a_fname {
+                a_js = plan.emitted_files[i].content.clone()
+            }
+        }
+        assert a_js.contains("Object.defineProperty(exports, \"a_val\"")
+        assert a_js.contains("Object.defineProperty(exports, \"fnExpr\"")
+        assert a_js.contains("Object.defineProperty(exports, \"alpha\"")
+        assert a_js.contains("Object.defineProperty(exports, \"renamedBeta\"")
+        assert a_js.contains("Object.defineProperty(exports, \"default\"")
+        assert a_js.contains("const a_val = 1;")
+        assert a_js.contains("return x + __esm_0.b_val")
+        assert a_js.contains("function mainEntry()")
+    }
+}
+
+test "plan_local_js_modules and collect_inline_resources resolve cwd-relative project_dir without double-prefixing" {
+    provide { std.sys.MemFs } {
+        // Case 1: cwd-relative project_dir = "example", from_dir = "example/src/demo", out_dir = "out"
+        std.sys.Fs.make_dir_all("example/src/demo")?
+        std.sys.Fs.make_dir_all("out")?
+        std.sys.Fs.write_atomic("example/src/demo/plain.js", "module.exports = { v: 1 };\n")?
+        std.sys.Fs.write_atomic(
+            "example/src/demo/esm_mod.js",
+            "import plain from \"./plain.js\";\nexport default function() { return plain.v; }\n",
+        )?
+        std.sys.Fs.write_atomic("example/src/demo/res.txt", "rel-inline-ok")?
+
+        let pool = cljs_ts.edn.FormPool.new()
+        let cljs_src = """
+        (ns demo.core
+          (:require [shadow.resource :as rc]))
+        (def txt (rc/inline "./res.txt"))
+        """
+        let forms = cljs_ts.reader.read_all(cljs_src, 1, ["cljs"], mut pool)?
+        let decl = cljs_ts.ns_graph.parse_ns_decl(pool, forms, "demo.core")
+
+        let reqs_rel: Vec<(str, str)> = [
+            ("example/src/demo", "./plain.js")
+            ("example/src/demo", "./esm_mod.js")
+        ]
+        let plan_rel = plan_local_js_modules(reqs_rel, "example", "out")
+        assert plan_rel.resolved_specs.get_view("example/src/demo\n./plain.js") == .Some("../example/src/demo/plain.js")
+        let esm_rel_spec = if plan_rel.resolved_specs.get_view("example/src/demo\n./esm_mod.js") is .Some(s) {
+            s.to_owned()
+        } else { "" }
+        assert esm_rel_spec.starts_with("./__local_js_")
+        assert plan_rel.emitted_files.len() == 1
+        assert plan_rel.emitted_files[0].content.contains("require(\"../example/src/demo/plain.js\")")
+
+        let inl_rel = collect_inline_resources("example/src/demo", "example", pool, forms, decl)
+        assert inl_rel.get_view("./res.txt") == .Some("rel-inline-ok")
+
+        // Case 2: absolute project_dir = "/proj", project-relative from_dir = "src/demo", relative out_dir = "out"
+        std.sys.Fs.make_dir_all("/proj/src/demo")?
+        std.sys.Fs.make_dir_all("/proj/out")?
+        std.sys.Fs.write_atomic("/proj/src/demo/plain.js", "module.exports = { v: 2 };\n")?
+        std.sys.Fs.write_atomic("/proj/src/demo/res.txt", "proj-rel-ok")?
+
+        let plan_proj = plan_local_js_modules([("src/demo", "./plain.js")], "/proj", "out")
+        assert plan_proj.resolved_specs.get_view("src/demo\n./plain.js") == .Some("../src/demo/plain.js")
+        let inl_proj = collect_inline_resources("src/demo", "/proj", pool, forms, decl)
+        assert inl_proj.get_view("./res.txt") == .Some("proj-rel-ok")
+
+        // Case 3: absolute project_dir = "/proj", absolute from_dir = "/proj/src/demo", absolute out_dir = "/work/out"
+        std.sys.Fs.make_dir_all("/work/out")?
+        let plan_abs = plan_local_js_modules([("/proj/src/demo", "./plain.js")], "/proj", "/work/out")
+        assert plan_abs.resolved_specs.get_view("/proj/src/demo\n./plain.js") == .Some("../../proj/src/demo/plain.js")
+        let inl_abs = collect_inline_resources("/proj/src/demo", "/proj", pool, forms, decl)
+        assert inl_abs.get_view("./res.txt") == .Some("proj-rel-ok")
+    }
+}
+
+test "transpiled circular ESM, mutable live exports, this-binding, and lexical shadowing execute accurately in Node" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("cljs-ts-esm-live") { root =>
+            let src_dir = std.path.join(root, "src")
+            let out_dir = std.path.join(root, "out")
+            std.sys.Fs.make_dir_all(src_dir)?
+            std.sys.Fs.make_dir_all(out_dir)?
+
+            std.sys.Fs.write_atomic(
+                std.path.join(src_dir, "cycle_a.js"),
+                """
+                import { b_val } from "./cycle_b"
+                export const a_val = 1
+                export const fnExpr = function(x)
+                {
+                  return x + b_val
+                }
+                export const { alpha, beta: renamedBeta } = { alpha: 10, beta: 20 }
+                export default function mainEntry() {
+                  return a_val + fnExpr(2)
+                }
+                """,
+            )?
+            std.sys.Fs.write_atomic(
+                std.path.join(src_dir, "cycle_b.js"),
+                """
+                import aDef, { a_val } from "./cycle_a.js"
+                export const b_val = 2
+                export function use_a() { return a_val + (typeof aDef === "function" ? 1 : 0) }
+                """,
+            )?
+            std.sys.Fs.write_atomic(
+                std.path.join(src_dir, "counter.js"),
+                """
+                export let count = 1;
+                export const items = [10, 20];
+                export function inc() { count += 1; }
+                export function whoIsThis() { "use strict"; return this; }
+                export default class Box {
+                  constructor(v) { this.v = v; }
+                }
+                """,
+            )?
+            std.sys.Fs.write_atomic(
+                std.path.join(src_dir, "reexporter.js"),
+                """
+                import { count } from "./counter.js";
+                export { count as forwarded_count };
+                export { count as re_count } from "./counter.js";
+                export * from "./counter.js";
+                """,
+            )?
+            std.sys.Fs.write_atomic(
+                std.path.join(src_dir, "consumer.js"),
+                r#"
+                import Box, { count, items, inc, whoIsThis } from "./counter.js";
+                import * as reexp from "./reexporter.js";
+
+                class SubBox extends Box {
+                  count() { return this.v * 10; }
+                }
+
+                export function runChecks() {
+                  const before = count;
+                  const beforeStar = reexp.count;
+                  const beforeNamed = reexp.re_count;
+                  const beforeFwd = reexp.forwarded_count;
+                  inc();
+                  const after = count;
+                  const afterStar = reexp.count;
+                  const afterNamed = reexp.re_count;
+                  const afterFwd = reexp.forwarded_count;
+                  const snapObj = { count, literalKey: { count: 99 } };
+                  const propRead = { count: 77 }.count;
+                  const optPropRead = ({ count: 88 })?.count;
+                  const tpl = `c=${count}`;
+                  const spreadArr = [...items, count];
+                  const shadowedFn = (function(count) { return count; })(500);
+                  const shadowedArrow1 = (count => count + 1)(100);
+                  const shadowedArrow2 = ((count, extra = after) => count + extra)(300);
+                  let shadowedFor = 0;
+                  for (let count = 1; count <= 3; count++) {
+                    shadowedFor += count;
+                  }
+                  let shadowedCatch = 0;
+                  try {
+                    throw 42;
+                  } catch (count) {
+                    shadowedCatch = count;
+                  }
+                  let shadowedBlock = 0;
+                  {
+                    const count = 900;
+                    shadowedBlock = count;
+                  }
+                  const afterBlock = count;
+                  const thisDirect = whoIsThis();
+                  const thisMember = reexp.whoIsThis();
+                  const box = new SubBox(count);
+                  return {
+                    before, beforeStar, beforeNamed, beforeFwd,
+                    after, afterStar, afterNamed, afterFwd,
+                    snapCount: snapObj.count,
+                    litKeyCount: snapObj.literalKey.count,
+                    propRead, optPropRead, tpl, spreadArr,
+                    shadowedFn, shadowedArrow1, shadowedArrow2,
+                    shadowedFor, shadowedCatch, shadowedBlock, afterBlock,
+                    thisIsUndefined: thisDirect === undefined,
+                    thisMemberIsReexp: thisMember === reexp,
+                    boxVal: box.v,
+                    subMethodVal: box.count()
+                  };
+                }
+                "#,
+            )?
+
+            let reqs: Vec<(str, str)> = [
+                (src_dir.clone(), "./cycle_a.js")
+                (src_dir.clone(), "./cycle_b.js")
+                (src_dir.clone(), "./consumer.js")
+            ]
+            let plan = plan_local_js_modules(reqs, root, out_dir)
+            std.sys.Fs.write_atomic(std.path.join(out_dir, "cljs_rt.js"), cljs_ts.cljs_rt_js.emit_runtime_js())?
+            for i in 0..plan.emitted_files.len() {
+                let f = plan.emitted_files[i]
+                std.sys.Fs.write_atomic(std.path.join(out_dir, f.filename), f.content)?
+            }
+
+            let spec_a = if plan.resolved_specs.get_view("$src_dir\n./cycle_a.js") is .Some(s) { s.to_owned() } else { "" }
+            let spec_b = if plan.resolved_specs.get_view("$src_dir\n./cycle_b.js") is .Some(s) { s.to_owned() } else { "" }
+            let spec_c = if plan.resolved_specs.get_view("$src_dir\n./consumer.js") is .Some(s) { s.to_owned() } else { "" }
+            assert !spec_a.is_empty() && !spec_b.is_empty() && !spec_c.is_empty()
+
+            // Load order 1: require(cycle_a) FIRST, then require(cycle_b)
+            let script_order_a = "const assert = require('node:assert/strict'); const a = require('$spec_a'); const b = require('$spec_b'); assert.equal(b.use_a(), 2); assert.equal(a.default(), 5); assert.equal(a.alpha, 10); assert.equal(a.renamedBeta, 20);"
+            let cmd_a = std.sys.command("node")
+            cmd_a.cwd = out_dir.clone()
+            cmd_a.args.push("-e")
+            cmd_a.args.push(script_order_a)
+            let _ = std.sys.Process.run(cmd_a)?
+
+            // Load order 2: require(cycle_b) FIRST, then require(cycle_a)
+            let script_order_b = "const assert = require('node:assert/strict'); const b = require('$spec_b'); const a = require('$spec_a'); assert.equal(b.use_a(), 2); assert.equal(a.default(), 5);"
+            let cmd_b = std.sys.command("node")
+            cmd_b.cwd = out_dir.clone()
+            cmd_b.args.push("-e")
+            cmd_b.args.push(script_order_b)
+            let _ = std.sys.Process.run(cmd_b)?
+
+            // Live mutable bindings, this === undefined, shorthand, template, spread, and lexical shadowing
+            let script_consumer = "const assert = require('node:assert/strict'); const c = require('$spec_c'); const r = c.runChecks(); assert.equal(r.before, 1); assert.equal(r.beforeStar, 1); assert.equal(r.beforeNamed, 1); assert.equal(r.beforeFwd, 1); assert.equal(r.after, 2); assert.equal(r.afterStar, 2); assert.equal(r.afterNamed, 2); assert.equal(r.afterFwd, 2); assert.equal(r.snapCount, 2); assert.equal(r.litKeyCount, 99); assert.equal(r.propRead, 77); assert.equal(r.optPropRead, 88); assert.equal(r.tpl, 'c=2'); assert.deepEqual(r.spreadArr, [10, 20, 2]); assert.equal(r.shadowedFn, 500); assert.equal(r.shadowedArrow1, 101); assert.equal(r.shadowedArrow2, 302); assert.equal(r.shadowedFor, 6); assert.equal(r.shadowedCatch, 42); assert.equal(r.shadowedBlock, 900); assert.equal(r.afterBlock, 2); assert.equal(r.thisIsUndefined, true); assert.equal(r.thisMemberIsReexp, true); assert.equal(r.boxVal, 2); assert.equal(r.subMethodVal, 20);"
+            let cmd_c = std.sys.command("node")
+            cmd_c.cwd = out_dir
+            cmd_c.args.push("-e")
+            cmd_c.args.push(script_consumer)
+            let _ = std.sys.Process.run(cmd_c)?
+        }?
+    }
+}
+

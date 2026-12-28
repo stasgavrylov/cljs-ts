@@ -90,9 +90,9 @@ priv fn resolve_var(a: AnalyzeCtx, sym_ns: str, sym_name: str) -> (str, str) {
             if full == "clojure.core" {
                 return ("cljs.core", sym_name.clone())
             }
-            return (full, sym_name.clone())
+            return (cljs_ts.ns_graph.canonicalize_cljs_ns(full), sym_name.clone())
         }
-        return (sym_ns.clone(), sym_name.clone())
+        return (cljs_ts.ns_graph.canonicalize_cljs_ns(sym_ns), sym_name.clone())
     }
     if a.decl.refers.lookup(sym_name) is .Some(pair) {
         return pair
@@ -277,7 +277,7 @@ priv fn desugar_destructure(
     }
 }
 
-priv fn expr_has_recur(ep: cljs_ts.ir.ExprPool, id: u32) -> bool {
+pub fn expr_has_recur(ep: cljs_ts.ir.ExprPool, id: u32) -> bool {
     if id == cljs_ts.ir.NO_EXPR { return false }
     let idx = id.to_u64()
     if idx >= ep.nodes.len() { return false }
@@ -707,6 +707,9 @@ priv fn analyze_expr(
                 if a.decl.imports.lookup(sname) is .Some(full_cls) {
                     return a.exprs.add(cljs_ts.ir.ExprKind.JsGlobal { path: full_cls }, span)
                 }
+                if sname.starts_with("goog.") || sname == "goog" {
+                    return a.exprs.add(cljs_ts.ir.ExprKind.JsGlobal { path: sname }, span)
+                }
             }
             let (rns, rname) = resolve_var(a, sns, sname)
             if rns.starts_with("goog.") || rns == "goog" {
@@ -873,7 +876,19 @@ priv fn analyze_expr(
                 let vname = pool.sym_full_name(name_id) ?? "anon"
                 let _ = a.defined_vars.insert(vname.clone())
                 let meta_id = pool.meta_of(name_id)
-                let is_export = pool.has_meta_flag(name_id, "export")
+                let export_as_str = if meta_id != cljs_ts.edn.NO_FORM {
+                    if pool.map_get_kw(meta_id, "", "export-as") is .Some(ea_id) {
+                        pool.str_val(ea_id) ?? (pool.sym_full_name(ea_id) ?? "")
+                    } else { "" }
+                } else { "" }
+                let is_export = pool.has_meta_flag(name_id, "export") || !export_as_str.is_empty()
+                let export_name = if !export_as_str.is_empty() {
+                    export_as_str
+                } else if is_export {
+                    cljs_ts.local_js.munge_js_prop_path(vname)
+                } else {
+                    ""
+                }
                 let is_private = pool.has_meta_flag(name_id, "private")
                 let doc = ""
                 let init_form: u32 = cljs_ts.edn.NO_FORM
@@ -912,6 +927,7 @@ priv fn analyze_expr(
                 a.defs.push(cljs_ts.ir.DefIr {
                     name: vname.clone()
                     is_export
+                    export_name: export_name.clone()
                     is_private
                     is_fn
                     doc: doc.clone()
@@ -922,7 +938,7 @@ priv fn analyze_expr(
                     preserves_kind_form
                     span
                 })
-                return a.exprs.add(cljs_ts.ir.ExprKind.Def { name: vname, init: init_e, is_export, is_fn, doc }, span)
+                return a.exprs.add(cljs_ts.ir.ExprKind.Def { name: vname, init: init_e, is_export, export_name, is_fn, doc }, span)
             }
             if head_sym == "set!" && litems.len() >= 3 {
                 let tgt = analyze_expr(mut a, mut pool, litems[1], locals)
@@ -1370,32 +1386,51 @@ pub fn analyze_unit(move unit: cljs_ts.ns_graph.ParsedUnit) -> cljs_ts.ir.NsIr {
     for i in 0..unit.decl.npm_requires.len() {
         let nr = unit.decl.npm_requires[i]
         let pkg_var = "__npm_${i}"
+        let def_var = "__npm_${i}_def"
         if !nr.alias.is_empty() {
             npm_alias_map.insert(nr.alias.clone(), (pkg_var.clone(), ""))
         }
         if !nr.default_alias.is_empty() {
-            npm_alias_map.insert(nr.default_alias.clone(), (pkg_var.clone(), ""))
+            npm_alias_map.insert(nr.default_alias.clone(), (def_var, ""))
+        }
+        let rename_map: Map<str, str> = Map.new()
+        for ri in 0..nr.renames.len() {
+            rename_map.insert(nr.renames[ri].0.clone(), nr.renames[ri].1.clone())
         }
         for j in 0..nr.refers.len() {
             let r = nr.refers[j].clone()
-            npm_alias_map.insert(r.clone(), (pkg_var.clone(), r))
+            let bound = rename_map.lookup(r) ?? r.clone()
+            npm_alias_map.insert(bound, (pkg_var.clone(), r))
+        }
+        for ri in 0..nr.renames.len() {
+            let (orig, ren) = nr.renames[ri]
+            if !npm_alias_map.contains(ren) {
+                npm_alias_map.insert(ren.clone(), (pkg_var.clone(), orig.clone()))
+            }
         }
     }
 
     let ns_name = unit.ns.clone()
     let rel_path = unit.rel_path.clone()
+    let disk_dir = move unit.disk_dir
     let source_path = move unit.source_path
     let source_text = move unit.source_text
     let source_hash = unit.source_hash
     let pool = move unit.pool
     let forms = move unit.forms
+    let inlined_res = move unit.inlined_resources
     let decl_for_exp = unit.decl.clone()
     let decl = move unit.decl
 
+    let exp_ctx = if inlined_res.is_empty() {
+        cljs_ts.macro_expand.ExpandCtx.new(ns_name, move decl_for_exp)
+    } else {
+        cljs_ts.macro_expand.ExpandCtx.with_resources(ns_name, move decl_for_exp, inlined_res)
+    }
     let a = AnalyzeCtx {
         ns: ns_name.clone()
         decl: decl.clone()
-        exp: cljs_ts.macro_expand.ExpandCtx.new(ns_name, move decl_for_exp)
+        exp: move exp_ctx
         exprs: cljs_ts.ir.ExprPool.new()
         defs: []
         schema_defs: []
@@ -1412,13 +1447,18 @@ pub fn analyze_unit(move unit: cljs_ts.ns_graph.ParsedUnit) -> cljs_ts.ir.NsIr {
         if items.len() >= 2 {
             let h = pool.sym_full_name(items[0]) ?? ""
             if h == "def" || h == "defn" || h == "defn-" || h == "defonce" || h == "defmulti" ||
-               h == "defprotocol" || h == "deftype" || h == "defrecord" ||
+               h == "defprotocol" || h == "deftype" || h == "defrecord" || h == "deftest" || h == "ct/deftest" ||
+               h == "t/deftest" || h == "cljs.test/deftest" || h == "clojure.test/deftest" ||
                h == "mx/defn" || h == "mx/defn-" || h == "malli.experimental/defn" ||
                h == "malli.experimental/defn-" || h == "mu/defn" || h == "mu/defn-" ||
                h.ends_with(".malli/defn") || h.ends_with(".malli/defn-") ||
                h.ends_with("/defop") || h == "defop" {
                 if pool.sym_full_name(items[1]) is .Some(vnm) {
-                    let _ = a.defined_vars.insert(vnm)
+                    let _ = a.defined_vars.insert(vnm.clone())
+                    if (a.ns == "cljs.pprint" || a.ns == "clojure.pprint") && h == "deftype" {
+                        let _ = a.defined_vars.insert("make-$vnm")
+                        let _ = a.defined_vars.insert("${vnm}?")
+                    }
                 }
             } else if h == "declare" {
                 for j in 1..items.len() {
@@ -1438,9 +1478,14 @@ pub fn analyze_unit(move unit: cljs_ts.ns_graph.ParsedUnit) -> cljs_ts.ir.NsIr {
         top_exprs.push(expr_id)
     }
 
+    for d in move a.exp.diagnostics {
+        a.diagnostics.push(move d)
+    }
+
     cljs_ts.ir.NsIr {
         ns: ns_name
         rel_path
+        disk_dir: move disk_dir
         source_path: move source_path
         source_text: move source_text
         source_hash

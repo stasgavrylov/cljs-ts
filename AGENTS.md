@@ -37,10 +37,10 @@ Development loop:
 Every compilation pass flows through a single shared semantic IR (`cljs_ts.ir.NsIr`):
 
 1. `src/reader.blood`, `src/edn.blood`, `src/span.blood`: EDN/CLJS reader, reader conditionals (`#?`, `#?@`), and source spans.
-2. `src/classpath.blood`, `src/zip_reader.blood`, `src/ns_graph.blood`: `.cpcache/*.cp` discovery, pure-Blood `deps.edn` + `~/.m2/repository` POM/JAR resolution, and topological namespace loading.
-3. `src/macro_expand.blood`: macro expansion (`cljs.core`, `malli.experimental`, `malli.registry`, and supported CLJS libraries).
+2. `src/classpath.blood`, `src/zip_reader.blood`, `src/shadow_config.blood`, `src/ns_graph.blood`: `.cpcache/*.cp` discovery, pure-Blood `deps.edn` / `shadow-cljs.edn` + `~/.m2/repository` POM/JAR resolution, `--build` target planning, and cycle-checked topological namespace loading.
+3. `src/macro_expand.blood`: macro expansion (`cljs.core`, `cljs.test`, `cljs.pprint`, `cljs.core.async`, `malli.experimental`, `malli.registry`, `shadow.resource`, and supported CLJS libraries).
 4. `src/analyzer.blood`, `src/ir.blood`: lexical resolution, destructuring, and `NsIr` construction.
-5. `src/js_codegen.blood`, `src/cljs_rt_js.blood`, `src/source_map.blood`: CommonJS emission, runtime library, and Source Map v3 (Base64 VLQ, UTF-16 columns, embedded `sourcesContent`).
+5. `src/local_js.blood`, `src/js_codegen.blood`, `src/cljs_rt_js.blood`, `src/source_map.blood`: local relative CJS/ESM and `"goog:*"` bridging, CommonJS emission, runtime library, and Source Map v3 (Base64 VLQ, UTF-16 columns, embedded `sourcesContent`).
 6. `src/ts_schema.blood`, `src/ts_refs.blood`, `src/ts_type.blood`, `src/ts_dts.blood`: Malli schema evaluation, transitive alias closure, and `.d.ts` emission.
 7. `src/incremental.blood`, `src/main.blood`: CLI, `write_if_changed`, and `.cljs-ts-manifest.txt` stale-artifact cleanup.
 

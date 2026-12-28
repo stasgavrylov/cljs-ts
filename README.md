@@ -61,9 +61,11 @@ blood build --release --opt 3 -o ./cljs_ts
 
 | Flag | Default | Description |
 |---|---|---|
-| `--project DIR` | `.` | Project root containing `shadow-cljs.edn` (and `deps.edn`). Aliases: `--root`, `--worktree`. |
+| `--project DIR` | `.` | Project root containing `shadow-cljs.edn` (and optional `deps.edn`). Aliases: `--root`, `--worktree`. |
+| `--build ID` | `:app` or sole build | Select a build from `:builds` in `shadow-cljs.edn`. Supports `:entries`, `:main`, `:init-fn`, `:exports`, `:exports-var`, `:modules`, and `:node-test` (which discovers matching test namespaces and emits `node-test-runner.js`). |
+| `--entry NS` | none | Compile explicit entry namespace(s) instead of reading entries from a build target. Repeatable. |
 | `--out DIR` | `./out` | Output directory for generated `.js`, `.js.map`, `.d.ts`, and manifests. Created if missing. |
-| `--cp FILE` | auto | Colon-separated classpath file (such as Clojure's `.cpcache/*.cp`). When omitted, `cljs_ts` picks the newest CLJS `.cp` file under `<project>/.cpcache/` or resolves `<project>/deps.edn` directly against `~/.m2/repository` and `~/.gitlibs/libs`. |
+| `--cp FILE` | auto | Colon-separated classpath file (such as Clojure's `.cpcache/*.cp`). When omitted, `cljs_ts` picks the newest CLJS `.cp` file under `<project>/.cpcache/`, or resolves `<project>/deps.edn` or standalone `shadow-cljs.edn` (`:source-paths` and `:dependencies`) against `~/.m2/repository` and `~/.gitlibs/libs`. |
 | `--shared-dts FILE` | `cljs.shared.d.ts` | Filename for the shared TypeScript declarations module. |
 | `--opaque SCHEMA` | none | Mark a registered Malli schema keyword (such as `my.app/handle`) as an opaque branded TypeScript type. Repeatable. |
 | `--readonly-dts` | off | Emit `readonly` arrays and `Readonly<...>` objects in `.d.ts` files. Also enabled when `CLJS_TS_READONLY=1` is set. |
@@ -156,6 +158,6 @@ To measure timings on your own project, pass `--timings` (or wrap the command in
 
 ## Scope and limitations
 
-- Targets `shadow-cljs.edn` `:builds :app` CommonJS builds using reader features `#{:cljs :cljs-release}`.
-- Does not evaluate arbitrary host Clojure JVM macros at compile time. Built-in macro expansion covers `cljs.core`, `malli.experimental`, `malli.registry`, and common CLJS libraries (`better-cond`, `camel-snake-kebab`, `taoensso.encore`/`truss`, `lambdaisland.glogi`, `borkdude.dynaload`, `net.cgrand.macrovich`, `cljs.cache`).
-- The built-in `deps.edn` classpath resolver reads already-cached JARs and POMs from `~/.m2/repository` (or `$M2_REPO`) and `~/.gitlibs/libs`; it does not download artifacts over the network.
+- Emits CommonJS JavaScript modules using reader features `#{:cljs :cljs-release}`, plus `node-test-runner.js` for `:node-test` builds.
+- Does not evaluate arbitrary host Clojure JVM macros at compile time. Built-in macro expansion covers `cljs.core`, `cljs.test`, `cljs.pprint`, `cljs.core.async`, `malli.experimental`, `malli.registry`, `shadow.resource/inline`, and common CLJS libraries (`better-cond`, `camel-snake-kebab`, `taoensso.encore`/`truss`, `lambdaisland.glogi`, `borkdude.dynaload`, `net.cgrand.macrovich`, `cljs.cache`).
+- The built-in `deps.edn` and `shadow-cljs.edn` classpath resolvers read already-cached JARs and POMs from `~/.m2/repository` (or `$M2_REPO`) and `~/.gitlibs/libs`; they do not download artifacts over the network.

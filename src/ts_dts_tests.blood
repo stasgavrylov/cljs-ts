@@ -2521,3 +2521,76 @@ test "shared return-schema :ts/overloads on multi-arity mx/defn deduplicates acr
     let expected = "export function f(first_arg: string): string;\nexport function f(text: string, count: number): string;\n"
     assert dts == expected
 }
+
+test "export-as and reserved JS export names match runtime module.exports" {
+    let src = """
+    (ns example.exports
+      (:require [malli.experimental :as mx]))
+
+    (defn ^{:export-as "testFile" :schema [:=> [:cat :string] :boolean]}
+      test-file
+      "Checks a single file."
+      [path]
+      true)
+
+    (mx/defn ^{:export-as "runSuite"} run-suite
+      :- [:schema {:ts/overloads [[:=> [:cat :string] :int]
+                                  [:=> [:cat :string :boolean] :int]]}
+          :int]
+      ([suite :- :string] 1)
+      ([suite :- :string verbose :- :boolean] 2))
+
+    (def ^:export default "hello world")
+
+    (defn ^:export delete
+      "Deletes an entity by id."
+      [id]
+      id)
+
+    (mx/defn ^:export catch
+      :- [:schema {:ts/overloads [[:=> [:cat :string] :string]
+                                  [:=> [:cat :int] :string]]}
+          :string]
+      [err :- [:or :string :int]]
+      "handled")
+
+    (defn ^{:export-as "kebab-name" :schema [:=> [:cat :int] :int]}
+      internal-kebab
+      [n]
+      n)
+    """
+    let out = compile_entry_dts([("example.exports", src)], ["example.exports"], false)
+    let dts = find_dts(out, "example.exports.d.ts")
+    assert_dts_invariants(dts)
+
+    // Direct camelCase :export-as declarations (no munging back to snake_case!)
+    assert dts.contains("/**\n * Checks a single file.\n */\nexport function testFile(path: string): boolean;")
+    assert !dts.contains("test_file")
+
+    assert dts.contains("export function runSuite(suite: string): number;\nexport function runSuite(suite: string, verbose: boolean): number;")
+    assert !dts.contains("run_suite")
+
+    // Reserved export names use safe internal declaration + `export { local as reserved };`
+    assert dts.contains("declare const __export_default$: string;\nexport { __export_default$ as default };")
+    assert !dts.contains("export const default$:")
+
+    assert dts.contains("/**\n * Deletes an entity by id.\n */\ndeclare function __export_delete$(id: unknown): unknown;\nexport { __export_delete$ as delete };")
+    assert !dts.contains("export function delete$(")
+
+    assert dts.contains("declare function __export_catch$(err: string): string;\ndeclare function __export_catch$(err: number): string;\nexport { __export_catch$ as catch };")
+
+    // Non-identifier :export-as uses string-literal export alias
+    assert dts.contains("declare function __export_internal_kebab(n: number): number;\nexport { __export_internal_kebab as \"kebab-name\" };")
+}
+
+test "colliding export-as names deduplicate with last definition winning and sort by public export name" {
+    let src = """
+    (ns example.collide)
+    (def ^{:export-as "zetaExport" :schema :int} first-zeta 1)
+    (def ^{:export-as "alphaExport" :schema :boolean} only-alpha true)
+    (def ^{:export-as "zetaExport" :schema :string} second-zeta "winner")
+    """
+    let out = compile_entry_dts([("example.collide", src)], ["example.collide"], false)
+    let dts = find_dts(out, "example.collide.d.ts")
+    assert dts == "export const alphaExport: boolean;\n\nexport const zetaExport: string;\n"
+}

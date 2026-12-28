@@ -193,7 +193,7 @@ test "ns_graph: read_shadow_entries parses release module entries" {
       {:target :npm-module
        :entries [example.lib.js example.my-feature.js example.pivot.js]}}}
     """
-    let entries = cljs_ts.ns_graph.read_shadow_entries(shadow)?
+    let entries = cljs_ts.shadow_config.resolve_build_plan(shadow, "")?.entries
     assert entries.len() == 3
     assert entries.contains("example.lib.js")
     assert entries.contains("example.my-feature.js")
@@ -521,5 +521,327 @@ test "incremental: manifest save/load round-trip, sorting, and stale cleanup" {
         assert !(std.sys.Fs.exists(std.path.join(dir, "b.js")) ?? true)
         assert !(std.sys.Fs.exists(std.path.join(dir, "b.d.ts")) ?? true)
         assert std.sys.Fs.exists(std.path.join(dir, "keep.txt")) ?? false
+    }
+}
+
+// ============================================================================
+// 7. REGRESSION TESTS FOR SHADOW-CLJS TEST SUITES
+// ============================================================================
+
+test "macro_expand + analyzer: malformed defn records an error diagnostic" {
+    let bad1 = analyze_src("demo.errors", "(ns demo.errors)\n(defn x 1)\n")
+    assert bad1.diagnostics.len() == 1
+    assert bad1.diagnostics[0].severity == cljs_ts.span.Severity.Error
+    assert bad1.diagnostics[0].phase == cljs_ts.span.Phase.MacroExpand
+    assert bad1.diagnostics[0].construct == "defn"
+
+    let bad2 = analyze_src("demo.errors2", "(ns demo.errors2)\n(defn 123 [a] a)\n")
+    assert bad2.diagnostics.len() == 1
+    assert bad2.diagnostics[0].severity == cljs_ts.span.Severity.Error
+
+    let bad3 = analyze_src("demo.errors3", "(ns demo.errors3)\n(defn missing-args)\n")
+    assert bad3.diagnostics.len() == 1
+    assert bad3.diagnostics[0].severity == cljs_ts.span.Severity.Error
+
+    let good = analyze_src("demo.valid", "(ns demo.valid)\n(defn ok [a] a)\n(defn multi ([a] a) ([a b] (+ a b)))\n")
+    assert good.diagnostics.len() == 0
+}
+
+test "macro_expand + analyzer: are and do-template validate argv vector and value count multiples" {
+    let inc_are = analyze_src(
+        "demo.are-inc",
+        "(ns demo.are-inc (:require [cljs.test :refer [are]]))\n(are [x y] (= x y) 1 1 2)\n",
+    )
+    assert inc_are.diagnostics.len() == 1
+    assert inc_are.diagnostics[0].severity == cljs_ts.span.Severity.Error
+    assert inc_are.diagnostics[0].phase == cljs_ts.span.Phase.MacroExpand
+    assert inc_are.diagnostics[0].message.contains("The number of args doesn't match are's argv")
+
+    let empty_are = analyze_src(
+        "demo.are-empty",
+        "(ns demo.are-empty (:require [cljs.test :refer [are]]))\n(are [x] (= x 1))\n",
+    )
+    assert empty_are.diagnostics.len() == 1
+    assert empty_are.diagnostics[0].severity == cljs_ts.span.Severity.Error
+
+    let non_vec_are = analyze_src(
+        "demo.are-nonvec",
+        "(ns demo.are-nonvec (:require [cljs.test :refer [are]]))\n(are (x) (= x 1) 1)\n",
+    )
+    assert non_vec_are.diagnostics.len() == 1
+    assert non_vec_are.diagnostics[0].severity == cljs_ts.span.Severity.Error
+
+    let zero_arity_extra = analyze_src(
+        "demo.are-zero-extra",
+        "(ns demo.are-zero-extra (:require [cljs.test :refer [are]]))\n(are [] true 1)\n",
+    )
+    assert zero_arity_extra.diagnostics.len() == 1
+    assert zero_arity_extra.diagnostics[0].severity == cljs_ts.span.Severity.Error
+
+    let valid_are = analyze_src(
+        "demo.are-ok",
+        "(ns demo.are-ok (:require [cljs.test :refer [are]]))\n(are [] true)\n(are [x y] (= x y) 1 1 2 2)\n",
+    )
+    assert valid_are.diagnostics.len() == 0
+}
+
+test "macro_expand: core.async go respects quote and lexical shadowing and alt! evaluates ports once with lazy default" {
+    let go_src = """
+    (ns demo.async-hygiene
+      (:require [cljs.core.async :refer [go alt!]]))
+    (go ['<!
+         (let [a (<! ch1)
+               <! (fn [x] x)
+               b (<! 5)]
+           [(<! b) (fn [>!] (>! 9)) (try (alts! [ch1]) (catch :default alts! alts!))])])
+    (alt! (next-ch!) ([v] v) :priority true :default (side-effect-default!))
+    """
+    let (p1, e_go) = expand_form(go_src, 1)
+    let s_go = p1.pr_str(e_go)
+    // Quoted '<! stays quoted symbol <! (not cljs.core.async/<!)
+    assert s_go.contains("(quote <!)")
+    assert !s_go.contains("(quote cljs.core.async/<!)")
+    // Unshadowed (<! ch1) and (alts! [ch1]) are rewritten
+    assert s_go.contains("(cljs.core.async/<! ch1)")
+    assert s_go.contains("(cljs.core.async/alts! [ch1])")
+    // Local bindings and shadowed calls are NOT rewritten to cljs.core.async/*
+    assert s_go.contains("<! (fn [x] x)")
+    assert s_go.contains("(<! 5)")
+    assert !s_go.contains("(cljs.core.async/<! 5)")
+    assert s_go.contains("(fn [>!] (>! 9))")
+    assert s_go.contains("(catch :default alts! alts!)")
+
+    // Full analysis of go form produces 0 errors
+    let go_ir = analyze_src("demo.async-hygiene", go_src)
+    assert go_ir.diagnostics.len() == 0
+
+    let (p2, e_alt) = expand_form(go_src, 2)
+    let s_alt = p2.pr_str(e_alt)
+    // (next-ch!) appears exactly once (bound to a gensym before alts!)
+    let first_nc = s_alt.find("(next-ch!)")?
+    let second_nc: Option<u64> = try { .Some(s_alt.find_from("(next-ch!)", first_nc + 1)?) } catch { NotFound => .None }
+    assert second_nc is .None
+    // :priority is forwarded to cljs.core.async/alts!
+    assert s_alt.contains(":priority")
+    // (side-effect-default!) is NOT passed eagerly to alts!, and appears once in fallback branch
+    assert s_alt.contains(":default nil)")
+    let first_def = s_alt.find("(side-effect-default!)")?
+    let second_def: Option<u64> = try { .Some(s_alt.find_from("(side-effect-default!)", first_def + 1)?) } catch { NotFound => .None }
+    assert second_def is .None
+    assert s_alt.contains(":default)")
+
+    // Unknown alt! option records a MacroExpand Error diagnostic
+    let bad_alt = analyze_src(
+        "demo.bad-alt",
+        "(ns demo.bad-alt (:require [cljs.core.async :refer [alt!]]))\n(alt! ch1 :ok :bogus-opt true)\n",
+    )
+    assert bad_alt.diagnostics.len() == 1
+    assert bad_alt.diagnostics[0].severity == cljs_ts.span.Severity.Error
+    assert bad_alt.diagnostics[0].phase == cljs_ts.span.Phase.MacroExpand
+}
+
+test "macro_expand + js_codegen: cljs.pprint, cljs.core.async loops, and unguarded recur safety" {
+    let src = """
+    (ns demo.loops
+      (:refer-clojure :exclude [deftype])
+      (:require-macros
+        [cljs.pprint :refer [print-length-loop deftype getf setf pprint-logical-block formatter]]
+        [cljs.core.async :refer [go go-loop]]
+        [cljs.core.async.impl.ioc-macros :as ioc]))
+
+    (deftype buffer-blob a b)
+
+    (defn ^:export walk-items [xs]
+      (print-length-loop [cur xs acc 0]
+        (if (seq cur)
+          (recur (next cur) (inc acc))
+          acc)))
+
+    (defn ^:export async-sum [n]
+      (go-loop [i 0 acc 0]
+        (if (< i n)
+          (recur (inc i) (+ acc i))
+          acc)))
+
+    (defn ^:export set-pair [arr]
+      (ioc/aset-all! arr 0 "a" 1 "b"))
+    """
+    let js = compile_js("demo.loops", src, [])
+    // cljs.pprint/deftype defines record + make-buffer-blob + buffer-blob?
+    assert js.contains("make_buffer_blob")
+    assert js.contains("buffer_blob_QMARK_")
+    // print-length-loop checks *print-length* and compiles to a real while(true) loop
+    assert js.contains("_STAR_print_length_STAR_")
+    assert js.contains("while (true)")
+    // ioc/aset-all! expands to $RT.invoke($C.aset, ...) calls
+    assert js.contains("$$RT.invoke($$C.aset,")
+
+    // Unguarded recur inside an expression-position IIFE must NOT emit a bare JS `continue;`
+    let bad_recur_js = compile_js(
+        "demo.bad-recur",
+        "(ns demo.bad-recur)\n(defn ^:export f [x] (+ 1 (let [a x] (if a 10 (recur false)))))\n",
+        [],
+    )
+    assert !bad_recur_js.contains("continue;")
+    assert bad_recur_js.contains("Unsupported or non-tail recur")
+}
+
+test "macro_expand + js_codegen: cljs.test assertions, async reify, fixtures, and shadow.test.env" {
+    let src = """
+    (ns demo.sample-test
+      (:require [cljs.test :refer [deftest is are testing async use-fixtures run-tests]]
+                [shadow.test.env :as env]))
+
+    (use-fixtures :once (fn [f] (f)))
+
+    (deftest math-and-exceptions-test
+      (testing "arithmetic and templates"
+        (is (= 4 (+ 2 2)))
+        (are [x y] (= x y)
+          2 (+ 1 1)
+          6 (* 2 3))
+        (is (thrown? js/Error (throw (js/Error. "boom"))))
+        (is (thrown-with-msg? js/Error #"boom" (throw (js/Error. "boom!"))))))
+
+    (deftest sample-async-test
+      (async done
+        (is (= 1 1))
+        (done)))
+
+    (defn ^:export all-data []
+      (env/get-test-data))
+    """
+    let js = compile_js("demo.sample-test", src, ["cljs.test", "shadow.test.env"])
+    assert js.contains("_register_test_fixtures")
+    assert js.contains("_register_test_var")
+    assert js.contains("cljs.test/IAsyncTest")
+    assert js.contains("cljs.core/IFn")
+    assert js.contains("_shadow_test_data")
+    assert js.contains("re_find")
+
+    let rt = cljs_ts.cljs_rt_js.emit_runtime_js()
+    assert rt.contains("_register_test_var")
+    assert rt.contains("_shadow_test_data")
+    assert rt.contains("StringBufferWriter")
+    assert rt.contains("Interval")
+    assert rt.contains("shiftYearMonth(")
+    assert rt.contains("this.setFullYear(ny, nm, nd)")
+    assert rt.contains("this.setUTCFullYear(ny, nm, nd)")
+    assert !rt.contains("setUTCFullYear(this.getUTCFullYear() + iv.years)")
+    assert rt.contains("!f.__reifyProtos")
+    assert rt.contains("_add_method:")
+    assert rt.contains("string_print:")
+    assert rt.contains("IPending:")
+    assert rt.contains("_realized_QMARK_:")
+    assert rt.contains("_STAR_assert_STAR_:")
+    assert rt.contains("getUid:")
+    assert rt.contains("isUnicodeChar:")
+    assert rt.contains("js_mod:")
+    assert rt.contains("nextTick:")
+    assert rt.contains("shuffle:")
+
+    let goog_dot_js = compile_js(
+        "demo.goog-dot",
+        "(ns demo.goog-dot)\n(defn ^:export fmt [x] [(goog.string.format \"%s\" x) (goog.date.UtcDateTime.fromTimestamp 0)])\n",
+        [],
+    )
+    assert goog_dot_js.contains("goog.string.format(")
+    assert goog_dot_js.contains("goog.date.UtcDateTime.fromTimestamp(")
+    assert !goog_dot_js.contains("goog_DOT_")
+
+    let dot_munge_js = compile_js(
+        "demo.dot-munge",
+        """
+        (ns demo.dot-munge)
+        (deftype RingBuf [arr]
+          Object
+          (unbounded-unshift [this x] (.push arr x)))
+        (defn ^:export use-buf [b p f]
+          (.unbounded-unshift b 1)
+          (.catch p f)
+          (.-my-prop b))
+        """,
+        [],
+    )
+    assert dot_munge_js.contains(".prototype.unbounded_unshift =")
+    assert dot_munge_js.contains("[\"unbounded_unshift\"](")
+    assert dot_munge_js.contains("[\"my_prop\"]")
+    assert dot_munge_js.contains("[\"catch\"](")
+}
+
+test "js_interop + inline + export-as: simultaneous :as/:default, dollar sugar, hyphen munging, and export-as" {
+    provide { std.sys.MemFs } {
+        let root = "/proj_interop"
+        std.sys.Fs.make_dir_all("$root/src/demo")?
+        std.sys.Fs.write_atomic("$root/src/demo/lib.cljs", "(ns demo.lib)\n(def k 7)\n")?
+        std.sys.Fs.write_atomic(
+            "$root/src/demo/es6.js",
+            "export let nested = { extra: { bar: 1 } };\nexport default 'd';\nexport function other_foo() { return 2; }\n",
+        )?
+        std.sys.Fs.write_atomic(
+            "$root/src/demo/app.cljs",
+            """
+            (ns demo.app
+              (:require
+                ["./es6.js" :as es6 :default es6-default]
+                ["./es6.js$$default" :as es6-default-sugar]
+                ["./es6.js$$default.sub-prop" :as es6-default-sub]
+                ["./es6.js$$nested.extra" :refer (bar)]
+                ["./es6.js$$nested.extra.bar" :as bar-direct]
+                [clojure.test :as t]
+                [shadow.resource :as rc]))
+
+            (def ^:export inlined (rc/inline "./lib.cljs"))
+
+            (defn ^:export call-all []
+              [(es6/other-foo) es6/nested.extra.bar es6-default es6-default-sugar bar bar-direct])
+
+            (defn ^{:export-as "testFile"} test-file [p] p)
+
+            (def ^:export default "hello world")
+            """,
+        )?
+
+        let cp = cljs_ts.classpath.Classpath.from_entries(root, ["src"])
+        let units = cljs_ts.ns_graph.load_reachable_graph(cp, ["demo.app"], ["cljs", "cljs-release"])?
+        assert units.len() == 1
+        assert units[0].decl.aliases.get_view("t") == .Some("cljs.test")
+
+        let reqs: Vec<(str, str)> = []
+        for nr in units[0].decl.npm_requires {
+            let (base_pkg, _) = cljs_ts.local_js.split_npm_spec(nr.pkg)
+            reqs.push((units[0].disk_dir.clone(), base_pkg))
+        }
+        let js_plan = cljs_ts.local_js.plan_local_js_modules(reqs, root, "$root/out")
+        assert js_plan.emitted_files.len() == 1
+
+        let u0 = units.pop()?
+        let ir = cljs_ts.analyzer.analyze_unit(move u0)
+        let js = cljs_ts.js_codegen.emit_module_js_with_local_map(
+            ir,
+            Set.new(),
+            js_plan.resolved_specs,
+            "demo.app.js",
+            false,
+        ).js
+
+        // Distinct :as (__npm_0) and :default (__npm_0_def = $RT.npmDefault(__npm_0))
+        assert js.contains("const __npm_0 = require(\"./__local_js_")
+        assert js.contains("const __npm_0_def = $$RT.npmDefault(__npm_0);")
+        // $default, $default.sub-prop, and $nested.extra / $nested.extra.bar sugar
+        assert js.contains("const __npm_1 = $$RT.npmDefault(require(\"./__local_js_")
+        assert js.contains(")).sub_prop;")
+        assert js.contains(".nested.extra;")
+        assert js.contains(".nested.extra.bar;")
+        // Hyphenated JS call munged to snake_case without subtraction
+        assert js.contains("__npm_0.other_foo()")
+        assert !js.contains("__npm_0.other-foo")
+        assert js.contains("__npm_0.nested.extra.bar")
+        // shadow.resource/inline inlined the UTF-8 contents of ./lib.cljs
+        assert js.contains("(ns demo.lib)")
+        // ^{:export-as "testFile"} and ^:export default export exact JS property names
+        assert js.contains("Object.defineProperty(module.exports, \"testFile\"")
+        assert js.contains("Object.defineProperty(module.exports, \"default\"")
+        assert !js.contains("Object.defineProperty(module.exports, \"default$$\"")
     }
 }

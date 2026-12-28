@@ -64,7 +64,7 @@ pub enum ExprKind {
     JsArray { items: Vec<u32> }
     JsObject { entries: Vec<JsObjEntry> }
     Quote { form_id: u32 }
-    Def { name: str, init: u32, is_export: bool, is_fn: bool, doc: str }
+    Def { name: str, init: u32, is_export: bool, export_name: str, is_fn: bool, doc: str }
     Do { exprs: Vec<u32> }
     If { test_e: u32, then_e: u32, else_e: u32 }
     Let { bindings: Vec<LetBinding>, body: u32 }
@@ -114,6 +114,7 @@ pub fn ExprPool.add(mut ep: ExprPool, move kind: ExprKind, span: cljs_ts.span.Sp
 pub struct DefIr {
     name: str
     is_export: bool
+    export_name: str = ""
     is_private: bool
     is_fn: bool
     doc: str
@@ -143,6 +144,7 @@ pub struct SchemaDefIr {
 pub struct NsIr {
     ns: str
     rel_path: str
+    disk_dir: str = ""
     source_path: str = ""
     source_text: str = ""
     source_hash: u64

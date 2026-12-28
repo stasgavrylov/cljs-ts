@@ -211,8 +211,8 @@ priv fn emit_var_ref(mut out: std.bytes.Bytes, ns: str, name: str, cur_ns: str) 
     }
 }
 
-/// Emits `expr_id` in statement/return position: ends with `return <val>;` (or `continue;` for recur).
-priv fn emit_return(mut e: EmitCtx, expr_id: u32, loop_vars: Vec<str>) {
+/// Emits `expr_id` in statement/return position: ends with `return <val>;` (or `continue;` for recur when `in_while_loop`).
+priv fn emit_return(mut e: EmitCtx, expr_id: u32, loop_vars: Vec<str>, in_while_loop: bool) {
     if expr_id == cljs_ts.ir.NO_EXPR {
         e.out.push_str("return null;\n")
         return
@@ -233,15 +233,15 @@ priv fn emit_return(mut e: EmitCtx, expr_id: u32, loop_vars: Vec<str>) {
             for i in 0..(xs.len() - 1) {
                 emit_stmt(mut e, xs[i])
             }
-            emit_return(mut e, xs[xs.len() - 1], loop_vars)
+            emit_return(mut e, xs[xs.len() - 1], loop_vars, in_while_loop)
         }
         .If { test_e, then_e, else_e } => {
             e.out.push_str("if ($$RT.truth(")
             emit_expr(mut e, test_e)
             e.out.push_str(")) {\n")
-            emit_return(mut e, then_e, loop_vars)
+            emit_return(mut e, then_e, loop_vars, in_while_loop)
             e.out.push_str("} else {\n")
-            emit_return(mut e, else_e, loop_vars)
+            emit_return(mut e, else_e, loop_vars, in_while_loop)
             e.out.push_str("}\n")
         }
         .Let { bindings, body } => {
@@ -255,7 +255,7 @@ priv fn emit_return(mut e: EmitCtx, expr_id: u32, loop_vars: Vec<str>) {
                 emit_expr(mut e, bs[i].init)
                 e.out.push_str(";\n")
             }
-            emit_return(mut e, body, loop_vars)
+            emit_return(mut e, body, loop_vars, in_while_loop)
             e.out.push_str("}\n")
         }
         .Letfn { fns, body } => {
@@ -272,7 +272,7 @@ priv fn emit_return(mut e: EmitCtx, expr_id: u32, loop_vars: Vec<str>) {
                 emit_expr(mut e, fs[i].init)
                 e.out.push_str(";\n")
             }
-            emit_return(mut e, body, loop_vars)
+            emit_return(mut e, body, loop_vars, in_while_loop)
             e.out.push_str("}\n")
         }
         .Loop { bindings, body } => {
@@ -289,7 +289,7 @@ priv fn emit_return(mut e: EmitCtx, expr_id: u32, loop_vars: Vec<str>) {
                 e.out.push_str(";\n")
             }
             e.out.push_str("while (true) {\n")
-            emit_return(mut e, body, lvars)
+            emit_return(mut e, body, lvars, true)
             e.out.push_str("}\n}\n")
         }
         .Recur { args } => {
@@ -303,6 +303,10 @@ priv fn emit_return(mut e: EmitCtx, expr_id: u32, loop_vars: Vec<str>) {
                 e.out.push_str(" = ")
                 emit_expr(mut e, a[i])
                 e.out.push_str(";\n")
+            }
+            if !in_while_loop {
+                e.out.push_str("throw new Error(\"Unsupported or non-tail recur outside loop\");\n")
+                return
             }
             let n = if tmps.len() < loop_vars.len() { tmps.len() } else { loop_vars.len() }
             for i in 0..n {
@@ -338,12 +342,12 @@ priv fn emit_return(mut e: EmitCtx, expr_id: u32, loop_vars: Vec<str>) {
                     e.out.push_byte(')')
                 }
                 e.out.push_str(") {\n")
-                emit_return(mut e, cs[i].body, loop_vars)
+                emit_return(mut e, cs[i].body, loop_vars, in_while_loop)
                 e.out.push_str("} ")
             }
             if cs.len() > 0 { e.out.push_str("else {\n") }
             if default_e != cljs_ts.ir.NO_EXPR {
-                emit_return(mut e, default_e, loop_vars)
+                emit_return(mut e, default_e, loop_vars, in_while_loop)
             } else {
                 e.out.push_str("throw new Error('No matching clause: ' + $$C.pr_str(")
                 e.out.push_str(cv)
@@ -354,13 +358,13 @@ priv fn emit_return(mut e: EmitCtx, expr_id: u32, loop_vars: Vec<str>) {
         .Try { body, catch_var, catch_body, finally_body } => {
             let cv = catch_var.clone()
             e.out.push_str("try {\n")
-            emit_return(mut e, body, loop_vars)
+            emit_return(mut e, body, loop_vars, in_while_loop)
             e.out.push_str("}")
             if !cv.is_empty() {
                 e.out.push_str(" catch (")
                 e.out.push_str(cljs_ts.munge.munge_ident(cv))
                 e.out.push_str(") {\n")
-                emit_return(mut e, catch_body, loop_vars)
+                emit_return(mut e, catch_body, loop_vars, in_while_loop)
                 e.out.push_str("}")
             }
             if finally_body != cljs_ts.ir.NO_EXPR {
@@ -389,7 +393,7 @@ priv fn emit_return(mut e: EmitCtx, expr_id: u32, loop_vars: Vec<str>) {
                 e.out.push_str(";\n")
             }
             e.out.push_str("try {\n")
-            emit_return(mut e, body, loop_vars)
+            emit_return(mut e, body, loop_vars, in_while_loop)
             e.out.push_str("} finally {\n")
             for i in 0..ps.len() {
                 emit_var_ref(mut e.out, ps[i].var_ns, ps[i].var_name, e.ns)
@@ -423,7 +427,7 @@ priv fn emit_stmt(mut e: EmitCtx, expr_id: u32) {
             let xs = exprs.clone()
             for i in 0..xs.len() { emit_stmt(mut e, xs[i]) }
         }
-        .Def { name, init, is_export, .. } => {
+        .Def { name, init, is_export, export_name, .. } => {
             let mname = cljs_ts.munge.munge_ident(name)
             if init != cljs_ts.ir.NO_EXPR {
                 e.out.push_str("$$self.")
@@ -439,8 +443,9 @@ priv fn emit_stmt(mut e: EmitCtx, expr_id: u32) {
                 e.out.push_str(" = null;\n")
             }
             if is_export {
+                let exp_prop = if !export_name.is_empty() { export_name.clone() } else { mname.clone() }
                 e.out.push_str("Object.defineProperty(module.exports, ")
-                push_js_str(mut e.out, mname)
+                push_js_str(mut e.out, exp_prop)
                 e.out.push_str(", { enumerable: true, configurable: true, get: function() { return $$self.")
                 e.out.push_str(mname)
                 e.out.push_str("; } });\n")
@@ -508,16 +513,29 @@ priv fn emit_proto_methods_obj(mut e: EmitCtx, methods: Vec<cljs_ts.ir.ProtoMeth
     e.out.push_str("{ ")
     for i in 0..methods.len() {
         if i > 0 { e.out.push_str(", ") }
-        let mm = cljs_ts.munge.munge_ident(methods[i].method_name)
+        let mm = if methods[i].proto_ns.is_empty() && methods[i].proto_name == "Object" {
+            cljs_ts.local_js.munge_js_prop_path(methods[i].method_name)
+        } else {
+            cljs_ts.munge.munge_ident(methods[i].method_name)
+        }
         e.out.push_str(mm)
         e.out.push_str(": function(")
         let ps = methods[i].params.clone()
+        let m_lvars: Vec<str> = []
         for pi in 0..ps.len() {
             if pi > 0 { e.out.push_str(", ") }
-            e.out.push_str(cljs_ts.munge.munge_ident(ps[pi]))
+            let mp = cljs_ts.munge.munge_ident(ps[pi])
+            m_lvars.push(mp.clone())
+            e.out.push_str(mp)
         }
         e.out.push_str(") {\n")
-        emit_return(mut e, methods[i].body, [])
+        if cljs_ts.analyzer.expr_has_recur(e.exprs, methods[i].body) {
+            e.out.push_str("while (true) {\n")
+            emit_return(mut e, methods[i].body, m_lvars, true)
+            e.out.push_str("}\n")
+        } else {
+            emit_return(mut e, methods[i].body, [], false)
+        }
         e.out.push_str("}")
     }
     e.out.push_str(" }")
@@ -622,7 +640,7 @@ priv fn emit_deftype(
         if pkey == "Object" {
             for mi in 0..imp.methods.len() {
                 let m = imp.methods[mi]
-                let mm = cljs_ts.munge.munge_ident(m.method_name)
+                let mm = cljs_ts.local_js.munge_js_prop_path(m.method_name)
                 e.out.push_str("$$self.")
                 e.out.push_str(mname)
                 e.out.push_str(".prototype.")
@@ -633,8 +651,12 @@ priv fn emit_deftype(
                     e.out.push_str(cljs_ts.munge.munge_ident(m.params[pi]))
                 }
                 e.out.push_str(") {\n")
+                let m_lvars: Vec<str> = []
+                for pi in 0..m.params.len() {
+                    m_lvars.push(cljs_ts.munge.munge_ident(m.params[pi]))
+                }
                 if m.params.len() > 0 {
-                    e.out.push_str("const ")
+                    e.out.push_str("let ")
                     e.out.push_str(cljs_ts.munge.munge_ident(m.params[0]))
                     e.out.push_str(" = this;\n")
                 }
@@ -645,7 +667,13 @@ priv fn emit_deftype(
                 for fi in 0..fields.len() {
                     let _ = e.deftype_fields.insert(fields[fi].clone())
                 }
-                emit_return(mut e, m.body, [])
+                if cljs_ts.analyzer.expr_has_recur(e.exprs, m.body) {
+                    e.out.push_str("while (true) {\n")
+                    emit_return(mut e, m.body, m_lvars, true)
+                    e.out.push_str("}\n")
+                } else {
+                    emit_return(mut e, m.body, [], false)
+                }
                 e.deftype_self = prev_self
                 e.deftype_fields = prev_fields
                 e.out.push_str("};\n")
@@ -662,9 +690,12 @@ priv fn emit_deftype(
                 let mm = cljs_ts.munge.munge_ident(m.method_name)
                 e.out.push_str(mm)
                 e.out.push_str(": function(")
+                let m_lvars: Vec<str> = []
                 for pi in 0..m.params.len() {
                     if pi > 0 { e.out.push_str(", ") }
-                    e.out.push_str(cljs_ts.munge.munge_ident(m.params[pi]))
+                    let mp = cljs_ts.munge.munge_ident(m.params[pi])
+                    m_lvars.push(mp.clone())
+                    e.out.push_str(mp)
                 }
                 e.out.push_str(") {\n")
                 let prev_self = e.deftype_self.clone()
@@ -674,7 +705,13 @@ priv fn emit_deftype(
                 for fi in 0..fields.len() {
                     let _ = e.deftype_fields.insert(fields[fi].clone())
                 }
-                emit_return(mut e, m.body, [])
+                if cljs_ts.analyzer.expr_has_recur(e.exprs, m.body) {
+                    e.out.push_str("while (true) {\n")
+                    emit_return(mut e, m.body, m_lvars, true)
+                    e.out.push_str("}\n")
+                } else {
+                    emit_return(mut e, m.body, [], false)
+                }
                 e.deftype_self = prev_self
                 e.deftype_fields = prev_fields
                 e.out.push_str("}")
@@ -712,10 +749,10 @@ priv fn emit_arity_body(mut e: EmitCtx, ar: cljs_ts.ir.FnArity) {
     }
     if ar.has_recur {
         e.out.push_str("while (true) {\n")
-        emit_return(mut e, ar.body, lvars)
+        emit_return(mut e, ar.body, lvars, true)
         e.out.push_str("}\n")
     } else {
-        emit_return(mut e, ar.body, lvars)
+        emit_return(mut e, ar.body, lvars, false)
     }
 }
 
@@ -882,7 +919,7 @@ priv fn emit_expr(mut e: EmitCtx, expr_id: u32) {
             e.out.push_str(pkg_var)
             if !prop.is_empty() {
                 e.out.push_byte('.')
-                e.out.push_str(prop)
+                e.out.push_str(cljs_ts.local_js.munge_js_prop_path(prop))
             }
         }
         .Vector { items } => {
@@ -979,7 +1016,7 @@ priv fn emit_expr(mut e: EmitCtx, expr_id: u32) {
         }
         .MethodCall { target, method, args } => {
             let a = args.clone()
-            let m = method.clone()
+            let m = cljs_ts.local_js.munge_js_prop_path(method)
             e.out.push_byte('(')
             emit_expr(mut e, target)
             e.out.push_str(")[")
@@ -992,7 +1029,7 @@ priv fn emit_expr(mut e: EmitCtx, expr_id: u32) {
             e.out.push_byte(')')
         }
         .PropGet { target, prop } => {
-            let p = prop.clone()
+            let p = cljs_ts.local_js.munge_js_prop_path(prop)
             e.out.push_byte('(')
             emit_expr(mut e, target)
             e.out.push_str(")[")
@@ -1033,7 +1070,7 @@ priv fn emit_expr(mut e: EmitCtx, expr_id: u32) {
         .Do { .. } | .Let { .. } | .Letfn { .. } | .Loop { .. } | .Try { .. } |
         .Case { .. } | .Throw { .. } | .Binding { .. } => {
             e.out.push_str("(() => {\n")
-            emit_return(mut e, expr_id, [])
+            emit_return(mut e, expr_id, [], false)
             e.out.push_str("})()")
         }
         .Def { .. } | .DefMulti { .. } | .DefMethod { .. } | .DefProtocol { .. } |
@@ -1043,7 +1080,7 @@ priv fn emit_expr(mut e: EmitCtx, expr_id: u32) {
             e.out.push_str("return null;\n})()")
         }
         .Recur { .. } => {
-            e.out.push_str("null")
+            e.out.push_str("(() => { throw new Error(\"Unsupported or non-tail recur outside loop\"); })()")
         }
     }
 }
@@ -1053,10 +1090,34 @@ pub struct JsEmitOutput {
     source_map: Option<str>
 }
 
+priv fn push_mapped_req_str(
+    mut out: std.bytes.Bytes,
+    local_js_specs: Map<str, str>,
+    lookup_key: str,
+    base_pkg: str,
+) {
+    if local_js_specs.get_view(lookup_key) is .Some(mapped) {
+        push_js_str(mut out, mapped)
+    } else {
+        push_js_str(mut out, base_pkg)
+    }
+}
+
 /// Emits a CommonJS JavaScript module for `ir`, optionally with a Source Map v3 (`.js.map`).
 pub fn emit_module_js(
     ir: cljs_ts.ir.NsIr,
     available_ns: Set<str>,
+    js_filename: str,
+    emit_source_map: bool,
+) -> JsEmitOutput {
+    emit_module_js_with_local_map(ir, available_ns, Map.new(), js_filename, emit_source_map)
+}
+
+/// Emits a CommonJS JavaScript module for `ir` using `local_js_specs` for relative JS requires.
+pub fn emit_module_js_with_local_map(
+    ir: cljs_ts.ir.NsIr,
+    available_ns: Set<str>,
+    local_js_specs: Map<str, str>,
     js_filename: str,
     emit_source_map: bool,
 ) -> JsEmitOutput {
@@ -1095,19 +1156,32 @@ pub fn emit_module_js(
         }
     }
 
-    // Emit npm requires
+    // Emit npm / local JS requires (with shadow-cljs $property.path sugar and distinct :as / :default bindings)
     for i in 0..ir.decl.npm_requires.len() {
         let nr = ir.decl.npm_requires[i]
+        let (base_pkg, subpath) = cljs_ts.local_js.split_npm_spec(nr.pkg)
+        let lookup_key = "${ir.disk_dir}\n${base_pkg}"
+        let uses_default = subpath == "default" || subpath.starts_with("default.")
         e.out.push_str("const __npm_")
         e.out.push_u64(i)
         e.out.push_str(" = ")
-        if !nr.default_alias.is_empty() && nr.alias.is_empty() && nr.refers.len() == 0 {
-            e.out.push_str("$$RT.npmDefault(require(")
-            push_js_str(mut e.out, nr.pkg)
-            e.out.push_str("));\n")
-        } else {
-            e.out.push_str("require(")
-            push_js_str(mut e.out, nr.pkg)
+        e.out.push_str(if uses_default { "$$RT.npmDefault(require(" } else { "require(" })
+        push_mapped_req_str(mut e.out, local_js_specs, lookup_key, base_pkg)
+        e.out.push_str(if uses_default { "))" } else { ")" })
+        if subpath.starts_with("default.") {
+            let tail_v: view str = subpath[8..subpath.len()]
+            e.out.push_byte('.')
+            e.out.push_str(cljs_ts.local_js.munge_js_prop_path(tail_v.to_owned()))
+        } else if !subpath.is_empty() && subpath != "default" {
+            e.out.push_byte('.')
+            e.out.push_str(cljs_ts.local_js.munge_js_prop_path(subpath))
+        }
+        e.out.push_str(";\n")
+        if !nr.default_alias.is_empty() {
+            e.out.push_str("const __npm_")
+            e.out.push_u64(i)
+            e.out.push_str("_def = $$RT.npmDefault(__npm_")
+            e.out.push_u64(i)
             e.out.push_str(");\n")
         }
     }
