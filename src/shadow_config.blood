@@ -23,6 +23,9 @@ pub struct BuildPlan {
     main_fn: Option<(str, str)>
     exports: Vec<ExportSpec>
     exports_var: Option<(str, str)>
+    has_reader_features: bool = false
+    reader_features: Vec<str> = []
+    closure_defines: Map<str, cljs_ts.project_config.DefineVal> = Map.new()
 }
 
 priv fn unwrap_cfg_form(pool: cljs_ts.edn.FormPool, id: u32) -> u32 {
@@ -268,9 +271,84 @@ priv fn collect_sub_module_map(
     }
 }
 
+priv fn collect_reader_features(pool: cljs_ts.edn.FormPool, map_id: u32) -> Option<Vec<str>> {
+    let .Some(co_id) = cfg_map_get_kw(pool, map_id, "compiler-options") else { return .None }
+    let .Some(rf_id) = cfg_map_get_kw(pool, co_id, "reader-features") else { return .None }
+    let uid = unwrap_cfg_form(pool, rf_id)
+    let idx = uid.to_u64()
+    if idx >= pool.nodes.len() { return .None }
+    let items: Vec<u32> = match pool.nodes[idx].kind {
+        .Vector { items } | .List { items } | .Set { items } => items.clone()
+        _ => return .None
+    }
+    let out: Vec<str> = []
+    for i in 0..items.len() {
+        if cfg_key_name(pool, items[i]) is .Some(raw_f) {
+            let f = if raw_f.starts_with(":") {
+                let v: view str = raw_f[1..raw_f.len()]
+                v.to_owned()
+            } else {
+                raw_f
+            }
+            if !f.is_empty() && f != "cljs" {
+                push_unique_item(mut out, f)
+            }
+        }
+    }
+    .Some(move out)
+}
+
+priv fn collect_defines_from_map(
+    pool: cljs_ts.edn.FormPool,
+    defines_map_id: u32,
+    mut out: Map<str, cljs_ts.project_config.DefineVal>,
+) {
+    let uid = unwrap_cfg_form(pool, defines_map_id)
+    let idx = uid.to_u64()
+    if idx >= pool.nodes.len() { return }
+    let entries: Vec<u32> = match pool.nodes[idx].kind {
+        .Map { entries } => entries.clone()
+        _ => return
+    }
+    let i: u64 = 0
+    while i + 1 < entries.len() {
+        let kid = unwrap_cfg_form(pool, entries[i])
+        let vid = unwrap_cfg_form(pool, entries[i + 1])
+        if cfg_key_name(pool, kid) is .Some(k) {
+            if cljs_ts.project_config.parse_define_val_form(pool, vid) is .Some(dv) {
+                out.insert(cljs_ts.project_config.canonicalize_define_key(k), move dv)
+            }
+        }
+        i += 2
+    }
+}
+
+priv fn collect_layer_defines(
+    pool: cljs_ts.edn.FormPool,
+    layer_map_id: u32,
+    mut out: Map<str, cljs_ts.project_config.DefineVal>,
+) {
+    if cfg_map_get_kw(pool, layer_map_id, "compiler-options") is .Some(co_id) {
+        if cfg_map_get_kw(pool, co_id, "closure-defines") is .Some(cd_id) {
+            collect_defines_from_map(pool, cd_id, mut out)
+        }
+    }
+    if cfg_map_get_kw(pool, layer_map_id, "closure-defines") is .Some(cd_id) {
+        collect_defines_from_map(pool, cd_id, mut out)
+    }
+}
+
 /// Parses `shadow-cljs.edn` and resolves the build configuration plan for `requested_build`
 /// (or defaults to `:app` / sole build when `requested_build` is empty).
 pub fn resolve_build_plan(shadow_edn_text: str, requested_build: str) -> BuildPlan fails { ConfigError } {
+    resolve_build_plan_for_mode(shadow_edn_text, requested_build, "release")?
+}
+
+pub fn resolve_build_plan_for_mode(
+    shadow_edn_text: str,
+    requested_build: str,
+    mode: str,
+) -> BuildPlan fails { ConfigError } {
     let pool = cljs_ts.edn.FormPool.new()
     let forms = cljs_ts.reader.read_all(shadow_edn_text, 0, ["clj"], mut pool) catch {
         cljs_ts.reader.ReadError { message, .. } => {
@@ -482,6 +560,22 @@ pub fn resolve_build_plan(shadow_edn_text: str, requested_build: str) -> BuildPl
         }
     }
 
+    let base_rf_opt = collect_reader_features(pool, bmap)
+    let has_reader_features = base_rf_opt.is_some()
+    let reader_features = move base_rf_opt ?? []
+    let closure_defines: Map<str, cljs_ts.project_config.DefineVal> = Map.new()
+    collect_layer_defines(pool, root_id, mut closure_defines)
+    collect_layer_defines(pool, bmap, mut closure_defines)
+
+    let overlay_key = if mode == "dev" { "dev" } else { "release" }
+    if cfg_map_get_kw(pool, bmap, overlay_key) is .Some(ov_id) {
+        if collect_reader_features(pool, ov_id) is .Some(ov_rf) {
+            has_reader_features = true
+            reader_features = move ov_rf
+        }
+        collect_layer_defines(pool, ov_id, mut closure_defines)
+    }
+
     BuildPlan {
         build_id: sel_id
         target
@@ -495,13 +589,16 @@ pub fn resolve_build_plan(shadow_edn_text: str, requested_build: str) -> BuildPl
         main_fn
         exports
         exports_var
+        has_reader_features
+        reader_features
+        closure_defines
     }
 }
 
 @derive(Copy)
 priv struct CharRange {
-    lo: u8
-    hi: u8
+    lo: u32
+    hi: u32
 }
 
 priv enum ReNode {
@@ -509,8 +606,9 @@ priv enum ReNode {
     AnchorStart
     AnchorEnd
     AnyChar
-    Lit { ch: u8 }
+    Lit { ch: u32 }
     Class { negated: bool, ranges: Vec<CharRange> }
+    Group { group_idx: u8, inner: u32 }
     Seq { parts: Vec<u32> }
     Alt { left: u32, right: u32 }
     Repeat { inner: u32, min_rep: u32, max_rep: u32 }
@@ -520,6 +618,8 @@ priv struct ReParser {
     pat: str
     pos: u64
     nodes: Vec<ReNode>
+    next_group: u8 = 0u8
+    unsupported: bool = false
 }
 
 priv fn ReParser.add(mut p: ReParser, move node: ReNode) -> u32 {
@@ -551,51 +651,65 @@ priv fn ReParser.advance(mut p: ReParser) -> u8 {
     c
 }
 
-priv fn push_escape_ranges(esc: u8, mut ranges: Vec<CharRange>) -> Option<bool> {
-    match esc {
-        'd' => {
-            ranges.push(CharRange { lo: '0', hi: '9' })
-            .Some(false)
-        }
-        'D' => {
-            ranges.push(CharRange { lo: '0', hi: '9' })
-            .Some(true)
-        }
-        'w' => {
-            ranges.push(CharRange { lo: 'a', hi: 'z' })
-            ranges.push(CharRange { lo: 'A', hi: 'Z' })
-            ranges.push(CharRange { lo: '0', hi: '9' })
-            ranges.push(CharRange { lo: '_', hi: '_' })
-            .Some(false)
-        }
-        'W' => {
-            ranges.push(CharRange { lo: 'a', hi: 'z' })
-            ranges.push(CharRange { lo: 'A', hi: 'Z' })
-            ranges.push(CharRange { lo: '0', hi: '9' })
-            ranges.push(CharRange { lo: '_', hi: '_' })
-            .Some(true)
-        }
-        's' => {
-            ranges.push(CharRange { lo: ' ', hi: ' ' })
-            ranges.push(CharRange { lo: '\t', hi: '\r' })
-            .Some(false)
-        }
-        'S' => {
-            ranges.push(CharRange { lo: ' ', hi: ' ' })
-            ranges.push(CharRange { lo: '\t', hi: '\r' })
-            .Some(true)
-        }
-        _ => .None
+priv fn ReParser.advance_scalar(mut p: ReParser) -> u32 {
+    if p.pos >= p.pat.len() { return 0u32 }
+    if !p.pat.is_char_boundary(p.pos) {
+        p.pos += 1
+        return 0u32
     }
+    let dec = std.text.decode_char(p.pat, p.pos)
+    p.pos += dec.len
+    dec.c
 }
 
-priv fn decode_escaped_literal(esc: u8) -> u8 {
-    match esc {
-        'n' => '\n'
-        'r' => '\r'
-        't' => '\t'
-        _ => esc
+priv fn push_escape_ranges(esc: u32, mut ranges: Vec<CharRange>) -> Option<bool> {
+    if esc == 'd' {
+        ranges.push(CharRange { lo: '0', hi: '9' })
+        return .Some(false)
     }
+    if esc == 'D' {
+        ranges.push(CharRange { lo: '0', hi: '9' })
+        return .Some(true)
+    }
+    if esc == 'w' {
+        ranges.push(CharRange { lo: 'a', hi: 'z' })
+        ranges.push(CharRange { lo: 'A', hi: 'Z' })
+        ranges.push(CharRange { lo: '0', hi: '9' })
+        ranges.push(CharRange { lo: '_', hi: '_' })
+        return .Some(false)
+    }
+    if esc == 'W' {
+        ranges.push(CharRange { lo: 'a', hi: 'z' })
+        ranges.push(CharRange { lo: 'A', hi: 'Z' })
+        ranges.push(CharRange { lo: '0', hi: '9' })
+        ranges.push(CharRange { lo: '_', hi: '_' })
+        return .Some(true)
+    }
+    if esc == 's' {
+        ranges.push(CharRange { lo: ' ', hi: ' ' })
+        ranges.push(CharRange { lo: '\t', hi: '\r' })
+        return .Some(false)
+    }
+    if esc == 'S' {
+        ranges.push(CharRange { lo: ' ', hi: ' ' })
+        ranges.push(CharRange { lo: '\t', hi: '\r' })
+        return .Some(true)
+    }
+    .None
+}
+
+priv fn is_unsupported_letter_escape(esc: u32) -> bool {
+    let is_alpha = (esc >= 'a' && esc <= 'z') || (esc >= 'A' && esc <= 'Z')
+    if !is_alpha { return false }
+    !(esc == 'n' || esc == 'r' || esc == 't' ||
+      esc == 'd' || esc == 'D' || esc == 'w' || esc == 'W' || esc == 's' || esc == 'S')
+}
+
+priv fn decode_escaped_literal(esc: u32) -> u32 {
+    if esc == 'n' { return '\n' }
+    if esc == 'r' { return '\r' }
+    if esc == 't' { return '\t' }
+    esc
 }
 
 priv fn parse_re_class(mut p: ReParser) -> u32 {
@@ -607,36 +721,55 @@ priv fn parse_re_class(mut p: ReParser) -> u32 {
     }
     let ranges: Vec<CharRange> = []
     let first = true
+    let closed = false
     while !p.eof() {
         let c = p.peek()
         if c == ']' && !first {
             let _ = p.advance()
+            closed = true
             break
         }
         first = false
         if c == '\\' {
             let _ = p.advance()
             if p.eof() {
+                p.unsupported = true
                 ranges.push(CharRange { lo: '\\', hi: '\\' })
                 break
             }
-            let esc = p.advance()
+            let esc = p.advance_scalar()
+            if is_unsupported_letter_escape(esc) {
+                p.unsupported = true
+                continue
+            }
             let sub_ranges: Vec<CharRange> = []
-            if push_escape_ranges(esc, mut sub_ranges) is .Some(false) {
+            let esc_res = push_escape_ranges(esc, mut sub_ranges)
+            if esc_res is .Some(false) {
                 for i in 0..sub_ranges.len() {
                     ranges.push(sub_ranges[i])
                 }
+                continue
+            }
+            if esc_res is .Some(true) {
+                p.unsupported = true
                 continue
             }
             let lit = decode_escaped_literal(esc)
             if !p.eof() && p.peek() == '-' && p.peek_at(1) != ']' {
                 let _ = p.advance()
                 if !p.eof() {
-                    let hi = if p.peek() == '\\' {
+                    let hi: u32 = if p.peek() == '\\' {
                         let _ = p.advance()
-                        if p.eof() { '\\' } else { decode_escaped_literal(p.advance()) }
+                        if p.eof() {
+                            p.unsupported = true
+                            '\\'
+                        } else {
+                            let he = p.advance_scalar()
+                            if is_unsupported_letter_escape(he) { p.unsupported = true }
+                            decode_escaped_literal(he)
+                        }
                     } else {
-                        p.advance()
+                        p.advance_scalar()
                     }
                     ranges.push(CharRange { lo: lit, hi })
                 } else {
@@ -647,15 +780,22 @@ priv fn parse_re_class(mut p: ReParser) -> u32 {
                 ranges.push(CharRange { lo: lit, hi: lit })
             }
         } else {
-            let lo = p.advance()
+            let lo = p.advance_scalar()
             if !p.eof() && p.peek() == '-' && p.peek_at(1) != ']' {
                 let _ = p.advance()
                 if !p.eof() {
-                    let hi = if p.peek() == '\\' {
+                    let hi: u32 = if p.peek() == '\\' {
                         let _ = p.advance()
-                        if p.eof() { '\\' } else { decode_escaped_literal(p.advance()) }
+                        if p.eof() {
+                            p.unsupported = true
+                            '\\'
+                        } else {
+                            let he = p.advance_scalar()
+                            if is_unsupported_letter_escape(he) { p.unsupported = true }
+                            decode_escaped_literal(he)
+                        }
                     } else {
-                        p.advance()
+                        p.advance_scalar()
                     }
                     ranges.push(CharRange { lo, hi })
                 } else {
@@ -666,6 +806,9 @@ priv fn parse_re_class(mut p: ReParser) -> u32 {
                 ranges.push(CharRange { lo, hi: lo })
             }
         }
+    }
+    if !closed {
+        p.unsupported = true
     }
     p.add(ReNode.Class { negated, ranges })
 }
@@ -687,18 +830,40 @@ priv fn parse_re_atom(mut p: ReParser) -> u32 {
         let _ = p.advance()
         return p.add(ReNode.AnyChar)
     }
+    if c == '{' {
+        p.unsupported = true
+        let _ = p.advance()
+        return p.add(ReNode.Empty)
+    }
     if c == '(' {
         let _ = p.advance()
-        // Support non-capturing (?:...) groups
-        if !p.eof() && p.peek() == '?' && p.peek_at(1) == ':' {
-            let _ = p.advance()
-            let _ = p.advance()
+        // Support non-capturing (?:...) groups and numbered capturing (...) groups
+        let is_non_cap = false
+        if !p.eof() && p.peek() == '?' {
+            if p.peek_at(1) == ':' {
+                let _ = p.advance()
+                let _ = p.advance()
+                is_non_cap = true
+            } else {
+                p.unsupported = true
+            }
+        }
+        let gid: u8 = if is_non_cap {
+            0u8
+        } else if p.next_group >= 32u8 {
+            p.unsupported = true
+            0u8
+        } else {
+            p.next_group += 1u8
+            p.next_group
         }
         let inner = parse_re_alt(mut p)
         if !p.eof() && p.peek() == ')' {
             let _ = p.advance()
+        } else {
+            p.unsupported = true
         }
-        return inner
+        return if is_non_cap { inner } else { p.add(ReNode.Group { group_idx: gid, inner }) }
     }
     if c == '[' {
         return parse_re_class(mut p)
@@ -706,17 +871,26 @@ priv fn parse_re_atom(mut p: ReParser) -> u32 {
     if c == '\\' {
         let _ = p.advance()
         if p.eof() {
+            p.unsupported = true
             return p.add(ReNode.Lit { ch: '\\' })
         }
-        let esc = p.advance()
+        let esc = p.advance_scalar()
+        if (esc >= '0' && esc <= '9') || is_unsupported_letter_escape(esc) {
+            p.unsupported = true
+        }
         let ranges: Vec<CharRange> = []
         if push_escape_ranges(esc, mut ranges) is .Some(negated) {
             return p.add(ReNode.Class { negated, ranges })
         }
         return p.add(ReNode.Lit { ch: decode_escaped_literal(esc) })
     }
-    let _ = p.advance()
-    p.add(ReNode.Lit { ch: c })
+    if c == '*' || c == '+' || c == '?' {
+        p.unsupported = true
+        let _ = p.advance()
+        return p.add(ReNode.Empty)
+    }
+    let ch = p.advance_scalar()
+    p.add(ReNode.Lit { ch })
 }
 
 priv fn parse_re_quantified(mut p: ReParser) -> u32 {
@@ -725,16 +899,29 @@ priv fn parse_re_quantified(mut p: ReParser) -> u32 {
         let q = p.peek()
         if q == '*' {
             let _ = p.advance()
-            if !p.eof() && p.peek() == '?' { let _ = p.advance() }
+            if !p.eof() && (p.peek() == '?' || p.peek() == '+') {
+                p.unsupported = true
+                let _ = p.advance()
+            }
             cur = p.add(ReNode.Repeat { inner: cur, min_rep: 0, max_rep: 0xFFFF_FFFFu32 })
         } else if q == '+' {
             let _ = p.advance()
-            if !p.eof() && p.peek() == '?' { let _ = p.advance() }
+            if !p.eof() && (p.peek() == '?' || p.peek() == '+') {
+                p.unsupported = true
+                let _ = p.advance()
+            }
             cur = p.add(ReNode.Repeat { inner: cur, min_rep: 1, max_rep: 0xFFFF_FFFFu32 })
         } else if q == '?' {
             let _ = p.advance()
-            if !p.eof() && p.peek() == '?' { let _ = p.advance() }
+            if !p.eof() && (p.peek() == '?' || p.peek() == '+') {
+                p.unsupported = true
+                let _ = p.advance()
+            }
             cur = p.add(ReNode.Repeat { inner: cur, min_rep: 0, max_rep: 1 })
+        } else if q == '{' {
+            p.unsupported = true
+            let _ = p.advance()
+            break
         } else {
             break
         }
@@ -770,14 +957,17 @@ priv fn parse_re_alt(mut p: ReParser) -> u32 {
     cur
 }
 
-priv fn class_matches(negated: bool, ranges: Vec<CharRange>, ch: u8) -> bool {
-    let hit = for i in 0..ranges.len() {
-        if ch >= ranges[i].lo && ch <= ranges[i].hi {
-            break true
+priv fn raw_ranges_hit(ranges: Vec<CharRange>, cp: u32) -> bool {
+    for i in 0..ranges.len() {
+        if cp >= ranges[i].lo && cp <= ranges[i].hi {
+            return true
         }
-    } else {
-        false
     }
+    false
+}
+
+priv fn class_matches_cp(negated: bool, ranges: Vec<CharRange>, cp: u32) -> bool {
+    let hit = raw_ranges_hit(ranges, cp)
     if negated { !hit } else { hit }
 }
 
@@ -792,7 +982,7 @@ priv fn make_false_vec(len: u64) -> Vec<bool> {
 priv fn eval_re_node(
     nodes: Vec<ReNode>,
     node_id: u32,
-    text: [u8],
+    text: str,
     starts: Vec<bool>,
 ) -> Vec<bool> {
     let n = text.len()
@@ -815,8 +1005,12 @@ priv fn eval_re_node(
         .AnyChar => {
             let out = make_false_vec(n + 1)
             for pos in 0..n {
-                if starts[pos] && text[pos] != '\n' {
-                    out[pos + 1] = true
+                if starts[pos] && text.is_char_boundary(pos) {
+                    let dec = std.text.decode_char(text, pos)
+                    let c_val: u32 = dec.c
+                    if c_val != '\n' {
+                        out[pos + dec.len] = true
+                    }
                 }
             }
             out
@@ -824,8 +1018,11 @@ priv fn eval_re_node(
         .Lit { ch } => {
             let out = make_false_vec(n + 1)
             for pos in 0..n {
-                if starts[pos] && text[pos] == ch {
-                    out[pos + 1] = true
+                if starts[pos] && text.is_char_boundary(pos) {
+                    let dec = std.text.decode_char(text, pos)
+                    if dec.c == ch {
+                        out[pos + dec.len] = true
+                    }
                 }
             }
             out
@@ -833,12 +1030,16 @@ priv fn eval_re_node(
         .Class { negated, ranges } => {
             let out = make_false_vec(n + 1)
             for pos in 0..n {
-                if starts[pos] && class_matches(negated, ranges, text[pos]) {
-                    out[pos + 1] = true
+                if starts[pos] && text.is_char_boundary(pos) {
+                    let dec = std.text.decode_char(text, pos)
+                    if class_matches_cp(negated, ranges, dec.c) {
+                        out[pos + dec.len] = true
+                    }
                 }
             }
             out
         }
+        .Group { inner, .. } => eval_re_node(nodes, inner, text, starts)
         .Seq { parts } => {
             let cur = starts.clone()
             for i in 0..parts.len() {
@@ -890,17 +1091,381 @@ priv fn eval_re_node(
     }
 }
 
+priv const NO_CAPTURE_POS: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+@derive(Copy)
+priv enum ReFrame {
+    Node { id: u32 }
+    CloseGroup { group_idx: u8 }
+    RepeatStep { inner: u32, min_rem: u32, max_rem: u32, prev_pos: u64 }
+}
+
+priv fn match_re_frames(
+    nodes: Vec<ReNode>,
+    stack: Vec<ReFrame>,
+    text: str,
+    pos: u64,
+    mut groups: Vec<(u64, u64)>,
+    mut budget: u64,
+) -> Option<u64> {
+    if budget == 0 { return .None }
+    budget -= 1
+    if stack.len() == 0 {
+        return .Some(pos)
+    }
+    let top = stack[stack.len() - 1]
+    let rest: Vec<ReFrame> = Vec.with_capacity(stack.len() - 1)
+    for i in 0..(stack.len() - 1) { rest.push(stack[i]) }
+
+    match top {
+        .CloseGroup { group_idx } => {
+            let gidx = group_idx.to_u64()
+            if gidx < groups.len() {
+                let old_pair = groups[gidx]
+                groups[gidx] = (old_pair.0, pos)
+                if match_re_frames(nodes, rest, text, pos, mut groups, mut budget) is .Some(end_p) {
+                    return .Some(end_p)
+                }
+                groups[gidx] = old_pair
+                return .None
+            }
+            match_re_frames(nodes, rest, text, pos, mut groups, mut budget)
+        }
+        .RepeatStep { inner, min_rem, max_rem, prev_pos } => {
+            let next_max = if max_rem == 0xFFFF_FFFFu32 { max_rem } else if max_rem > 0 { max_rem - 1 } else { 0 }
+            if min_rem > 0 {
+                let st_req = rest
+                st_req.push(ReFrame.RepeatStep {
+                    inner
+                    min_rem: min_rem - 1
+                    max_rem: next_max
+                    prev_pos: pos
+                })
+                st_req.push(ReFrame.Node { id: inner })
+                return match_re_frames(nodes, st_req, text, pos, mut groups, mut budget)
+            }
+            // Optional greedy continuation: prevent infinite zero-width repetition at the same pos
+            if max_rem > 0 && pos != prev_pos {
+                let saved = groups.clone()
+                let st_more = rest.clone()
+                st_more.push(ReFrame.RepeatStep {
+                    inner
+                    min_rem: 0
+                    max_rem: next_max
+                    prev_pos: pos
+                })
+                st_more.push(ReFrame.Node { id: inner })
+                if match_re_frames(nodes, st_more, text, pos, mut groups, mut budget) is .Some(end_g) {
+                    return .Some(end_g)
+                }
+                groups = saved
+            }
+            match_re_frames(nodes, rest, text, pos, mut groups, mut budget)
+        }
+        .Node { id } => {
+            let nidx = id.to_u64()
+            if nidx >= nodes.len() { return .None }
+            match nodes[nidx] {
+                .Empty => match_re_frames(nodes, rest, text, pos, mut groups, mut budget)
+                .AnchorStart => if pos == 0 { match_re_frames(nodes, rest, text, pos, mut groups, mut budget) } else { .None }
+                .AnchorEnd => if pos == text.len() { match_re_frames(nodes, rest, text, pos, mut groups, mut budget) } else { .None }
+                .AnyChar => {
+                    if pos < text.len() && text.is_char_boundary(pos) {
+                        let dec = std.text.decode_char(text, pos)
+                        let c_val: u32 = dec.c
+                        if c_val != '\n' {
+                            return match_re_frames(nodes, rest, text, pos + dec.len, mut groups, mut budget)
+                        }
+                    }
+                    .None
+                }
+                .Lit { ch } => {
+                    if pos < text.len() && text.is_char_boundary(pos) {
+                        let dec = std.text.decode_char(text, pos)
+                        if dec.c == ch {
+                            return match_re_frames(nodes, rest, text, pos + dec.len, mut groups, mut budget)
+                        }
+                    }
+                    .None
+                }
+                .Class { negated, ranges } => {
+                    let rgs = ranges.clone()
+                    if pos < text.len() && text.is_char_boundary(pos) {
+                        let dec = std.text.decode_char(text, pos)
+                        if class_matches_cp(negated, rgs, dec.c) {
+                            return match_re_frames(nodes, rest, text, pos + dec.len, mut groups, mut budget)
+                        }
+                    }
+                    .None
+                }
+                .Group { group_idx, inner } => {
+                    let gidx = group_idx.to_u64()
+                    let old_pair = if gidx < groups.len() { groups[gidx] } else { (NO_CAPTURE_POS, NO_CAPTURE_POS) }
+                    if gidx < groups.len() {
+                        groups[gidx] = (pos, NO_CAPTURE_POS)
+                    }
+                    let next_st = rest
+                    next_st.push(ReFrame.CloseGroup { group_idx })
+                    next_st.push(ReFrame.Node { id: inner })
+                    if match_re_frames(nodes, next_st, text, pos, mut groups, mut budget) is .Some(end_p) {
+                        return .Some(end_p)
+                    }
+                    if gidx < groups.len() {
+                        groups[gidx] = old_pair
+                    }
+                    .None
+                }
+                .Seq { parts } => {
+                    let ps = parts.clone()
+                    let next_st = rest
+                    let k = ps.len()
+                    while k > 0 {
+                        k -= 1
+                        next_st.push(ReFrame.Node { id: ps[k] })
+                    }
+                    match_re_frames(nodes, next_st, text, pos, mut groups, mut budget)
+                }
+                .Alt { left, right } => {
+                    let st_l = rest.clone()
+                    st_l.push(ReFrame.Node { id: left })
+                    let saved = groups.clone()
+                    if match_re_frames(nodes, st_l, text, pos, mut groups, mut budget) is .Some(end_l) {
+                        return .Some(end_l)
+                    }
+                    groups = saved
+                    let st_r = rest
+                    st_r.push(ReFrame.Node { id: right })
+                    match_re_frames(nodes, st_r, text, pos, mut groups, mut budget)
+                }
+                .Repeat { inner, min_rep, max_rep } => {
+                    if max_rep == 0 {
+                        return match_re_frames(nodes, rest, text, pos, mut groups, mut budget)
+                    }
+                    let next_max = if max_rep == 0xFFFF_FFFFu32 { max_rep } else { max_rep - 1 }
+                    if min_rep > 0 {
+                        let st_req = rest
+                        st_req.push(ReFrame.RepeatStep {
+                            inner
+                            min_rem: min_rep - 1
+                            max_rem: next_max
+                            prev_pos: pos
+                        })
+                        st_req.push(ReFrame.Node { id: inner })
+                        return match_re_frames(nodes, st_req, text, pos, mut groups, mut budget)
+                    }
+                    let saved = groups.clone()
+                    let st_more = rest.clone()
+                    st_more.push(ReFrame.RepeatStep {
+                        inner
+                        min_rem: 0
+                        max_rem: next_max
+                        prev_pos: pos
+                    })
+                    st_more.push(ReFrame.Node { id: inner })
+                    if match_re_frames(nodes, st_more, text, pos, mut groups, mut budget) is .Some(end_g) {
+                        return .Some(end_g)
+                    }
+                    groups = saved
+                    match_re_frames(nodes, rest, text, pos, mut groups, mut budget)
+                }
+            }
+        }
+    }
+}
+
+/// Pure-Blood `clojure.string/replace` with regex and `$0`..`$9` capture group expansion.
+/// Returns `.None` if the regex or replacement uses unsupported syntax or out-of-range group references.
+pub fn regex_replace_all(pattern: str, text: str, replacement: str) -> Option<str> {
+    let parser = ReParser { pat: pattern.clone(), pos: 0, nodes: [] }
+    let root = parse_re_alt(mut parser)
+    if parser.unsupported || !parser.eof() || parser.next_group > 9u8 {
+        return .None
+    }
+    // Validate replacement template (`\x` escapes and `$0`..`$group_count` references)
+    let rb: [u8] = replacement
+    let ri: u64 = 0
+    while ri < rb.len() {
+        let c = rb[ri]
+        if c == '\\' {
+            if ri + 1 >= rb.len() { return .None }
+            ri += 2
+            continue
+        }
+        if c == '$' {
+            if ri + 1 >= rb.len() { return .None }
+            let d = rb[ri + 1]
+            if d < '0' || d > '9' { return .None }
+            if ri + 2 < rb.len() && rb[ri + 2] >= '0' && rb[ri + 2] <= '9' {
+                return .None
+            }
+            let gnum = d - '0'
+            if gnum > parser.next_group {
+                return .None
+            }
+            ri += 2
+            continue
+        }
+        ri += 1
+    }
+
+    let n = text.len()
+    let out = std.bytes.Bytes.with_capacity(n + 16)
+    let pos: u64 = 0
+    let total_budget: u64 = 100_000
+    while pos <= n {
+        let groups: Vec<(u64, u64)> = Vec.filled(parser.next_group.to_u64() + 1u64, (NO_CAPTURE_POS, NO_CAPTURE_POS))
+        let init_st: Vec<ReFrame> = [ReFrame.Node { id: root }]
+        let m_opt = match_re_frames(parser.nodes, init_st, text, pos, mut groups, mut total_budget)
+        if total_budget == 0 {
+            return .None
+        }
+        if (m_opt is .Some(end_pos)) && text.is_char_boundary(end_pos) {
+            // Append expanded replacement
+            let k: u64 = 0
+            while k < rb.len() {
+                if rb[k] == '\\' {
+                    out.push_byte(rb[k + 1])
+                    k += 2
+                } else if rb[k] == '$' {
+                    let gnum = (rb[k + 1] - '0').to_u64()
+                    if gnum == 0 {
+                        let m_view: view str = text[pos..end_pos]
+                        out.push_str(m_view)
+                    } else if gnum < groups.len() {
+                        let (gs, ge) = groups[gnum]
+                        if gs != NO_CAPTURE_POS && ge != NO_CAPTURE_POS && ge >= gs && ge <= n && text.is_char_boundary(gs) && text.is_char_boundary(ge) {
+                            let g_view: view str = text[gs..ge]
+                            out.push_str(g_view)
+                        }
+                    }
+                    k += 2
+                } else {
+                    out.push_byte(rb[k])
+                    k += 1
+                }
+            }
+            if end_pos > pos {
+                pos = end_pos
+                continue
+            }
+            // Zero-length match: consume one UTF-8 scalar if not at end
+            if pos == n { break }
+            let ch_dec = std.text.decode_char(text, pos)
+            let next_b = pos + ch_dec.len
+            let cv: view str = text[pos..next_b]
+            out.push_str(cv)
+            pos = next_b
+            continue
+        }
+        if pos == n { break }
+        let ch_dec = std.text.decode_char(text, pos)
+        let next_b = pos + ch_dec.len
+        let cv: view str = text[pos..next_b]
+        out.push_str(cv)
+        pos = next_b
+    }
+    let res = out.to_str() catch { Malformed { .. } => return .None }
+    .Some(res)
+}
+
+pub enum ReMatchOutcome {
+    Unsupported
+    NoMatch
+    Matched { full: str, captures: Vec<Option<str>>, has_groups: bool }
+}
+
+priv fn build_match_outcome(
+    text: str,
+    start: u64,
+    end_pos: u64,
+    group_count: u8,
+    groups: Vec<(u64, u64)>,
+) -> ReMatchOutcome {
+    let n = text.len()
+    let fv: view str = text[start..end_pos]
+    let full = fv.to_owned()
+    if group_count == 0u8 {
+        return ReMatchOutcome.Matched { full, captures: [], has_groups: false }
+    }
+    let caps: Vec<Option<str>> = Vec.with_capacity(group_count.to_u64())
+    for gi in 1..=(group_count.to_u64()) {
+        if gi < groups.len() {
+            let (gs, ge) = groups[gi]
+            if gs != NO_CAPTURE_POS && ge != NO_CAPTURE_POS && ge >= gs && ge <= n && text.is_char_boundary(gs) && text.is_char_boundary(ge) {
+                let cv: view str = text[gs..ge]
+                caps.push(.Some(cv.to_owned()))
+            } else {
+                caps.push(.None)
+            }
+        } else {
+            caps.push(.None)
+        }
+    }
+    ReMatchOutcome.Matched { full, captures: move caps, has_groups: true }
+}
+
+/// Pure-Blood `clojure.core/re-matches` with anchored full-string matching, capture groups, and UTF-8 scalar safety.
+pub fn regex_matches_outcome(pattern: str, text: str) -> ReMatchOutcome {
+    let parser = ReParser { pat: pattern.clone(), pos: 0, nodes: [] }
+    let root = parse_re_alt(mut parser)
+    if parser.unsupported || !parser.eof() {
+        return ReMatchOutcome.Unsupported
+    }
+    let end_anchor = parser.add(ReNode.AnchorEnd)
+    let groups: Vec<(u64, u64)> = Vec.filled(parser.next_group.to_u64() + 1u64, (NO_CAPTURE_POS, NO_CAPTURE_POS))
+    let init_st: Vec<ReFrame> = [ReFrame.Node { id: end_anchor }, ReFrame.Node { id: root }]
+    let budget: u64 = 100_000
+    let m_opt = match_re_frames(parser.nodes, init_st, text, 0, mut groups, mut budget)
+    if budget == 0 {
+        return ReMatchOutcome.Unsupported
+    }
+    if (m_opt is .Some(end_pos)) && end_pos == text.len() {
+        return build_match_outcome(text, 0, end_pos, parser.next_group, groups)
+    }
+    ReMatchOutcome.NoMatch
+}
+
+/// Pure-Blood `clojure.core/re-find` with ordered alternation, capture groups, and UTF-8 scalar safety.
+pub fn regex_find_outcome(pattern: str, text: str) -> ReMatchOutcome {
+    let parser = ReParser { pat: pattern.clone(), pos: 0, nodes: [] }
+    let root = parse_re_alt(mut parser)
+    if parser.unsupported || !parser.eof() {
+        return ReMatchOutcome.Unsupported
+    }
+    let n = text.len()
+    let start: u64 = 0
+    let budget: u64 = 100_000
+    while start <= n {
+        let groups: Vec<(u64, u64)> = Vec.filled(parser.next_group.to_u64() + 1u64, (NO_CAPTURE_POS, NO_CAPTURE_POS))
+        let init_st: Vec<ReFrame> = [ReFrame.Node { id: root }]
+        let m_opt = match_re_frames(parser.nodes, init_st, text, start, mut groups, mut budget)
+        if budget == 0 {
+            return ReMatchOutcome.Unsupported
+        }
+        if (m_opt is .Some(end_pos)) && text.is_char_boundary(end_pos) {
+            return build_match_outcome(text, start, end_pos, parser.next_group, groups)
+        }
+        if start == n { break }
+        let dec = std.text.decode_char(text, start)
+        start += dec.len
+    }
+    ReMatchOutcome.NoMatch
+}
+
 /// Pure-Blood regex matcher with unanchored `re-find` semantics (matching shadow-cljs `:ns-regexp`).
 pub fn match_ns_regexp(pattern: str, text: str) -> bool {
     let parser = ReParser { pat: pattern.clone(), pos: 0, nodes: [] }
     let root = parse_re_alt(mut parser)
-    let tb: [u8] = text
-    let n = tb.len()
-    let init: Vec<bool> = Vec.with_capacity(n + 1)
-    for _ in 0..=n {
-        init.push(true)
+    if parser.unsupported || !parser.eof() {
+        return false
     }
-    let ends = eval_re_node(parser.nodes, root, tb, init)
+    let n = text.len()
+    let init: Vec<bool> = Vec.with_capacity(n + 1)
+    for pos in 0..n {
+        init.push(text.is_char_boundary(pos))
+    }
+    init.push(true)
+    let ends = eval_re_node(parser.nodes, root, text, init)
     for pos in 0..=n {
         if ends[pos] {
             return true
@@ -1322,4 +1887,32 @@ test "emit_node_test_runner_js emits CommonJS runner with fail-closed exitCode, 
     assert js.contains("sym(null, \"demo.my-lib-test\")")
     assert js.contains("sym(null, \"demo.async-test\")")
     assert js.contains("run_block")
+}
+
+test "resolve_build_plan_for_mode merges :dev and :release :reader-features and :closure-defines" {
+    let shadow_txt = """
+    {:builds
+     {:app {:target :npm-module
+            :entries [demo.app]
+            :compiler-options {:reader-features #{:cljs-release}}
+            :closure-defines {goog.debug.LOGGING_ENABLED true
+                              demo.app/LABEL "base"}
+            :dev {:compiler-options {:reader-features #{:cljs-dev}}
+                  :closure-defines {demo.app/LABEL "dev-label"}}
+            :release {:closure-defines {goog.debug.LOGGING_ENABLED false}}}
+      :test {:target :node-test
+             :compiler-options {:reader-features #{:cljs-test}}}}}
+    """
+    let rel_plan = resolve_build_plan_for_mode(shadow_txt, "app", "release")?
+    assert rel_plan.reader_features.len() == 1 && rel_plan.reader_features[0] == "cljs-release"
+    assert rel_plan.closure_defines.lookup("goog.debug.LOGGING_ENABLED") is .Some(cljs_ts.project_config.DefineVal.Bool { val: false })
+    assert rel_plan.closure_defines.lookup("demo.app/LABEL") is .Some(cljs_ts.project_config.DefineVal.Str { val: "base" })
+
+    let dev_plan = resolve_build_plan_for_mode(shadow_txt, "app", "dev")?
+    assert dev_plan.reader_features.len() == 1 && dev_plan.reader_features[0] == "cljs-dev"
+    assert dev_plan.closure_defines.lookup("goog.debug.LOGGING_ENABLED") is .Some(cljs_ts.project_config.DefineVal.Bool { val: true })
+    assert dev_plan.closure_defines.lookup("demo.app/LABEL") is .Some(cljs_ts.project_config.DefineVal.Str { val: "dev-label" })
+
+    let test_plan = resolve_build_plan_for_mode(shadow_txt, "test", "release")?
+    assert test_plan.reader_features.len() == 1 && test_plan.reader_features[0] == "cljs-test"
 }

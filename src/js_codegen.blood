@@ -195,7 +195,23 @@ priv fn emit_quoted_form(mut e: EmitCtx, form_id: u32) {
     }
 }
 
+priv fn emit_js_prop_chain(mut out: std.bytes.Bytes, raw_path: str) {
+    let munged = cljs_ts.local_js.munge_js_prop_path(raw_path)
+    let segs = munged.split(".")
+    for i in 0..segs.len() {
+        out.push_byte('[')
+        push_js_str(mut out, segs[i])
+        out.push_byte(']')
+    }
+}
+
 priv fn emit_var_ref(mut out: std.bytes.Bytes, ns: str, name: str, cur_ns: str) {
+    if name.is_empty() {
+        out.push_str("$$RT.ensureNs(")
+        push_js_str(mut out, ns)
+        out.push_byte(')')
+        return
+    }
     let mname = cljs_ts.munge.munge_ident(name)
     if ns == "cljs.core" {
         out.push_str("$$C.")
@@ -915,6 +931,52 @@ priv fn emit_expr(mut e: EmitCtx, expr_id: u32) {
             }
             e.out.push_byte(')')
         }
+        .ExistsVar { ns, name } => {
+            let mname = cljs_ts.munge.munge_ident(name)
+            if ns == "cljs.core" {
+                e.out.push_str("($$C.")
+                e.out.push_str(mname)
+                e.out.push_str(" !== undefined)")
+            } else {
+                e.out.push_str("($$RT.$$NS[")
+                push_js_str(mut e.out, ns)
+                e.out.push_str("] != null && $$RT.$$NS[")
+                push_js_str(mut e.out, ns)
+                e.out.push_str("].")
+                e.out.push_str(mname)
+                e.out.push_str(" !== undefined)")
+            }
+        }
+        .JsRaw { segments, args, is_debugger, has_line_comment } => {
+            let segs = segments.clone()
+            let a = args.clone()
+            if is_debugger {
+                e.out.push_str("(() => { debugger; return null; })()")
+            } else if segs.len() == 1 && segs[0].trim().is_empty() && a.len() == 0 {
+                e.out.push_str("null")
+            } else {
+                e.out.push_byte('(')
+                let n_slots = if segs.len() > 0 { segs.len() - 1 } else { 0 }
+                for i in 0..n_slots {
+                    e.out.push_str(segs[i])
+                    e.out.push_byte('(')
+                    if i < a.len() {
+                        emit_expr(mut e, a[i])
+                    } else {
+                        e.out.push_str("null")
+                    }
+                    e.out.push_byte(')')
+                }
+                if segs.len() > n_slots {
+                    e.out.push_str(segs[n_slots])
+                }
+                if has_line_comment {
+                    e.out.push_str("\n)")
+                } else {
+                    e.out.push_byte(')')
+                }
+            }
+        }
         .NpmRef { pkg_var, prop } => {
             e.out.push_str(pkg_var)
             if !prop.is_empty() {
@@ -1016,12 +1078,11 @@ priv fn emit_expr(mut e: EmitCtx, expr_id: u32) {
         }
         .MethodCall { target, method, args } => {
             let a = args.clone()
-            let m = cljs_ts.local_js.munge_js_prop_path(method)
             e.out.push_byte('(')
             emit_expr(mut e, target)
-            e.out.push_str(")[")
-            push_js_str(mut e.out, m)
-            e.out.push_str("](")
+            e.out.push_byte(')')
+            emit_js_prop_chain(mut e.out, method)
+            e.out.push_byte('(')
             for i in 0..a.len() {
                 if i > 0 { e.out.push_str(", ") }
                 emit_expr(mut e, a[i])
@@ -1029,12 +1090,10 @@ priv fn emit_expr(mut e: EmitCtx, expr_id: u32) {
             e.out.push_byte(')')
         }
         .PropGet { target, prop } => {
-            let p = cljs_ts.local_js.munge_js_prop_path(prop)
             e.out.push_byte('(')
             emit_expr(mut e, target)
-            e.out.push_str(")[")
-            push_js_str(mut e.out, p)
-            e.out.push_byte(']')
+            e.out.push_byte(')')
+            emit_js_prop_chain(mut e.out, prop)
         }
         .New { ctor, args } => {
             let a = args.clone()
@@ -1131,6 +1190,60 @@ pub fn emit_module_js_with_local_map(
         indent: 0
         deftype_self: ""
         deftype_fields: Set.new()
+    }
+
+    if ir.is_closure_js {
+        e.out.push_str("// Bridged Closure JS from ")
+        e.out.push_str(ir.rel_path)
+        e.out.push_str(" by cljs_ts (Blood)\n")
+        e.out.push_str("const $$RT = require(\"./cljs_rt.js\");\n")
+        e.out.push_str("const goog = $$RT.goog;\n")
+        let reqs = ir.decl.req_ns.clone()
+        reqs.sort()
+        for i in 0..reqs.len() {
+            let r = reqs[i]
+            if available_ns.contains(r) && r != ir.ns {
+                let mfile = cljs_ts.munge.munge_ns(r)
+                e.out.push_str("require(\"./")
+                e.out.push_str(mfile)
+                e.out.push_str(".js\");\n")
+            }
+        }
+        e.mark(cljs_ts.span.Span { file_id: 1, start: 0, end: 0, line: 1, col: 1 }, "")
+        if ir.closure_is_module {
+            e.out.push_str("module.exports = (function() {\nlet exports = $$RT.beginClosureModule(")
+            push_js_str(mut e.out, ir.ns)
+            e.out.push_str(");\n")
+            e.out.push_str(ir.source_text)
+            if !ir.source_text.ends_with("\n") {
+                e.out.push_byte('\n')
+            }
+            e.out.push_str("return $$RT.endClosureModule(")
+            push_js_str(mut e.out, ir.ns)
+            e.out.push_str(", exports);\n})();\n")
+        } else {
+            e.out.push_str(ir.source_text)
+            if !ir.source_text.ends_with("\n") {
+                e.out.push_byte('\n')
+            }
+            e.out.push_str("module.exports = $$RT.ensureNs(")
+            push_js_str(mut e.out, ir.ns)
+            e.out.push_str(");\n")
+        }
+        let map_out: Option<str> = if emit_source_map {
+            let map_name = "${js_filename}.map"
+            e.out.push_str("//# sourceMappingURL=")
+            e.out.push_str(map_name)
+            e.out.push_byte('\n')
+            let src_path = if !ir.source_path.is_empty() { ir.source_path.clone() } else { ir.rel_path.clone() }
+            .Some(e.sm.finish_json(js_filename, src_path, ir.source_text))
+        } else {
+            .None
+        }
+        return JsEmitOutput {
+            js: e.out.to_str() ?? ""
+            source_map: map_out
+        }
     }
 
     e.out.push_str("// Compiled from ")
@@ -1232,4 +1345,122 @@ test "emit runnable JS for sample namespace with loop/recur, destructuring, mult
     assert js.contains("while (true)")
     assert js.contains("Object.defineProperty(module.exports, \"sum_to\"")
     assert js.contains("Object.defineProperty(module.exports, \"answer\"")
+}
+
+test "emit Math/* host globals, imported class statics, js* raw templates, and dotted JS method/property interop" {
+    let pool = cljs_ts.edn.FormPool.new()
+    let src = """
+    (ns demo.interop
+      (:import [goog.math Long]))
+    (defn ^:export calc [x obj]
+      (.tz.setDefault obj "Europe/Helsinki")
+      (try
+        (set! js/cljs.core.enable-console-print! (fn [] nil)))
+      (set! (.-nested.deep-val obj) (Math/floor (+ x Math/PI)))
+      (js* "(~{}[~{}] = ~{})" obj "fromJsStar" (js* "(0,eval)(~{});" "40 + 2"))
+      [(.-nested.deep-val obj)
+       (Math/pow 2 3)
+       (Long/fromInt 7)
+       (exists? Math/imul)
+       (exists? some.unloaded.ns/for-all*)
+       (cljs.core/js* "((typeof HTMLElement) != 'undefined')")
+       (let [k 6] (js* "~{k} * 7"))])
+    """
+    let forms = cljs_ts.reader.read_all(src, 1, ["cljs", "cljs-release"], mut pool)?
+    let decl = cljs_ts.ns_graph.parse_ns_decl(pool, forms, "demo.interop")
+    let unit = cljs_ts.ns_graph.ParsedUnit {
+        ns: "demo.interop"
+        rel_path: "demo/interop.cljs"
+        source_hash: 0
+        decl
+        pool
+        forms
+    }
+    let ir = cljs_ts.analyzer.analyze_unit(move unit)
+    assert ir.diagnostics.len() == 0
+    let js = emit_module_js(ir, Set.new(), "demo.interop.js", false).js
+    assert !js.contains("ensureNs(\"Math\")")
+    assert !js.contains("js_STAR_")
+    assert !js.contains("[\"tz.setDefault\"]")
+    assert !js.contains("[\"nested.deep_val\"]")
+    assert !js.contains("enable-console-print!")
+    assert !js.contains("for-all*")
+    assert !js.contains("try {")
+    assert js.contains("$$C.enable_console_print_BANG_ = ")
+    assert js.contains("for_all_STAR_ !== undefined")
+    assert js.contains("Math.floor(")
+    assert js.contains("Math.PI")
+    assert js.contains("Math.pow(2, 3)")
+    assert js.contains("goog.math.Long.fromInt(7)")
+    assert js.contains("[\"tz\"][\"setDefault\"](\"Europe/Helsinki\")")
+    assert js.contains("[\"nested\"][\"deep_val\"] = Math.floor(")
+    assert js.contains("Math.imul !== undefined")
+    assert js.contains("(0,eval)((\"40 + 2\"))")
+    assert !js.contains("(0,eval)((\"40 + 2\"));)")
+    assert js.contains("((typeof HTMLElement) != 'undefined')")
+
+    // Non-string js* template must record a structured Analyze error diagnostic instead of silently succeeding
+    let bad_pool = cljs_ts.edn.FormPool.new()
+    let bad_forms = cljs_ts.reader.read_all("(ns demo.badjs)\n(defn f [x] (js* x))\n", 1, ["cljs"], mut bad_pool)?
+    let bad_decl = cljs_ts.ns_graph.parse_ns_decl(bad_pool, bad_forms, "demo.badjs")
+    let bad_ir = cljs_ts.analyzer.analyze_unit(cljs_ts.ns_graph.ParsedUnit {
+        ns: "demo.badjs"
+        rel_path: "demo/badjs.cljs"
+        source_hash: 0
+        decl: bad_decl
+        pool: bad_pool
+        forms: bad_forms
+    })
+    assert bad_ir.diagnostics.len() == 1
+    assert bad_ir.diagnostics[0].construct == "js*"
+
+    // Trailing // line comment and quoted // URL in js* must parse in one consistent pass
+    let cmt_pool = cljs_ts.edn.FormPool.new()
+    let cmt_forms = cljs_ts.reader.read_all(
+        "(ns demo.cmtjs)\n(defn ^:export f [x] [(js* \"'https://example.test/' + ~{}\" x) (js* \"/[']/.test(~{})\" x) (js* \"`val=$${~{}}`\" x) (js* \"40 + 2 // inline comment\")])\n",
+        1,
+        ["cljs"],
+        mut cmt_pool,
+    )?
+    let cmt_decl = cljs_ts.ns_graph.parse_ns_decl(cmt_pool, cmt_forms, "demo.cmtjs")
+    let cmt_ir = cljs_ts.analyzer.analyze_unit(cljs_ts.ns_graph.ParsedUnit {
+        ns: "demo.cmtjs"
+        rel_path: "demo/cmtjs.cljs"
+        source_hash: 0
+        decl: cmt_decl
+        pool: cmt_pool
+        forms: cmt_forms
+    })
+    assert cmt_ir.diagnostics.len() == 0
+    let cmt_js = emit_module_js(cmt_ir, Set.new(), "demo.cmtjs.js", false).js
+    assert cmt_js.contains("'https://example.test/' + (")
+    assert cmt_js.contains("/[']/.test((")
+    assert !cmt_js.contains("// inline comment)")
+    assert cmt_js.contains("// inline comment\n)")
+
+    // Unclosed ~{, multi-form ~{1 2}, extra positional argument, non-empty ~{expr} with positional arg, and unclosed JS string/comment must produce Analyze diagnostics
+    let bad_cases: Vec<str> = [
+        "(ns demo.b1)\n(defn f [x] (js* \"~{x\"))\n",
+        "(ns demo.b2)\n(defn f [] (js* \"~{1 2}\"))\n",
+        "(ns demo.b3)\n(defn f [a b] (js* \"~{}\" a b))\n",
+        "(ns demo.b4)\n(defn f [] (js* \"~{}\"))\n",
+        "(ns demo.b5)\n(defn f [x] (js* \"~{x}\" x))\n",
+        "(ns demo.b6)\n(defn f [] (js* \"'unterminated\"))\n",
+        "(ns demo.b7)\n(defn f [] (js* \"/* unterminated\"))\n",
+    ]
+    for bi in 0..bad_cases.len() {
+        let bp = cljs_ts.edn.FormPool.new()
+        let bf = cljs_ts.reader.read_all(bad_cases[bi], 1, ["cljs"], mut bp)?
+        let bd = cljs_ts.ns_graph.parse_ns_decl(bp, bf, "demo.bad")
+        let bir = cljs_ts.analyzer.analyze_unit(cljs_ts.ns_graph.ParsedUnit {
+            ns: "demo.bad"
+            rel_path: "demo/bad.cljs"
+            source_hash: 0
+            decl: bd
+            pool: bp
+            forms: bf
+        })
+        assert bir.diagnostics.len() >= 1
+        assert bir.diagnostics[0].construct == "js*"
+    }
 }

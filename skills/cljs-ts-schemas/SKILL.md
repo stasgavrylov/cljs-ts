@@ -40,7 +40,7 @@ Add or tighten Malli schemas on `^:export` ClojureScript definitions so `cljs_ts
    - **Genuinely untyped values.** Leave dynamic payloads as `:any` (`unknown`) rather than guessing an unverified shape.
 
 4. **Verify declarations and runtime parity.**
-   Recompile and check all three gates:
+   Recompile and check all three gates (use `<dts-out-dir>` for `audit_unknowns.mjs` and `check_dts.mjs` when `--dts-out` or `:dts {:out-dir ...}` separates declarations from `<out-dir>`):
    ```bash
    cljs_ts compile --project <project-dir> --out <out-dir>
    node <skill-dir>/scripts/audit_unknowns.mjs <out-dir>
@@ -51,5 +51,5 @@ Add or tighten Malli schemas on `^:export` ClojureScript definitions so `cljs_ts
 
 ## Project setup and full syntax reference
 
-- For initial `cljs_ts` project setup, `cljs-ts.edn` configuration (`:malli`, `:macro-paths`, `:schema-registrars`, `:open-unions`, `:opaque`), and host-JVM macro shimming, see [`../cljs-ts-integrate/SKILL.md`](../cljs-ts-integrate/SKILL.md).
+- For initial `cljs_ts` project setup, `cljs-ts.edn` configuration (`:malli`, `:macro-paths`, `:schema-registrars`, `:open-unions`, `:opaque`, `:features`, `:closure-defines`, `:dts`), and host-JVM macro shimming, see [`../cljs-ts-integrate/SKILL.md`](../cljs-ts-integrate/SKILL.md).
 - See [`../../docs/malli-typescript.md`](../../docs/malli-typescript.md) (or [`docs/malli-typescript.md`](https://github.com/stasgavrylov/cljs-ts/blob/main/docs/malli-typescript.md) when this skill is installed standalone) for the complete table of supported Malli primitives, bare predicates, sequence expressions (`:cat`, `:catn`, `:?`, `:*`), `:merge` overrides, `Input_*` nullable parameter aliases, and compiler flags.

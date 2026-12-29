@@ -1,6 +1,6 @@
 # Agent instructions for `cljs_ts`
 
-`cljs_ts` is a native ClojureScript-to-JavaScript and TypeScript declaration compiler written in [Blood](https://github.com/anomalyco/blood) (`blood 0.0.19`).
+`cljs_ts` is a native ClojureScript-to-JavaScript and TypeScript declaration compiler written in [Blood](https://github.com/anomalyco/blood) (`blood 0.0.25`).
 
 ## Blood workflow
 
@@ -37,12 +37,12 @@ Development loop:
 Every compilation pass flows through a single shared semantic IR (`cljs_ts.ir.NsIr`):
 
 1. `src/reader.blood`, `src/edn.blood`, `src/span.blood`: EDN/CLJS reader, reader conditionals (`#?`, `#?@`), and source spans.
-2. `src/classpath.blood`, `src/zip_reader.blood`, `src/shadow_config.blood`, `src/project_config.blood`, `src/ns_graph.blood`: `.cpcache/*.cp` discovery, pure-Blood `deps.edn` / `shadow-cljs.edn` + `~/.m2/repository` POM/JAR resolution, optional `cljs-ts.edn` (`:cljs-ts` in `shadow-cljs.edn` / `--config`) loading, `--build` target planning, and cycle-checked topological namespace loading.
-3. `src/clj_val.blood`, `src/clj_eval.blood`, `src/macro_expand.blood`: per-namespace cached pure-Blood `.clj`/`.cljc` `defmacro` and pure schema-builder evaluation (with `:macro-paths` overrides and bounded step/recursion budgets), plus built-in fast expanders for `cljs.core`, `cljs.test`, `cljs.pprint`, `cljs.core.async`, `malli.experimental`, `malli.registry`, `shadow.resource`, and common CLJS libraries.
-4. `src/analyzer.blood`, `src/ir.blood`: `:schema-registrars` capture, lexical pre-expansion, destructuring, and `NsIr` construction.
-5. `src/local_js.blood`, `src/js_codegen.blood`, `src/cljs_rt_js.blood`, `src/source_map.blood`: local relative CJS/ESM and `"goog:*"` bridging, CommonJS emission, runtime library, and Source Map v3 (Base64 VLQ, UTF-16 columns, embedded `sourcesContent`).
+2. `src/classpath.blood`, `src/zip_reader.blood`, `src/shadow_config.blood`, `src/project_config.blood`, `src/ns_graph.blood`: `.cpcache/*.cp` discovery, pure-Blood `deps.edn` / `shadow-cljs.edn` + `~/.m2/repository` POM/JAR resolution, optional `cljs-ts.edn` (`:cljs-ts` in `shadow-cljs.edn` / `--config`) loading, `--build` and `--mode release|dev` target planning (`:reader-features` and `:closure-defines`), and cycle-checked topological CLJS + Closure `.js` (`goog.provide`) namespace loading.
+3. `src/clj_val.blood`, `src/clj_eval.blood`, `src/macro_expand.blood`: per-namespace cached pure-Blood `.clj`/`.cljc` `defmacro` and pure schema-builder evaluation (with `:macro-paths` overrides and bounded step/recursion budgets), `goog-define` override expansion, plus built-in fast expanders for `cljs.core`, `cljs.test`, `cljs.pprint`, `cljs.core.async`, `malli.experimental`, `malli.registry`, `shadow.resource`, and common CLJS libraries.
+4. `src/analyzer.blood`, `src/ir.blood`: `:schema-registrars` capture, lexical pre-expansion, destructuring, JS host interop (`Math/*`, imported statics, dotted interop, `js*`), and `NsIr` construction.
+5. `src/local_js.blood`, `src/js_codegen.blood`, `src/cljs_rt_js.blood`, `src/source_map.blood`: local relative CJS/ESM, `"goog:*"`, and classpath Closure `.js` bridging, CommonJS emission, runtime library (`goog.log`, `goog.math.Long`, `:closure-defines`), and Source Map v3 (Base64 VLQ, UTF-16 columns, embedded `sourcesContent`).
 6. `src/ts_schema.blood`, `src/ts_refs.blood`, `src/ts_type.blood`, `src/ts_dts.blood`: Malli schema evaluation (including `:open-unions` and pure `.cljc` schema builders), transitive alias closure, and `.d.ts` emission.
-7. `src/incremental.blood`, `src/main.blood`: CLI, `write_if_changed`, and `.cljs-ts-manifest.txt` stale-artifact cleanup.
+7. `src/incremental.blood`, `src/main.blood`: CLI (`--mode`, `--features`, `--define`, `--no-dts`, `--dts-out`, `--version`), `write_if_changed`, and `.cljs-ts-manifest.txt` / `.cljs-ts-dts-manifest.txt` stale-artifact cleanup.
 
 ## Invariants
 

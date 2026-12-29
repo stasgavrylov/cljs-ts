@@ -1,0 +1,175 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build (for dry-run testing without publishing)"
+        required: false
+        default: "v0.1.0"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (${{ matrix.asset_suffix }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            blood_host: macos-arm64
+            asset_suffix: darwin-arm64
+            blood_cpu: ""
+          - os: ubuntu-24.04
+            blood_host: linux-x86_64
+            asset_suffix: linux-x86_64
+            blood_cpu: ""
+          - os: ubuntu-24.04-arm
+            blood_host: linux-arm64
+            asset_suffix: linux-arm64
+            blood_cpu: "generic"
+
+    env:
+      BLOOD_VERSION: "0.0.25"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js (for runtime verification tests)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Ensure Clang is installed on Linux
+        if: runner.os == 'Linux'
+        run: |
+          if ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y clang lld
+          fi
+          clang --version
+
+      - name: Install verified Blood toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          archive="blood-${BLOOD_VERSION}-${{ matrix.blood_host }}.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}"
+          curl -fsSL "${base}/${archive}" -o "${tmp}/${archive}"
+          curl -fsSL "${base}/SHA256SUMS.txt" -o "${tmp}/SHA256SUMS.txt"
+          (
+            cd "$tmp"
+            grep "  ${archive}\$" SHA256SUMS.txt > archive.sha256
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum -c archive.sha256
+            else
+              shasum -a 256 -c archive.sha256
+            fi
+          )
+          mkdir -p "$HOME/.local/blood"
+          tar -xzf "${tmp}/${archive}" -C "$HOME/.local/blood"
+          echo "$HOME/.local/blood" >> "$GITHUB_PATH"
+          "$HOME/.local/blood/blood" --version
+
+      - name: Check, test, lint, and build release binary
+        shell: bash
+        env:
+          BLOOD_CPU: ${{ matrix.blood_cpu }}
+        run: |
+          set -euo pipefail
+          if [ -z "${BLOOD_CPU}" ]; then
+            unset BLOOD_CPU
+          fi
+          blood check
+          blood test --all-reaching
+          blood lint
+          mkdir -p dist
+          blood build --release --opt 3 -o dist/cljs_ts
+          chmod 0755 dist/cljs_ts
+
+      - name: Smoke-test compiled binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./dist/cljs_ts --version
+          smoke_dir="$(mktemp -d)"
+          trap 'rm -rf "$smoke_dir"' EXIT
+          mkdir -p "${smoke_dir}/src/smoke"
+          printf '{:paths ["src"]}\n' > "${smoke_dir}/deps.edn"
+          cat > "${smoke_dir}/src/smoke/core.cljs" <<'EOF'
+          (ns smoke.core)
+          (defn ^:export add-pi [x] (Math/floor (+ x Math/PI)))
+          EOF
+          ./dist/cljs_ts compile --project "${smoke_dir}" --entry smoke.core --out "${smoke_dir}/out"
+          node -e "const assert = require('node:assert/strict'); const m = require('${smoke_dir}/out/smoke.core.js'); assert.equal(m.add_pi(4), 7);"
+
+      - name: Package release tarball
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            tag="${GITHUB_REF#refs/tags/}"
+          elif [[ -n "${INPUT_TAG}" ]]; then
+            tag="${INPUT_TAG}"
+          else
+            tag="v0.1.0"
+          fi
+          if [[ ! "${tag}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9._-]+)?$ ]]; then
+            echo "error: invalid release tag '${tag}' (expected vMAJOR.MINOR.PATCH[-PRERELEASE])" >&2
+            exit 1
+          fi
+          mkdir -p artifacts
+          asset="cljs-ts-${tag}-${{ matrix.asset_suffix }}.tar.gz"
+          tar -C dist -czf "artifacts/${asset}" cljs_ts
+          ls -lh "artifacts/${asset}"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.asset_suffix }}
+          path: artifacts/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download all platform tarballs
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt and publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF#refs/tags/}"
+          cd release-assets
+          sha256sum cljs-ts-*.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          if gh release view "$tag" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "$tag" cljs-ts-*.tar.gz SHA256SUMS.txt --clobber --repo "${GITHUB_REPOSITORY}"
+          else
+            gh release create "$tag" cljs-ts-*.tar.gz SHA256SUMS.txt \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "cljs_ts ${tag}" \
+              --generate-notes
+          fi

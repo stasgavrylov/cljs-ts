@@ -5,11 +5,147 @@ namespace cljs_ts.cljs_rt_js
 /// structural equality, hashing, keywords/symbols, protocols, multimethods + hierarchies,
 /// transducers, JS interop (`clj->js`, `js->clj`), and Closure `goog.*` shims.
 pub fn emit_runtime_js() -> str {
-    let b = std.bytes.Bytes.with_capacity(48000)
+    emit_runtime_js_with_defines([])
+}
+
+priv fn push_rt_js_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    let b: [u8] = s
+    for i in 0..b.len() {
+        let c = b[i]
+        match c {
+            '"' => out.push_str("\\\"")
+            '\\' => out.push_str("\\\\")
+            '\n' => out.push_str("\\n")
+            '\r' => out.push_str("\\r")
+            '\t' => out.push_str("\\t")
+            _ => out.push_byte(c)
+        }
+    }
+    out.push_byte('"')
+}
+
+priv fn is_simple_js_ident(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() == 0 { return false }
+    for i in 0..b.len() {
+        let c = b[i]
+        let ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' || c == '$' || (i > 0 && c >= '0' && c <= '9')
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn is_unsafe_js_prop_seg(seg: str) -> bool {
+    seg.is_empty() || seg == "__proto__" || seg == "prototype" || seg == "constructor"
+}
+
+pub fn emit_runtime_js_with_defines(
+    goog_defines: Vec<(str, cljs_ts.project_config.DefineVal)>,
+) -> str {
+    let b = std.bytes.Bytes.with_capacity(50000)
     b.push_str(RT_PART_1)
     b.push_str(RT_PART_2)
     b.push_str(RT_PART_3)
     b.push_str(RT_PART_4)
+    for i in 0..goog_defines.len() {
+        let (k, dv) = goog_defines[i]
+        if !k.starts_with("goog.") || k.len() <= 5 {
+            continue
+        }
+        let is_default_false = (k == "goog.DEBUG" || k == "goog.debug.LOGGING_ENABLED") &&
+            (dv is .Bool { val: false })
+        if is_default_false {
+            continue
+        }
+        let tail_v: view str = k[5..k.len()]
+        let segs = tail_v.to_owned().split(".")
+        if segs.len() == 0 { continue }
+        let unsafe_seg = for si in 0..segs.len() {
+            if is_unsafe_js_prop_seg(segs[si]) || (si == 0 && segs[0] == "global") {
+                break true
+            }
+        } else {
+            false
+        }
+        if unsafe_seg { continue }
+        let num_lit_opt: Option<str> = match dv {
+            .Bool { val } => .Some(if val { "true" } else { "false" })
+            .Int { raw } => cljs_ts.project_config.normalize_define_num_js(raw, false)
+            .Float { raw } => cljs_ts.project_config.normalize_define_num_js(raw, true)
+            .Str { .. } => .Some("")
+        }
+        let .Some(num_lit) = num_lit_opt else { continue }
+
+        let parent_expr = "goog"
+        if segs.len() > 1 {
+            let prefix = std.bytes.Bytes.new()
+            prefix.push_str("goog")
+            for si in 0..(segs.len() - 1) {
+                let prev_parent = prefix.to_str() ?? "goog"
+                if is_simple_js_ident(segs[si]) {
+                    prefix.push_byte('.')
+                    prefix.push_str(segs[si])
+                } else {
+                    prefix.push_byte('[')
+                    push_rt_js_str(mut prefix, segs[si])
+                    prefix.push_byte(']')
+                }
+                let p_str = prefix.to_str() ?? ""
+                parent_expr = p_str.clone()
+                let is_builtin_top = si == 0 && (
+                    segs[0] == "debug" || segs[0] == "log" || segs[0] == "object" || segs[0] == "string" ||
+                    segs[0] == "array" || segs[0] == "async" || segs[0] == "events" || segs[0] == "net" ||
+                    segs[0] == "date" || segs[0] == "math" || segs[0] == "Uri" || segs[0] == "crypt" ||
+                    segs[0] == "dom" || segs[0] == "style" || segs[0] == "userAgent" || segs[0] == "labs"
+                )
+                if !is_builtin_top {
+                    b.push_str("if (")
+                    b.push_str(prev_parent)
+                    b.push_str(" != null && (typeof ")
+                    b.push_str(prev_parent)
+                    b.push_str(" === \"object\" || typeof ")
+                    b.push_str(prev_parent)
+                    b.push_str(" === \"function\") && (!Object.prototype.hasOwnProperty.call(")
+                    b.push_str(prev_parent)
+                    b.push_str(", ")
+                    push_rt_js_str(mut b, segs[si])
+                    b.push_str(") || ")
+                    b.push_str(p_str)
+                    b.push_str(" == null || (typeof ")
+                    b.push_str(p_str)
+                    b.push_str(" !== \"object\" && typeof ")
+                    b.push_str(p_str)
+                    b.push_str(" !== \"function\"))) ")
+                    b.push_str(p_str)
+                    b.push_str(" = {};\n")
+                }
+            }
+        }
+        b.push_str("if (")
+        b.push_str(parent_expr)
+        b.push_str(" != null && (typeof ")
+        b.push_str(parent_expr)
+        b.push_str(" === \"object\" || typeof ")
+        b.push_str(parent_expr)
+        b.push_str(" === \"function\")) goog")
+        for si in 0..segs.len() {
+            if is_simple_js_ident(segs[si]) {
+                b.push_byte('.')
+                b.push_str(segs[si])
+            } else {
+                b.push_byte('[')
+                push_rt_js_str(mut b, segs[si])
+                b.push_byte(']')
+            }
+        }
+        b.push_str(" = ")
+        match dv {
+            .Str { val } => push_rt_js_str(mut b, val)
+            _ => b.push_str(num_lit)
+        }
+        b.push_str(";\n")
+    }
     b.to_str() ?? ""
 }
 
@@ -23,10 +159,13 @@ const $NS_ALIASES = {
   "clojure.pprint": "cljs.pprint",
   "clojure.reader": "cljs.reader",
   "clojure.core.async": "cljs.core.async",
+  "clojure.spec.alpha": "cljs.spec.alpha",
+  "clojure.spec.gen.alpha": "cljs.spec.gen.alpha",
+  "clojure.spec.test.alpha": "cljs.spec.test.alpha",
 };
 function ensureNs(name) {
   const canon = $NS_ALIASES[name] || name;
-  if (!$NS[canon]) $NS[canon] = Object.create(null);
+  if (!(canon in $NS)) $NS[canon] = Object.create(null);
   if (canon !== name) $NS[name] = $NS[canon];
   return $NS[canon];
 }
@@ -1954,6 +2093,232 @@ function googFormat(fmt, ...args) {
   });
 }
 
+let $GOOG_LOG_SEQ = 0;
+class $GoogLogRecord {
+  constructor(level, msg, loggerName, opt_time, opt_seq) {
+    this.reset(level, msg, loggerName, opt_time, opt_seq);
+  }
+  reset(level, msg, loggerName, opt_time, opt_seq) {
+    this.time_ = typeof opt_time === "number" ? opt_time : Date.now();
+    this.level_ = level || null;
+    this.msg_ = msg;
+    this.loggerName_ = loggerName || "";
+    this.exception_ = null;
+    this.sequenceNumber_ = typeof opt_seq === "number" ? opt_seq : (++$GOOG_LOG_SEQ);
+  }
+  getLoggerName() { return this.loggerName_; }
+  getException() { return this.exception_; }
+  setException(ex) { this.exception_ = ex; }
+  setLoggerName(name) { this.loggerName_ = name; }
+  getLevel() { return this.level_; }
+  setLevel(level) { this.level_ = level; }
+  getMessage() { return this.msg_; }
+  setMessage(msg) { this.msg_ = msg; }
+  getMillis() { return this.time_; }
+  setMillis(time) { this.time_ = time; }
+  getSequenceNumber() { return this.sequenceNumber_; }
+}
+
+const $GOOG_LOGGERS = Object.create(null);
+function $parentLoggerName(name) {
+  if (!name) return null;
+  const idx = name.lastIndexOf(".");
+  return idx === -1 ? "" : name.slice(0, idx);
+}
+function $getOrCreateLogger(name, opt_level) {
+  const key = name == null ? "" : String(name);
+  let lg = $GOOG_LOGGERS[key];
+  if (!lg) {
+    lg = {
+      name: key,
+      level: key === "" ? { name: "INFO", value: 800 } : null,
+      handlers: [],
+      getName: function() { return this.name; },
+      getLevel: function() { return this.level; },
+      setLevel: function(l) { this.level = l; },
+      getEffectiveLevel: function() { return $effectiveLogLevel(this); },
+      isLoggable: function(lv) { return goog.log.isLoggable(this, lv); },
+      addHandler: function(h) { goog.log.addHandler(this, h); },
+      removeHandler: function(h) { return goog.log.removeHandler(this, h); },
+      logRecord: function(rec) { goog.log.publishLogRecord(this, rec); },
+      log: function(lv, msg, ex) { goog.log.log(this, lv, msg, ex); },
+    };
+    $GOOG_LOGGERS[key] = lg;
+  }
+  if (opt_level !== undefined) {
+    lg.level = opt_level;
+  }
+  return lg;
+}
+function $effectiveLogLevel(logger) {
+  let cur = logger;
+  while (cur) {
+    if (cur.level != null) return cur.level;
+    const parentName = $parentLoggerName(cur.name);
+    if (parentName === null) break;
+    cur = $getOrCreateLogger(parentName);
+  }
+  return goog.log.Level.INFO;
+}
+
+const $LONG_MASK64 = (1n << 64n) - 1n;
+const $LONG_MASK32 = 0xFFFFFFFFn;
+class $GoogLong {
+  constructor(lowBits, highBits) {
+    if (typeof lowBits === "bigint") {
+      this._v = BigInt.asIntN(64, lowBits);
+    } else {
+      const lo = BigInt(lowBits >>> 0);
+      const hi = BigInt((highBits | 0) >>> 0);
+      this._v = BigInt.asIntN(64, (hi << 32n) | lo);
+    }
+  }
+  getLowBits() { return Number(BigInt.asIntN(32, this._v & $LONG_MASK32)); }
+  getLowBitsUnsigned() { return Number(this._v & $LONG_MASK32); }
+  getHighBits() { return Number(BigInt.asIntN(32, (this._v >> 32n) & $LONG_MASK32)); }
+  toInt() { return this.getLowBits(); }
+  toNumber() { return Number(this._v); }
+  toString(opt_radix) { return this._v.toString(opt_radix || 10); }
+  isZero() { return this._v === 0n; }
+  isNegative() { return this._v < 0n; }
+  isOdd() { return (this._v & 1n) === 1n; }
+  equals(other) { return other instanceof $GoogLong && this._v === other._v; }
+  equiv(other) { return this.equals(other); }
+  notEquals(other) { return !this.equals(other); }
+  compare(other) {
+    const ov = other instanceof $GoogLong ? other._v : BigInt(other || 0);
+    return this._v < ov ? -1 : (this._v > ov ? 1 : 0);
+  }
+  lessThan(other) { return this.compare(other) < 0; }
+  lessThanOrEqual(other) { return this.compare(other) <= 0; }
+  greaterThan(other) { return this.compare(other) > 0; }
+  greaterThanOrEqual(other) { return this.compare(other) >= 0; }
+  negate() { return new $GoogLong(-this._v); }
+  add(other) { return new $GoogLong(this._v + (other instanceof $GoogLong ? other._v : BigInt(other || 0))); }
+  subtract(other) { return new $GoogLong(this._v - (other instanceof $GoogLong ? other._v : BigInt(other || 0))); }
+  multiply(other) { return new $GoogLong(this._v * (other instanceof $GoogLong ? other._v : BigInt(other || 0))); }
+  div(other) { return new $GoogLong(this._v / (other instanceof $GoogLong ? other._v : BigInt(other))); }
+  modulo(other) { return new $GoogLong(this._v % (other instanceof $GoogLong ? other._v : BigInt(other))); }
+  not() { return new $GoogLong(~this._v); }
+  and(other) { return new $GoogLong(this._v & other._v); }
+  or(other) { return new $GoogLong(this._v | other._v); }
+  xor(other) { return new $GoogLong(this._v ^ other._v); }
+  shiftLeft(numBits) { return new $GoogLong(this._v << BigInt(numBits & 63)); }
+  shiftRight(numBits) { return new $GoogLong(this._v >> BigInt(numBits & 63)); }
+  shiftRightUnsigned(numBits) {
+    const u = this._v & $LONG_MASK64;
+    return new $GoogLong(u >> BigInt(numBits & 63));
+  }
+  hashCode() { return this.getLowBits() ^ this.getHighBits(); }
+  static fromInt(value) { return new $GoogLong(BigInt(value | 0)); }
+  static fromNumber(value) {
+    if (Number.isNaN(value)) return $GoogLong.ZERO;
+    if (value <= -9223372036854775808) return $GoogLong.MIN_VALUE;
+    if (value + 1 >= 9223372036854775807) return $GoogLong.MAX_VALUE;
+    return new $GoogLong(BigInt(Math.trunc(value)));
+  }
+  static fromBits(lowBits, highBits) { return new $GoogLong(lowBits, highBits); }
+  static fromString(str, opt_radix) {
+    return new $GoogLong($parseBigIntRadix(str, opt_radix));
+  }
+  static getZero() { return $GoogLong.ZERO; }
+  static getOne() { return $GoogLong.ONE; }
+  static getNegOne() { return $GoogLong.NEG_ONE; }
+  static getMaxValue() { return $GoogLong.MAX_VALUE; }
+  static getMinValue() { return $GoogLong.MIN_VALUE; }
+}
+function $parseBigIntRadix(str, opt_radix) {
+  const r = opt_radix || 10;
+  const s = String(str).trim();
+  if (r === 10) return BigInt(s);
+  if (r < 2 || r > 36) throw new Error("Invalid radix: " + r);
+  const neg = s.startsWith("-");
+  const digits = neg ? s.slice(1) : (s.startsWith("+") ? s.slice(1) : s);
+  if (digits.length === 0) throw new Error("Invalid integer string: " + str);
+  let acc = 0n;
+  const br = BigInt(r);
+  for (const ch of digits) {
+    const d = Number.parseInt(ch, r);
+    if (Number.isNaN(d)) throw new Error("Invalid integer string: " + str);
+    acc = acc * br + BigInt(d);
+  }
+  return neg ? -acc : acc;
+}
+$GoogLong.ZERO = new $GoogLong(0n);
+$GoogLong.ONE = new $GoogLong(1n);
+$GoogLong.NEG_ONE = new $GoogLong(-1n);
+$GoogLong.MAX_VALUE = new $GoogLong(0x7FFFFFFFFFFFFFFFn);
+$GoogLong.MIN_VALUE = new $GoogLong(-0x8000000000000000n);
+
+class $GoogInteger {
+  constructor(v) { this._v = typeof v === "bigint" ? v : BigInt(v || 0); }
+  toInt() { return Number(BigInt.asIntN(32, this._v & $LONG_MASK32)); }
+  toNumber() { return Number(this._v); }
+  toString(opt_radix) { return this._v.toString(opt_radix || 10); }
+  isZero() { return this._v === 0n; }
+  isNegative() { return this._v < 0n; }
+  isOdd() { return (this._v & 1n) === 1n; }
+  equals(other) { return other instanceof $GoogInteger && this._v === other._v; }
+  equiv(other) { return this.equals(other); }
+  compare(other) {
+    const ov = other instanceof $GoogInteger ? other._v : BigInt(other || 0);
+    return this._v < ov ? -1 : (this._v > ov ? 1 : 0);
+  }
+  negate() { return new $GoogInteger(-this._v); }
+  add(other) { return new $GoogInteger(this._v + other._v); }
+  subtract(other) { return new $GoogInteger(this._v - other._v); }
+  multiply(other) { return new $GoogInteger(this._v * other._v); }
+  divide(other) { return new $GoogInteger(this._v / other._v); }
+  modulo(other) { return new $GoogInteger(this._v % other._v); }
+  static fromInt(v) { return new $GoogInteger(BigInt(v | 0)); }
+  static fromNumber(v) { return new $GoogInteger(BigInt(Math.trunc(v))); }
+  static fromString(s, opt_radix) {
+    return new $GoogInteger($parseBigIntRadix(s, opt_radix));
+  }
+}
+$GoogInteger.ZERO = new $GoogInteger(0n);
+$GoogInteger.ONE = new $GoogInteger(1n);
+
+let $activeClosureModule = null;
+function beginClosureModule(name) {
+  $activeClosureModule = { name: String(name), legacy: false };
+  if (!(name in $NS)) $NS[name] = {};
+  return $NS[name];
+}
+function endClosureModule(name, exportsVal) {
+  const meta = $activeClosureModule;
+  $activeClosureModule = null;
+  $NS[name] = exportsVal;
+  if (meta && meta.legacy) {
+    goog.exportSymbol(name, exportsVal);
+  }
+  return exportsVal;
+}
+
+function $googProvide(name) {
+  const parts = String(name).split(".");
+  const g = typeof globalThis !== "undefined" ? globalThis : global;
+  if (!g.goog) g.goog = goog;
+  let cur = g;
+  let prefix = "";
+  for (let i = 0; i < parts.length; i++) {
+    const p = parts[i];
+    prefix = i === 0 ? p : (prefix + "." + p);
+    if (i === 0 && p === "goog") {
+      cur = goog;
+      continue;
+    }
+    if (!$NS[prefix]) {
+      $NS[prefix] = (cur[p] != null && typeof cur[p] === "object") ? cur[p] : {};
+    } else if (cur[p] != null && typeof cur[p] === "object" && cur[p] !== $NS[prefix]) {
+      Object.assign($NS[prefix], cur[p]);
+    }
+    cur[p] = $NS[prefix];
+    cur = $NS[prefix];
+  }
+  return cur;
+}
+
 const goog = {
   DEBUG: false,
   object: {
@@ -1984,6 +2349,19 @@ const goog = {
     },
     create: (...args) => { const o = {}; for (let i = 0; i < args.length; i += 2) o[args[i]] = args[i + 1]; return o; },
     setWithReturnValueIfNotSet: (obj, k, f) => (obj != null && k in obj) ? obj[k] : (obj[k] = f()),
+    getValueByKeys: (obj, ...keys) => {
+      const ks = (keys.length === 1 && Array.isArray(keys[0])) ? keys[0] : keys;
+      let cur = obj;
+      for (const k of ks) {
+        if (cur == null) return undefined;
+        cur = cur[k];
+      }
+      return cur;
+    },
+  },
+  math: {
+    Long: $GoogLong,
+    Integer: $GoogInteger,
   },
   string: {
     StringBuffer,
@@ -2102,7 +2480,9 @@ const goog = {
     },
   },
   log: {
-    ENABLED: false,
+    get ENABLED() { return !!goog.debug.LOGGING_ENABLED; },
+    set ENABLED(v) { goog.debug.LOGGING_ENABLED = !!v; },
+    ROOT_LOGGER_NAME: "",
     Level: {
       OFF: { name: "OFF", value: Infinity },
       SHOUT: { name: "SHOUT", value: 1200 },
@@ -2116,27 +2496,62 @@ const goog = {
       ALL: { name: "ALL", value: 0 },
       getPredefinedLevel: (name) => goog.log.Level[String(name).toUpperCase()] || goog.log.Level.INFO,
     },
-    LogRecord: class {
-      constructor(level, msg, loggerName) {
-        this.level_ = level;
-        this.msg_ = msg;
-        this.loggerName_ = loggerName;
+    LogRecord: $GoogLogRecord,
+    getLogger: (name, opt_level) => $getOrCreateLogger(name, opt_level),
+    getRootLogger: () => $getOrCreateLogger(""),
+    setLevel: (logger, level) => { if (logger) logger.level = level; },
+    getLevel: (logger) => logger ? logger.level : null,
+    getEffectiveLevel: (logger) => logger ? $effectiveLogLevel(logger) : goog.log.Level.OFF,
+    isLoggable: (logger, level) => {
+      if (!goog.debug.LOGGING_ENABLED || !logger || !level) return false;
+      const eff = $effectiveLogLevel(logger);
+      return level.value >= eff.value && eff.value !== Infinity;
+    },
+    addHandler: (logger, handler) => {
+      if (!goog.debug.LOGGING_ENABLED && !logger) return;
+      if (logger && typeof handler === "function") {
+        logger.handlers.push(handler);
       }
     },
-    getLogger: (name) => ({ name, level: null, getLevel: function() { return this.level; }, setLevel: function(l) { this.level = l; }, isLoggable: () => false }),
-    setLevel: (logger, level) => { if (logger && logger.setLevel) logger.setLevel(level); },
-    publishLogRecord: () => {},
-    log: () => {},
-    isLoggable: () => false,
-    addHandler: () => {},
-    removeHandler: () => {},
+    removeHandler: (logger, handler) => {
+      if (!logger || !logger.handlers) return false;
+      const idx = logger.handlers.indexOf(handler);
+      if (idx === -1) return false;
+      logger.handlers.splice(idx, 1);
+      return true;
+    },
+    publishLogRecord: (logger, record) => {
+      if (!logger || !record || !goog.log.isLoggable(logger, record.level_)) return;
+      let cur = logger;
+      while (cur) {
+        if (cur.handlers && cur.handlers.length > 0) {
+          for (const h of cur.handlers.slice()) h(record);
+        }
+        const parentName = $parentLoggerName(cur.name);
+        if (parentName === null) break;
+        cur = $getOrCreateLogger(parentName);
+      }
+    },
+    log: (logger, level, msg, opt_exception) => {
+      if (!logger || !goog.log.isLoggable(logger, level)) return;
+      const resolvedMsg = typeof msg === "function" ? msg() : msg;
+      const rec = new $GoogLogRecord(level, resolvedMsg, logger.name);
+      if (opt_exception !== undefined && opt_exception !== null) {
+        rec.setException(opt_exception);
+      }
+      goog.log.publishLogRecord(logger, rec);
+    },
+    error: (logger, msg, opt_ex) => goog.log.log(logger, goog.log.Level.SEVERE, msg, opt_ex),
+    warning: (logger, msg, opt_ex) => goog.log.log(logger, goog.log.Level.WARNING, msg, opt_ex),
+    info: (logger, msg, opt_ex) => goog.log.log(logger, goog.log.Level.INFO, msg, opt_ex),
+    fine: (logger, msg, opt_ex) => goog.log.log(logger, goog.log.Level.FINE, msg, opt_ex),
   },
   debug: {
-    Console: class { setCapturing() {} },
-    DivConsole: class {},
-    FancyWindow: class {},
-    LogRecord: class {},
-    logger: {},
+    Console: class { setCapturing() {} static autoInstall() {} },
+    DivConsole: class { setCapturing() {} },
+    FancyWindow: class { setEnabled() {} setCapturing() {} },
+    LogRecord: $GoogLogRecord,
+    logger: { Level: null },
     LOGGING_ENABLED: false,
   },
   date: (() => {
@@ -2252,6 +2667,10 @@ const goog = {
       }
       clone() { return UtcDateTime.fromTimestamp(this.getTime()); }
       static fromTimestamp(ts) { const d = new UtcDateTime(); d.setTime(ts); return d; }
+      static fromIsoString(s) {
+        const ts = Date.parse(String(s));
+        return Number.isNaN(ts) ? null : UtcDateTime.fromTimestamp(ts);
+      }
     }
     return {
       Interval,
@@ -2274,7 +2693,11 @@ const goog = {
       decodeString: (s) => Buffer.from(String(s), "base64").toString("utf8"),
     },
   },
-  Uri: class { constructor(s) { this.s = s || ""; } toString() { return this.s; } },
+  Uri: class GoogUri {
+    constructor(s) { this.s = s || ""; }
+    toString() { return this.s; }
+    static parse(u) { return u instanceof GoogUri ? u : new GoogUri(String(u ?? "")); }
+  },
   getUid: (() => {
     let uid = 1;
     const wm = new WeakMap();
@@ -2292,7 +2715,111 @@ const goog = {
   isBoolean: (x) => typeof x === "boolean",
   isArray: (x) => Array.isArray(x),
   isObject: (x) => x != null && (typeof x === "object" || typeof x === "function"),
+  global: typeof globalThis !== "undefined" ? globalThis : global,
+  getObjectByName: (name, opt_obj) => {
+    let cur = opt_obj || (typeof globalThis !== "undefined" ? globalThis : global);
+    for (const part of String(name).split(".")) {
+      if (cur == null) return null;
+      cur = cur[part];
+    }
+    return cur === undefined ? null : cur;
+  },
+  provide: (name) => $googProvide(name),
+  require: (name) => {
+    const s = String(name);
+    if (s === "goog") return goog;
+    if (s.startsWith("goog.")) return goog.getObjectByName(s);
+    return (s in $NS) ? $NS[s] : ensureNs(s);
+  },
+  scope: (fn) => fn.call(typeof globalThis !== "undefined" ? globalThis : global),
+  exportSymbol: (publicPath, object, opt_objectToExportTo) => {
+    const parts = String(publicPath).split(".");
+    let cur = opt_objectToExportTo || (typeof globalThis !== "undefined" ? globalThis : global);
+    for (let i = 0; i < parts.length - 1; i++) {
+      const p = parts[i];
+      if (cur[p] == null) cur[p] = {};
+      cur = cur[p];
+    }
+    if (parts.length > 0) cur[parts[parts.length - 1]] = object;
+  },
+  exportProperty: (object, publicName, symbol) => {
+    if (object != null) object[publicName] = symbol;
+  },
+  inherits: (childCtor, parentCtor) => {
+    function tempCtor() {}
+    tempCtor.prototype = parentCtor.prototype;
+    childCtor.superClass_ = parentCtor.prototype;
+    childCtor.prototype = new tempCtor();
+    childCtor.prototype.constructor = childCtor;
+  },
+  module: Object.assign(
+    function(name) {
+      const s = String(name);
+      if (!(s in $NS)) $NS[s] = {};
+      return $NS[s];
+    },
+    {
+      get: (name) => {
+        const s = String(name);
+        return (s in $NS) ? $NS[s] : null;
+      },
+      declareLegacyNamespace: () => {
+        if ($activeClosureModule) {
+          $activeClosureModule.legacy = true;
+          $googProvide($activeClosureModule.name);
+        }
+      },
+    }
+  ),
+  constructNamespace_: (name) => $googProvide(name),
+  globalEval: (code) => (0, eval)(code),
+  userAgent: {
+    IE: false, EDGE: false, GECKO: false, WEBKIT: false, OPERA: false, SAFARI: false,
+    PLATFORM: "", VERSION: "",
+    product: { CHROME: false },
+    getUserAgentString: () => (typeof navigator !== "undefined" && navigator && navigator.userAgent) ? navigator.userAgent : "",
+  },
+  labs: {
+    userAgent: {
+      browser: {
+        isFirefox: () => false,
+        isChrome: () => false,
+        isEdge: () => false,
+        isEdgeChromium: () => false,
+        isVersionOrHigher: () => false,
+      },
+    },
+  },
+  dom: {
+    classlist: { add: () => {}, remove: () => {}, contains: () => false, toggle: () => false },
+    forms: { getValue: () => null, setValue: () => {} },
+    vendor: { getVendorPrefix: () => "" },
+    createDom: () => ({}),
+    contains: () => false,
+    removeChildren: () => {},
+    removeNode: () => {},
+    replaceNode: () => {},
+    insertSiblingAfter: () => {},
+    insertSiblingBefore: () => {},
+    getAncestorByClass: () => null,
+    getAncestorByTagNameAndClass: () => null,
+    getNextElementSibling: () => null,
+    getPreviousElementSibling: () => null,
+    getParentElement: () => null,
+    getViewportSize: () => ({ width: 0, height: 0 }),
+    childrenToNode_: () => {},
+  },
+  style: {
+    setStyle: () => {},
+    getSize: () => ({ width: 0, height: 0 }),
+    getPosition: () => ({ x: 0, y: 0 }),
+    getClientPosition: () => ({ x: 0, y: 0 }),
+    getPageOffset: () => ({ x: 0, y: 0 }),
+  },
 };
+goog.debug.logger.Level = goog.log.Level;
+goog.debug.Console.instance = null;
+if (goog.global && !goog.global.goog) goog.global.goog = goog;
 
 // ---- Complete `cljs.core` namespace ----
 const core = ensureNs("cljs.core");
@@ -3253,7 +3780,7 @@ function npmDefault(mod) {
 }
 
 module.exports = {
-  $NS, ensureNs, truth, kw, sym, vecLit, listLit, mapLit, setLit,
+  $NS, ensureNs, beginClosureModule, endClosureModule, truth, kw, sym, vecLit, listLit, mapLit, setLit,
   invoke, apply, defProtocol, extendType, protoCall, satisfies,
   makeMultiFn, makeReify, arraySeq, npmDefault, equiv, hash,
   core, goog, Keyword, Sym, UUID, PersistentVector, PersistentMap, PersistentSet, PersistentList, MapEntry,

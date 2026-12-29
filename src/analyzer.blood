@@ -12,6 +12,7 @@ priv struct AnalyzeCtx {
     diagnostics: Vec<cljs_ts.span.Diagnostic>
     gen_id: u64
     already_pre_expanded: bool = false
+    reader_features: Vec<str> = ["cljs", "cljs-release"]
 }
 
 priv fn AnalyzeCtx.fresh_local(mut a: AnalyzeCtx, prefix: str) -> str {
@@ -638,13 +639,274 @@ priv fn extract_arglists_from_meta(pool: cljs_ts.edn.FormPool, meta_id: u32) -> 
     out
 }
 
+priv struct JsStarParsed {
+    segments: Vec<str>
+    inners: Vec<str>
+    is_debugger: bool
+    has_line_comment: bool
+    unclosed: bool
+}
+
+priv fn find_js_star_close_brace(b: [u8], start_after_open: u64) -> Option<u64> {
+    let n = b.len()
+    let depth: u64 = 1
+    let q = start_after_open
+    while q < n {
+        let c = b[q]
+        if c == '"' {
+            q += 1
+            while q < n && b[q] != '"' {
+                if b[q] == '\\' && q + 1 < n { q += 2 } else { q += 1 }
+            }
+            if q < n { q += 1 }
+            continue
+        }
+        if c == '\\' && q + 1 < n {
+            q += 2
+            continue
+        }
+        if c == ';' {
+            while q < n && b[q] != '\n' { q += 1 }
+            continue
+        }
+        if c == '{' {
+            depth += 1
+        } else if c == '}' {
+            depth -= 1
+            if depth == 0 {
+                return .Some(q)
+            }
+        }
+        q += 1
+    }
+    .None
+}
+
+priv fn js_char_is_ident(c: u8) -> bool {
+    (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '$'
+}
+
+priv fn parse_js_star_template(tmpl: str) -> JsStarParsed {
+    let b: [u8] = tmpl
+    let n = b.len()
+    let has_line_comment = false
+    let segments: Vec<str> = []
+    let inners: Vec<str> = []
+    let last_code_seg_idx: Option<u64> = .None
+    let last_code_off_in_seg: u64 = 0
+    let last_was_placeholder = false
+    let can_start_regex = true
+    let code_only = std.bytes.Bytes.new()
+    let seg_start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let c = b[i]
+        // `~{...}` CLJS meta-interpolation is recognized in executable JS and template/regex expressions
+        if c == '~' && i + 1 < n && b[i + 1] == '{' {
+            let .Some(close_idx) = find_js_star_close_brace(b, i + 2) else {
+                return JsStarParsed { segments: [], inners: [], is_debugger: false, has_line_comment, unclosed: true }
+            }
+            let sv: view str = tmpl[seg_start..i]
+            let iv: view str = tmpl[(i + 2)..close_idx]
+            segments.push(sv.to_owned())
+            inners.push(iv.to_owned())
+            last_was_placeholder = true
+            can_start_regex = false
+            code_only.push_str("~{}")
+            i = close_idx + 1
+            seg_start = i
+            continue
+        }
+        if c == '/' && i + 1 < n && b[i + 1] == '/' {
+            has_line_comment = true
+            i += 2
+            while i < n && b[i] != '\n' { i += 1 }
+            continue
+        }
+        if c == '/' && i + 1 < n && b[i + 1] == '*' {
+            i += 2
+            let closed_cmt = false
+            while i + 1 < n {
+                if b[i] == '*' && b[i + 1] == '/' {
+                    closed_cmt = true
+                    i += 2
+                    break
+                }
+                i += 1
+            }
+            if !closed_cmt {
+                return JsStarParsed { segments: [], inners: [], is_debugger: false, has_line_comment, unclosed: true }
+            }
+            continue
+        }
+        if c == '/' && can_start_regex {
+            // JS RegExp literal `/.../flags` (respecting `\` escapes and `[...]` character classes)
+            last_code_seg_idx = .Some(segments.len())
+            last_code_off_in_seg = i - seg_start
+            last_was_placeholder = false
+            code_only.push_byte(c)
+            i += 1
+            let in_class = false
+            let closed_re = false
+            while i < n {
+                let rc = b[i]
+                if rc == '\n' || rc == '\r' { break }
+                if rc == '~' && i + 1 < n && b[i + 1] == '{' {
+                    let .Some(close_idx) = find_js_star_close_brace(b, i + 2) else {
+                        return JsStarParsed { segments: [], inners: [], is_debugger: false, has_line_comment, unclosed: true }
+                    }
+                    let sv: view str = tmpl[seg_start..i]
+                    let iv: view str = tmpl[(i + 2)..close_idx]
+                    segments.push(sv.to_owned())
+                    inners.push(iv.to_owned())
+                    code_only.push_str("~{}")
+                    i = close_idx + 1
+                    seg_start = i
+                    continue
+                }
+                if rc == '\\' && i + 1 < n {
+                    code_only.push_byte(b[i])
+                    code_only.push_byte(b[i + 1])
+                    i += 2
+                    continue
+                }
+                if rc == '[' && !in_class {
+                    in_class = true
+                } else if rc == ']' && in_class {
+                    in_class = false
+                } else if rc == '/' && !in_class {
+                    closed_re = true
+                    last_code_seg_idx = .Some(segments.len())
+                    last_code_off_in_seg = i - seg_start
+                    code_only.push_byte(rc)
+                    i += 1
+                    while i < n && ((b[i] >= 'a' && b[i] <= 'z') || (b[i] >= 'A' && b[i] <= 'Z')) {
+                        last_code_seg_idx = .Some(segments.len())
+                        last_code_off_in_seg = i - seg_start
+                        code_only.push_byte(b[i])
+                        i += 1
+                    }
+                    break
+                }
+                code_only.push_byte(rc)
+                i += 1
+            }
+            if !closed_re {
+                return JsStarParsed { segments: [], inners: [], is_debugger: false, has_line_comment, unclosed: true }
+            }
+            can_start_regex = false
+            continue
+        }
+        if c == '"' || c == '\'' || c == '`' {
+            let q = c
+            last_code_seg_idx = .Some(segments.len())
+            last_code_off_in_seg = i - seg_start
+            last_was_placeholder = false
+            code_only.push_byte(c)
+            i += 1
+            let closed_q = false
+            while i < n {
+                if b[i] == '~' && i + 1 < n && b[i + 1] == '{' {
+                    let .Some(close_idx) = find_js_star_close_brace(b, i + 2) else {
+                        return JsStarParsed { segments: [], inners: [], is_debugger: false, has_line_comment, unclosed: true }
+                    }
+                    let sv: view str = tmpl[seg_start..i]
+                    let iv: view str = tmpl[(i + 2)..close_idx]
+                    segments.push(sv.to_owned())
+                    inners.push(iv.to_owned())
+                    code_only.push_str("~{}")
+                    i = close_idx + 1
+                    seg_start = i
+                    continue
+                }
+                if b[i] == '\\' && i + 1 < n {
+                    code_only.push_byte(b[i])
+                    code_only.push_byte(b[i + 1])
+                    i += 2
+                    continue
+                }
+                if q != '`' && (b[i] == '\n' || b[i] == '\r') {
+                    break
+                }
+                if b[i] == q {
+                    closed_q = true
+                    last_code_seg_idx = .Some(segments.len())
+                    last_code_off_in_seg = i - seg_start
+                    last_was_placeholder = false
+                    code_only.push_byte(b[i])
+                    i += 1
+                    break
+                }
+                code_only.push_byte(b[i])
+                i += 1
+            }
+            if !closed_q {
+                return JsStarParsed { segments: [], inners: [], is_debugger: false, has_line_comment, unclosed: true }
+            }
+            can_start_regex = false
+            continue
+        }
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+            code_only.push_byte(c)
+            i += 1
+            continue
+        }
+        if js_char_is_ident(c) {
+            let word_start = i
+            while i < n && js_char_is_ident(b[i]) {
+                last_code_seg_idx = .Some(segments.len())
+                last_code_off_in_seg = i - seg_start
+                last_was_placeholder = false
+                code_only.push_byte(b[i])
+                i += 1
+            }
+            let wv: view str = tmpl[word_start..i]
+            let w = wv.to_owned()
+            can_start_regex = w == "return" || w == "typeof" || w == "void" || w == "delete" ||
+                w == "throw" || w == "new" || w == "in" || w == "instanceof" || w == "case" || w == "yield" || w == "await"
+            continue
+        }
+        last_code_seg_idx = .Some(segments.len())
+        last_code_off_in_seg = i - seg_start
+        last_was_placeholder = false
+        can_start_regex = !(c == ')' || c == ']')
+        code_only.push_byte(c)
+        i += 1
+    }
+    let tail_v: view str = tmpl[seg_start..n]
+    segments.push(tail_v.to_owned())
+
+    if !last_was_placeholder && (last_code_seg_idx is .Some(sidx)) && sidx < segments.len() {
+        let seg_s = segments[sidx].clone()
+        if last_code_off_in_seg < seg_s.len() && seg_s.byte(last_code_off_in_seg) == ';' {
+            let out = std.bytes.Bytes.with_capacity(seg_s.len())
+            let pre: view str = seg_s[0..last_code_off_in_seg]
+            let post: view str = seg_s[(last_code_off_in_seg + 1)..seg_s.len()]
+            out.push_str(pre)
+            out.push_str(post)
+            segments[sidx] = out.to_str() ?? seg_s
+        }
+    }
+
+    let code_trimmed = (code_only.to_str() ?? "").trim()
+    let is_debugger = code_trimmed == "debugger" || code_trimmed == "debugger;"
+
+    JsStarParsed {
+        segments
+        inners
+        is_debugger
+        has_line_comment
+        unclosed: false
+    }
+}
+
 priv fn normalize_special_head(raw_head_sym: str, locals: Map<str, str>) -> str {
     if raw_head_sym.starts_with("cljs.core/") || raw_head_sym.starts_with("clojure.core/") {
         let sl = raw_head_sym.find("/") catch { NotFound { .. } => 0u64 }
         let sv: view str = raw_head_sym[(sl + 1)..raw_head_sym.len()]
         let short = sv.to_owned()
         match short {
-            "ns" | "defmacro" | "exists?" | "quote" | "var" | "do" | "if" |
+            "ns" | "defmacro" | "exists?" | "js*" | "quote" | "var" | "do" | "if" |
             "let*" | "let" | "loop*" | "loop" | "recur" | "fn*" | "fn" | "letfn" | "letfn*" |
             "def" | "set!" | "throw" | "try" | "case" | "new" | "." |
             "defmulti" | "defmethod" | "defprotocol" | "deftype" | "defrecord" | "reify" |
@@ -654,7 +916,7 @@ priv fn normalize_special_head(raw_head_sym: str, locals: Map<str, str>) -> str 
     }
     if !raw_head_sym.contains("/") && locals.contains(raw_head_sym) {
         match raw_head_sym {
-            "let" | "loop" | "fn" | "case" => return ""
+            "let" | "loop" | "fn" | "case" | "js*" => return ""
             _ => ()
         }
     }
@@ -709,7 +971,11 @@ priv fn analyze_expr(
                 }
             }
             if sns == "js" {
-                return a.exprs.add(cljs_ts.ir.ExprKind.JsGlobal { path: sname }, span)
+                if sname.starts_with("cljs.core.") && sname.len() > 10 {
+                    let tv: view str = sname[10..sname.len()]
+                    return a.exprs.add(cljs_ts.ir.ExprKind.VarRef { ns: "cljs.core", name: tv.to_owned() }, span)
+                }
+                return a.exprs.add(cljs_ts.ir.ExprKind.JsGlobal { path: cljs_ts.local_js.munge_js_prop_path(sname) }, span)
             }
             if sns.is_empty() && sname == "this" {
                 return a.exprs.add(cljs_ts.ir.ExprKind.JsGlobal { path: "this" }, span)
@@ -722,6 +988,14 @@ priv fn analyze_expr(
                 }
                 if a.npm_alias_map.lookup(sns) is .Some(pair) {
                     return a.exprs.add(cljs_ts.ir.ExprKind.NpmRef { pkg_var: pair.0, prop: sname }, span)
+                }
+                if a.decl.imports.lookup(sns) is .Some(full_cls) {
+                    let mp = cljs_ts.local_js.munge_js_prop_path(sname)
+                    return a.exprs.add(cljs_ts.ir.ExprKind.JsGlobal { path: "${full_cls}.${mp}" }, span)
+                }
+                if sns == "Math" && !a.decl.aliases.contains("Math") && !locals.contains("Math") {
+                    let mp = cljs_ts.local_js.munge_js_prop_path(sname)
+                    return a.exprs.add(cljs_ts.ir.ExprKind.JsGlobal { path: "Math.${mp}" }, span)
                 }
                 if sns.starts_with("goog.") || sns == "goog" {
                     return a.exprs.add(cljs_ts.ir.ExprKind.JsGlobal { path: "$sns.$sname" }, span)
@@ -801,20 +1075,156 @@ priv fn analyze_expr(
             if head_sym == "ns" || head_sym == "defmacro" {
                 return a.exprs.add(cljs_ts.ir.ExprKind.Nil, span)
             }
+            if head_sym == "js*" {
+                if litems.len() < 2 {
+                    a.diagnostics.push(cljs_ts.span.Diagnostic {
+                        severity: cljs_ts.span.Severity.Error
+                        phase: cljs_ts.span.Phase.Analyze
+                        ns: a.ns.clone()
+                        construct: "js*"
+                        message: "js* requires a string literal template as its first argument"
+                        context: "js*"
+                        span
+                    })
+                    return a.exprs.add(cljs_ts.ir.ExprKind.Nil, span)
+                }
+                let .Some(tmpl) = pool.str_val(litems[1]) else {
+                    a.diagnostics.push(cljs_ts.span.Diagnostic {
+                        severity: cljs_ts.span.Severity.Error
+                        phase: cljs_ts.span.Phase.Analyze
+                        ns: a.ns.clone()
+                        construct: "js*"
+                        message: "js* requires a string literal template as its first argument"
+                        context: "js*"
+                        span
+                    })
+                    return a.exprs.add(cljs_ts.ir.ExprKind.Nil, span)
+                }
+                let parsed_tmpl = parse_js_star_template(tmpl)
+                if parsed_tmpl.unclosed {
+                    a.diagnostics.push(cljs_ts.span.Diagnostic {
+                        severity: cljs_ts.span.Severity.Error
+                        phase: cljs_ts.span.Phase.Analyze
+                        ns: a.ns.clone()
+                        construct: "js*"
+                        message: "unterminated ~{...} interpolation in js* template"
+                        context: tmpl
+                        span
+                    })
+                    return a.exprs.add(cljs_ts.ir.ExprKind.Nil, span)
+                }
+                let js_args: Vec<u32> = []
+                if litems.len() > 2 {
+                    for ai in 2..litems.len() {
+                        js_args.push(analyze_expr(mut a, mut pool, litems[ai], locals))
+                    }
+                    let has_nonempty_inner = for ii in 0..parsed_tmpl.inners.len() {
+                        if !parsed_tmpl.inners[ii].trim().is_empty() { break true }
+                    } else { false }
+                    if has_nonempty_inner {
+                        a.diagnostics.push(cljs_ts.span.Diagnostic {
+                            severity: cljs_ts.span.Severity.Error
+                            phase: cljs_ts.span.Phase.Analyze
+                            ns: a.ns.clone()
+                            construct: "js*"
+                            message: "positional js* call requires empty ~{} placeholders"
+                            context: tmpl.clone()
+                            span
+                        })
+                    } else if js_args.len() != parsed_tmpl.inners.len() {
+                        a.diagnostics.push(cljs_ts.span.Diagnostic {
+                            severity: cljs_ts.span.Severity.Error
+                            phase: cljs_ts.span.Phase.Analyze
+                            ns: a.ns.clone()
+                            construct: "js*"
+                            message: "js* template has ${parsed_tmpl.inners.len()} ~{} placeholder(s) but received ${js_args.len()} argument(s)"
+                            context: tmpl
+                            span
+                        })
+                    }
+                } else {
+                    for ii in 0..parsed_tmpl.inners.len() {
+                        let inner = parsed_tmpl.inners[ii].trim()
+                        if inner.is_empty() {
+                            a.diagnostics.push(cljs_ts.span.Diagnostic {
+                                severity: cljs_ts.span.Severity.Error
+                                phase: cljs_ts.span.Phase.Analyze
+                                ns: a.ns.clone()
+                                construct: "js*"
+                                message: "js* placeholder ~{} is missing an argument"
+                                context: tmpl.clone()
+                                span
+                            })
+                            js_args.push(a.exprs.add(cljs_ts.ir.ExprKind.Nil, span))
+                        } else {
+                            let parsed_opt: Option<Vec<u32>> = try {
+                                .Some(cljs_ts.reader.read_all(inner, span.file_id, a.reader_features, mut pool)?)
+                            } catch {
+                                cljs_ts.reader.ReadError { .. } => .None
+                            }
+                            if (parsed_opt is .Some(parsed)) && parsed.len() == 1 {
+                                let saved_pre = a.already_pre_expanded
+                                a.already_pre_expanded = false
+                                let ae = analyze_expr(mut a, mut pool, parsed[0], locals)
+                                a.already_pre_expanded = saved_pre
+                                js_args.push(ae)
+                            } else {
+                                a.diagnostics.push(cljs_ts.span.Diagnostic {
+                                    severity: cljs_ts.span.Severity.Error
+                                    phase: cljs_ts.span.Phase.Analyze
+                                    ns: a.ns.clone()
+                                    construct: "js*"
+                                    message: "js* ~{...} interpolation must contain exactly one valid ClojureScript expression"
+                                    context: inner
+                                    span
+                                })
+                                js_args.push(a.exprs.add(cljs_ts.ir.ExprKind.Nil, span))
+                            }
+                        }
+                    }
+                }
+                return a.exprs.add(
+                    cljs_ts.ir.ExprKind.JsRaw {
+                        segments: move parsed_tmpl.segments
+                        args: move js_args
+                        is_debugger: parsed_tmpl.is_debugger
+                        has_line_comment: parsed_tmpl.has_line_comment
+                    },
+                    span,
+                )
+            }
             if head_sym == "exists?" || head_sym == "cljs.core/exists?" {
                 if litems.len() >= 2 {
                     let sym_name = pool.sym_full_name(litems[1]) ?? ""
-                    let p = if sym_name.starts_with("js/") {
+                    if sym_name.starts_with("js/") {
                         let v: view str = sym_name[3..sym_name.len()]
-                        v.to_owned()
-                    } else if sym_name.contains("/") {
+                        let tail = v.to_owned()
+                        if tail.starts_with("cljs.core.") && tail.len() > 10 {
+                            let cv: view str = tail[10..tail.len()]
+                            return a.exprs.add(cljs_ts.ir.ExprKind.ExistsVar { ns: "cljs.core", name: cv.to_owned() }, span)
+                        }
+                        return a.exprs.add(cljs_ts.ir.ExprKind.Exists { path: cljs_ts.local_js.munge_js_prop_path(tail) }, span)
+                    }
+                    if sym_name.contains("/") {
                         let parts = sym_name.split("/")
                         if parts.len() == 2 {
+                            if a.decl.imports.lookup(parts[0]) is .Some(full_cls) {
+                                let p = "${full_cls}.${cljs_ts.local_js.munge_js_prop_path(parts[1])}"
+                                return a.exprs.add(cljs_ts.ir.ExprKind.Exists { path: p }, span)
+                            }
+                            if parts[0] == "Math" && !a.decl.aliases.contains("Math") && !locals.contains("Math") {
+                                let p = "Math.${cljs_ts.local_js.munge_js_prop_path(parts[1])}"
+                                return a.exprs.add(cljs_ts.ir.ExprKind.Exists { path: p }, span)
+                            }
                             let (rns, rnm) = resolve_var(a, parts[0], parts[1])
-                            if rns.starts_with("goog.") || rns == "goog" { "$rns.$rnm" } else { sym_name }
-                        } else { sym_name }
-                    } else { sym_name }
-                    return a.exprs.add(cljs_ts.ir.ExprKind.Exists { path: p }, span)
+                            if rns.starts_with("goog.") || rns == "goog" {
+                                let p = "${rns}.${cljs_ts.local_js.munge_js_prop_path(rnm)}"
+                                return a.exprs.add(cljs_ts.ir.ExprKind.Exists { path: p }, span)
+                            }
+                            return a.exprs.add(cljs_ts.ir.ExprKind.ExistsVar { ns: rns, name: rnm }, span)
+                        }
+                    }
+                    return a.exprs.add(cljs_ts.ir.ExprKind.Exists { path: cljs_ts.local_js.munge_js_prop_path(sym_name) }, span)
                 }
                 return a.exprs.add(cljs_ts.ir.ExprKind.Bool { val: false }, span)
             }
@@ -1002,6 +1412,9 @@ priv fn analyze_expr(
                 let fin_e = if finally_forms.len() > 0 {
                     analyze_body(mut a, mut pool, finally_forms, locals, span)
                 } else { cljs_ts.ir.NO_EXPR }
+                if catch_unique.is_empty() && fin_e == cljs_ts.ir.NO_EXPR {
+                    return body_e
+                }
                 return a.exprs.add(cljs_ts.ir.ExprKind.Try { body: body_e, catch_var: catch_unique, catch_body: catch_e, finally_body: fin_e }, span)
             }
             if head_sym == "case" && litems.len() >= 2 {
@@ -2099,12 +2512,33 @@ priv fn finish_analyze_unit(
 
 /// Analyzes a single parsed namespace unit into a shared `NsIr` (zero-config pure entry point).
 pub fn analyze_unit(move unit: cljs_ts.ns_graph.ParsedUnit) -> cljs_ts.ir.NsIr {
+    if unit.is_closure_js {
+        return cljs_ts.ir.NsIr {
+            ns: move unit.ns
+            rel_path: move unit.rel_path
+            disk_dir: move unit.disk_dir
+            source_path: move unit.source_path
+            source_text: move unit.source_text
+            source_hash: unit.source_hash
+            is_closure_js: true
+            closure_is_module: unit.closure_is_module
+            decl: move unit.decl
+            pool: move unit.pool
+            exprs: cljs_ts.ir.ExprPool.new()
+            top_exprs: []
+            defs: []
+            schema_defs: []
+            defined_vars: Set.new()
+            diagnostics: []
+        }
+    }
     let npm_alias_map = build_npm_alias_map(unit.decl)
     let ns_name = unit.ns.clone()
     let pool = move unit.pool
     let forms = move unit.forms
     let inlined_res = move unit.inlined_resources
     let decl_for_exp = unit.decl.clone()
+    let r_feats = move unit.reader_features
     let hdr = UnitHeader {
         ns: move unit.ns
         rel_path: move unit.rel_path
@@ -2131,6 +2565,7 @@ pub fn analyze_unit(move unit: cljs_ts.ns_graph.ParsedUnit) -> cljs_ts.ir.NsIr {
         npm_alias_map: move npm_alias_map
         diagnostics: []
         gen_id: 0
+        reader_features: move r_feats
     }
     finish_analyze_unit(move hdr, move pool, forms, move a)
 }
@@ -2142,8 +2577,23 @@ pub fn analyze_unit_with_env(
     cp: cljs_ts.classpath.Classpath,
     mut macro_env: cljs_ts.clj_eval.MacroEnv,
 ) -> cljs_ts.ir.NsIr needs { std.sys.Fs } {
+    analyze_unit_with_env_and_defines(move unit, cfg, Map.new(), cp, mut macro_env)
+}
+
+/// Analyzes a single parsed namespace unit with `ProjectConfig`, `:closure-defines`, and classpath `MacroEnv`.
+pub fn analyze_unit_with_env_and_defines(
+    move unit: cljs_ts.ns_graph.ParsedUnit,
+    cfg: cljs_ts.project_config.ProjectConfig,
+    closure_defines: Map<str, cljs_ts.project_config.DefineVal>,
+    cp: cljs_ts.classpath.Classpath,
+    mut macro_env: cljs_ts.clj_eval.MacroEnv,
+) -> cljs_ts.ir.NsIr needs { std.sys.Fs } {
+    if unit.is_closure_js {
+        return analyze_unit(move unit)
+    }
     if cp.files.len() == 0 && cfg.schema_registrars.len() == 0 &&
-       cfg.malli_defn_ns.len() <= 1 && cfg.malli_registry_ns.len() <= 1 {
+       cfg.malli_defn_ns.len() <= 1 && cfg.malli_registry_ns.len() <= 1 &&
+       closure_defines.len() == 0 {
         return analyze_unit(move unit)
     }
     let npm_alias_map = build_npm_alias_map(unit.decl)
@@ -2151,6 +2601,7 @@ pub fn analyze_unit_with_env(
     let pool = move unit.pool
     let forms = move unit.forms
     let inlined_res = move unit.inlined_resources
+    let r_feats = move unit.reader_features
     let decl_for_exp = unit.decl.clone()
     let hdr = UnitHeader {
         ns: move unit.ns
@@ -2171,6 +2622,9 @@ pub fn analyze_unit_with_env(
         cfg.malli_registry_ns,
         self_macros,
     )
+    if closure_defines.len() > 0 {
+        exp_ctx.set_closure_defines(closure_defines)
+    }
     let a = AnalyzeCtx {
         ns: ns_name
         decl: hdr.decl.clone()
@@ -2182,6 +2636,7 @@ pub fn analyze_unit_with_env(
         npm_alias_map: move npm_alias_map
         diagnostics: []
         gen_id: 0
+        reader_features: move r_feats
     }
 
     // 1. Capture any configured `:schema-registrars` calls before `doseq` is lowered into `loop*`

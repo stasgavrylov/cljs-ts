@@ -9,6 +9,7 @@ pub struct ExpandCtx {
     malli_defn_ns: Set<str>
     malli_registry_ns: Set<str>
     self_macros: Set<str>
+    closure_defines: Map<str, cljs_ts.project_config.DefineVal> = Map.new()
 }
 
 pub fn ExpandCtx.new(ns: str, move decl: cljs_ts.ns_graph.NsDecl) -> ExpandCtx {
@@ -68,6 +69,13 @@ pub fn ExpandCtx.with_project_config(
     }
 }
 
+pub fn ExpandCtx.set_closure_defines(
+    mut ctx: ExpandCtx,
+    defines: Map<str, cljs_ts.project_config.DefineVal>,
+) {
+    ctx.closure_defines = defines.clone()
+}
+
 pub fn ExpandCtx.gensym(mut ctx: ExpandCtx, mut pool: cljs_ts.edn.FormPool, prefix: str, span: cljs_ts.span.Span) -> u32 {
     ctx.gensym_counter += 1
     let n = ctx.gensym_counter
@@ -107,7 +115,8 @@ pub fn resolve_head(ctx: ExpandCtx, pool: cljs_ts.edn.FormPool, head_id: u32) ->
             if ctx.decl.refers.lookup(name) is .Some(pair) {
                 return .Some((pair.0, pair.1))
             }
-            if is_self_macro(ctx.ns, name) || ctx.self_macros.contains(name) {
+            if is_self_macro(ctx.ns, name) ||
+               (ctx.self_macros.contains(name) && (!is_core_builtin_macro_name(name) || ctx.decl.excluded_core.contains(name))) {
                 return .Some((ctx.ns.clone(), name.clone()))
             }
             if !ctx.decl.excluded_core.contains(name) {
@@ -1278,7 +1287,28 @@ priv fn macroexpand_1_resolved(
             }
             "goog-define" => {
                 if items.len() >= 3 {
-                    return (mk_call(mut pool, "", "def", [items[1], items[2]], span), true)
+                    let vname = pool.sym_full_name(items[1]) ?? ""
+                    let default_form = items[items.len() - 1]
+                    let k_slash = "${ctx.ns}/$vname"
+                    let k_dot = "${ctx.ns}.$vname"
+                    let k_munged_slash = "${cljs_ts.munge.munge_ns(ctx.ns)}/${cljs_ts.munge.munge_ident(vname)}"
+                    let k_munged = "${cljs_ts.munge.munge_ns(ctx.ns)}.${cljs_ts.munge.munge_ident(vname)}"
+                    let ov_opt: Option<cljs_ts.project_config.DefineVal> =
+                        if ctx.closure_defines.lookup(k_slash) is .Some(v) { .Some(v) }
+                        else if ctx.closure_defines.lookup(k_dot) is .Some(v) { .Some(v) }
+                        else if ctx.closure_defines.lookup(k_munged_slash) is .Some(v) { .Some(v) }
+                        else if ctx.closure_defines.lookup(k_munged) is .Some(v) { .Some(v) }
+                        else { .None }
+                    let val_form = match move ov_opt {
+                        .Some(dv) => match move dv {
+                            .Bool { val } => pool.add(cljs_ts.edn.FormKind.Bool { val }, span)
+                            .Int { raw } => pool.add(cljs_ts.edn.FormKind.Int { raw }, span)
+                            .Float { raw } => pool.add(cljs_ts.edn.FormKind.Float { raw }, span)
+                            .Str { val } => pool.add(cljs_ts.edn.FormKind.Str { val }, span)
+                        }
+                        .None => default_form
+                    }
+                    return (mk_call(mut pool, "", "def", [items[1], val_form], span), true)
                 }
                 return (mk_nil(mut pool, span), true)
             }

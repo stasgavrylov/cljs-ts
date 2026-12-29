@@ -29,14 +29,36 @@ priv fn println_out(s: str) needs { std.sys.Stdio } {
 
 pub struct CompileOptions {
     build_id: str = ""
+    mode: str = "release"
+    has_explicit_features: bool = false
+    explicit_features: Vec<str> = []
+    cli_defines: Vec<(str, cljs_ts.project_config.DefineVal)> = []
     explicit_entries: Vec<str> = []
     config_file: str = ""
     emit_source_maps: bool = false
     source_maps_override: Option<bool> = .None
+    dts_enabled_override: Option<bool> = .None
+    dts_out_dir: str = ""
     print_timings: bool = false
     readonly_dts: bool = false
     shared_dts_name: str = ""
     extra_opaque: Vec<str> = []
+}
+
+priv fn insert_define_canonical(
+    mut m: Map<str, cljs_ts.project_config.DefineVal>,
+    k: str,
+    dv: cljs_ts.project_config.DefineVal,
+) {
+    let ck = cljs_ts.project_config.canonicalize_define_key(k)
+    m.insert(ck, dv.clone())
+}
+
+priv fn dirs_share_physical_id(dir_a: str, dir_b: str) -> bool needs { std.sys.Fs } {
+    if dir_a == dir_b { return true }
+    let ra = std.sys.Fs.resolve(dir_a) catch { std.sys.IoError { .. } => dir_a.clone() }
+    let rb = std.sys.Fs.resolve(dir_b) catch { std.sys.IoError { .. } => dir_b.clone() }
+    ra == rb
 }
 
 priv fn push_unique_entry(mut xs: Vec<str>, ns: str) {
@@ -70,6 +92,18 @@ pub fn compile_project(
     opts: CompileOptions,
 ) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let t0 = std.perf.now_ns()
+    let raw_mode = opts.mode.trim()
+    let stripped_mode = if raw_mode.starts_with(":") {
+        let v: view str = raw_mode[1..raw_mode.len()]
+        v.to_owned()
+    } else {
+        raw_mode
+    }
+    let eff_mode = if stripped_mode.is_empty() { "release" } else { stripped_mode }
+    if eff_mode != "release" && eff_mode != "dev" {
+        std.sys.Stdio.eprintln("error: invalid --mode '$eff_mode' (expected 'release' or 'dev')")
+        return 1u8
+    }
     let norm_project_dir = resolve_against_pwd(project_dir)
     let norm_out_dir = resolve_against_pwd(out_dir)
     let norm_cp_file = if cp_file.is_empty() { "" } else { resolve_against_pwd(cp_file) }
@@ -105,6 +139,21 @@ pub fn compile_project(
         .Some(v) => v
         .None => if opts.emit_source_maps { true } else { proj_cfg.emit_source_maps ?? false }
     }
+    let eff_emit_dts = match opts.dts_enabled_override {
+        .Some(v) => v
+        .None => proj_cfg.emit_dts ?? true
+    }
+    let norm_dts_dir = if !opts.dts_out_dir.is_empty() {
+        resolve_against_pwd(opts.dts_out_dir)
+    } else if !proj_cfg.dts_out_dir.is_empty() {
+        if proj_cfg.dts_out_dir.starts_with("/") {
+            std.path.normalize(proj_cfg.dts_out_dir)
+        } else {
+            std.path.normalize(std.path.join(norm_project_dir, proj_cfg.dts_out_dir))
+        }
+    } else {
+        norm_out_dir.clone()
+    }
     let eff_shared_dts = if !opts.shared_dts_name.is_empty() {
         if !cljs_ts.incremental.is_safe_shared_dts_filename(opts.shared_dts_name) {
             std.sys.Stdio.eprintln("error: invalid --shared-dts filename '${opts.shared_dts_name}': must be a plain .d.ts filename without path separators, '..', or control characters")
@@ -128,10 +177,19 @@ pub fn compile_project(
         }
         .None
     } else {
-        let plan = cljs_ts.shadow_config.resolve_build_plan(shadow_txt, opts.build_id) catch {
-            cljs_ts.shadow_config.ConfigError { message } => {
-                std.sys.Stdio.eprintln("error in shadow-cljs.edn: $message")
-                return 1u8
+        let plan = if eff_mode == "release" {
+            cljs_ts.shadow_config.resolve_build_plan(shadow_txt, opts.build_id) catch {
+                cljs_ts.shadow_config.ConfigError { message } => {
+                    std.sys.Stdio.eprintln("error in shadow-cljs.edn: $message")
+                    return 1u8
+                }
+            }
+        } else {
+            cljs_ts.shadow_config.resolve_build_plan_for_mode(shadow_txt, opts.build_id, eff_mode) catch {
+                cljs_ts.shadow_config.ConfigError { message } => {
+                    std.sys.Stdio.eprintln("error in shadow-cljs.edn: $message")
+                    return 1u8
+                }
             }
         }
         is_test_target = plan.is_test_target
@@ -144,11 +202,13 @@ pub fn compile_project(
         .Some(plan)
     }
 
-    for ei in 0..entries.len() {
-        let entry_dts = "${cljs_ts.munge.munge_ns(entries[ei])}.d.ts"
-        if eff_shared_dts == entry_dts {
-            std.sys.Stdio.eprintln("error: --shared-dts filename '$eff_shared_dts' collides with entry declaration file '$entry_dts'")
-            return 1u8
+    if eff_emit_dts {
+        for ei in 0..entries.len() {
+            let entry_dts = "${cljs_ts.munge.munge_ns(entries[ei])}.d.ts"
+            if eff_shared_dts == entry_dts {
+                std.sys.Stdio.eprintln("error: --shared-dts filename '$eff_shared_dts' collides with entry declaration file '$entry_dts'")
+                return 1u8
+            }
         }
     }
 
@@ -193,7 +253,52 @@ pub fn compile_project(
     }
     let t2 = std.perf.now_ns()
 
-    let units = cljs_ts.ns_graph.load_reachable_graph(cp, entries, features) catch {
+    let eff_features: Vec<str> = ["cljs"]
+    if opts.has_explicit_features || opts.explicit_features.len() > 0 {
+        for fi in 0..opts.explicit_features.len() {
+            push_unique_entry(mut eff_features, opts.explicit_features[fi])
+        }
+    } else if proj_cfg.has_features || proj_cfg.features.len() > 0 {
+        for fi in 0..proj_cfg.features.len() {
+            push_unique_entry(mut eff_features, proj_cfg.features[fi])
+        }
+    } else if (selected_plan_opt is .Some(plan_f)) && (plan_f.has_reader_features || plan_f.reader_features.len() > 0) {
+        for fi in 0..plan_f.reader_features.len() {
+            push_unique_entry(mut eff_features, plan_f.reader_features[fi])
+        }
+    } else if eff_mode == "dev" {
+        push_unique_entry(mut eff_features, "cljs-dev")
+    } else {
+        for fi in 0..features.len() {
+            push_unique_entry(mut eff_features, features[fi])
+        }
+    }
+
+    let merged_defines: Map<str, cljs_ts.project_config.DefineVal> = Map.new()
+    if eff_mode == "dev" {
+        insert_define_canonical(mut merged_defines, "goog.DEBUG", cljs_ts.project_config.DefineVal.Bool { val: true })
+    }
+    if selected_plan_opt is .Some(plan_d) {
+        let pkeys = plan_d.closure_defines.keys_view()
+        for di in 0..pkeys.len() {
+            let dk = pkeys[di].clone()
+            if plan_d.closure_defines.lookup(dk) is .Some(dv) {
+                insert_define_canonical(mut merged_defines, dk, dv)
+            }
+        }
+    }
+    let ckeys = proj_cfg.closure_defines.keys_view()
+    for di in 0..ckeys.len() {
+        let dk = ckeys[di].clone()
+        if proj_cfg.closure_defines.lookup(dk) is .Some(dv) {
+            insert_define_canonical(mut merged_defines, dk, dv)
+        }
+    }
+    for di in 0..opts.cli_defines.len() {
+        insert_define_canonical(mut merged_defines, opts.cli_defines[di].0.clone(), opts.cli_defines[di].1.clone())
+    }
+
+    let units = cljs_ts.ns_graph.load_reachable_graph(cp, entries, eff_features) catch {
         cljs_ts.ns_graph.GraphError { message } => {
             std.sys.Stdio.eprintln("error loading namespace graph: $message")
             return 1u8
@@ -233,7 +338,7 @@ pub fn compile_project(
         if !added_goog {
             break
         }
-        units = cljs_ts.ns_graph.load_reachable_graph(cp, entries, features) catch {
+        units = cljs_ts.ns_graph.load_reachable_graph(cp, entries, eff_features) catch {
             cljs_ts.ns_graph.GraphError { message } => {
                 std.sys.Stdio.eprintln("error loading namespace graph: $message")
                 return 1u8
@@ -248,19 +353,28 @@ pub fn compile_project(
         let _ = available_ns.insert(units[i].ns.clone())
     }
 
+    let is_dev_env = eff_mode == "dev"
     let macro_env = cljs_ts.clj_eval.MacroEnv.with_malli_namespaces(
         norm_project_dir,
         proj_cfg.macro_paths,
         proj_cfg.malli_defn_ns,
         proj_cfg.malli_registry_ns,
     )
+    macro_env.set_build_mode_dev(is_dev_env)
+    macro_env.set_cljs_features(eff_features)
     for ui in 0..units.len() {
-        macro_env.preload_source(units[ui].rel_path, units[ui].source_text)
+        if !units[ui].is_closure_js {
+            macro_env.preload_source(units[ui].rel_path, units[ui].source_text)
+        }
     }
     let irs: Vec<cljs_ts.ir.NsIr> = Vec.with_capacity<cljs_ts.ir.NsIr>(units.len())
     let has_errors = false
     for u in move units {
-        let ir = cljs_ts.analyzer.analyze_unit_with_env(move u, proj_cfg, cp, mut macro_env)
+        let ir = if merged_defines.len() == 0 {
+            cljs_ts.analyzer.analyze_unit_with_env(move u, proj_cfg, cp, mut macro_env)
+        } else {
+            cljs_ts.analyzer.analyze_unit_with_env_and_defines(move u, proj_cfg, merged_defines, cp, mut macro_env)
+        }
         for di in 0..ir.diagnostics.len() {
             let d = ir.diagnostics[di]
             std.sys.Stdio.eprintln(d.format())
@@ -296,8 +410,28 @@ pub fn compile_project(
     let current_maps: Set<str> = Set.new()
     let current_maps_list: Vec<str> = []
 
+    let goog_define_keys: Vec<str> = []
+    let md_keys = merged_defines.keys_view()
+    for di in 0..md_keys.len() {
+        if md_keys[di].starts_with("goog.") {
+            goog_define_keys.push(md_keys[di].clone())
+        }
+    }
+    goog_define_keys.sort()
+    let goog_defines_sorted: Vec<(str, cljs_ts.project_config.DefineVal)> = []
+    for di in 0..goog_define_keys.len() {
+        let gk = goog_define_keys[di].clone()
+        if merged_defines.lookup(gk) is .Some(gv) {
+            goog_defines_sorted.push((gk, gv))
+        }
+    }
+
     let rt_path = std.path.join(norm_out_dir, "cljs_rt.js")
-    let rt_js = cljs_ts.cljs_rt_js.emit_runtime_js()
+    let rt_js = if goog_defines_sorted.len() == 0 {
+        cljs_ts.cljs_rt_js.emit_runtime_js()
+    } else {
+        cljs_ts.cljs_rt_js.emit_runtime_js_with_defines(goog_defines_sorted)
+    }
     let rt_wrote = try { write_if_changed(rt_path, rt_js)? } catch {
         std.sys.IoError { .. } => {
             std.sys.Stdio.eprintln("error: failed to write $rt_path")
@@ -380,54 +514,95 @@ pub fn compile_project(
     }
     let t5 = std.perf.now_ns()
 
-    // Emit TypeScript declarations (.d.ts) + shared types + cljs-dts-modules.txt
-    let readonly_dts = opts.readonly_dts || (proj_cfg.readonly_dts ?? false) || (std.sys.Env.var("CLJS_TS_READONLY") ?? "") != ""
-    let dts_out = cljs_ts.ts_dts.emit_all_dts_with_env(
-        irs,
-        entries,
-        cljs_ts.ts_dts.DtsOptions {
-            readonly: readonly_dts
-            shared_dts_name: eff_shared_dts
-            extra_opaque: merged_opaque
-        },
-        proj_cfg.open_unions,
-        cp,
-        mut macro_env,
-    )
+    // Emit TypeScript declarations (.d.ts) + shared types + cljs-dts-modules.txt when enabled
+    if eff_emit_dts && norm_dts_dir != norm_out_dir {
+        let _ = try { std.sys.Fs.make_dir_all(norm_dts_dir)? } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("error creating dts output directory: $norm_dts_dir")
+                return 1u8
+            }
+        }
+    }
+    let separate_dts_dir = norm_dts_dir != norm_out_dir && !dirs_share_physical_id(norm_out_dir, norm_dts_dir)
+    let prev_sep_dts = if separate_dts_dir && (std.sys.Fs.exists(norm_dts_dir) ?? false) {
+        cljs_ts.incremental.load_dts_only_manifest(norm_dts_dir)
+    } else {
+        []
+    }
     let current_dts: Set<str> = Set.new()
     let current_dts_list: Vec<str> = []
     let dts_written: u64 = 0
     let dts_skipped: u64 = 0
-    for i in 0..dts_out.files.len() {
-        let f = dts_out.files[i]
-        let p = std.path.join(norm_out_dir, f.filename)
-        let wrote = try { write_if_changed(p, f.content)? } catch {
+    if eff_emit_dts {
+        let readonly_dts = opts.readonly_dts || (proj_cfg.readonly_dts ?? false) || (std.sys.Env.var("CLJS_TS_READONLY") ?? "") != ""
+        let dts_out = cljs_ts.ts_dts.emit_all_dts_with_env(
+            irs,
+            entries,
+            cljs_ts.ts_dts.DtsOptions {
+                readonly: readonly_dts
+                shared_dts_name: eff_shared_dts
+                extra_opaque: merged_opaque
+            },
+            proj_cfg.open_unions,
+            cp,
+            mut macro_env,
+        )
+        for i in 0..dts_out.files.len() {
+            let f = dts_out.files[i]
+            let p = std.path.join(norm_dts_dir, f.filename)
+            let wrote = try { write_if_changed(p, f.content)? } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("error: failed to write $p")
+                    return 1u8
+                }
+            }
+            if wrote { dts_written += 1 } else { dts_skipped += 1 }
+            let _ = current_dts.insert(f.filename.clone())
+            current_dts_list.push(f.filename.clone())
+        }
+        let manifest_path = std.path.join(norm_dts_dir, "cljs-dts-modules.txt")
+        let m_wrote = try { write_if_changed(manifest_path, dts_out.manifest_txt)? } catch {
             std.sys.IoError { .. } => {
-                std.sys.Stdio.eprintln("error: failed to write $p")
+                std.sys.Stdio.eprintln("error: failed to write $manifest_path")
                 return 1u8
             }
         }
-        if wrote { dts_written += 1 } else { dts_skipped += 1 }
-        let _ = current_dts.insert(f.filename.clone())
-        current_dts_list.push(f.filename.clone())
+        if m_wrote { dts_written += 1 } else { dts_skipped += 1 }
     }
-    let manifest_path = std.path.join(norm_out_dir, "cljs-dts-modules.txt")
-    let m_wrote = try { write_if_changed(manifest_path, dts_out.manifest_txt)? } catch {
-        std.sys.IoError { .. } => {
-            std.sys.Stdio.eprintln("error: failed to write $manifest_path")
-            return 1u8
-        }
-    }
-    if m_wrote { dts_written += 1 } else { dts_skipped += 1 }
 
-    let stale_removed = cljs_ts.incremental.cleanup_stale(
-        norm_out_dir,
-        prev_manifest,
-        current_js,
-        current_dts,
-        current_maps,
-    )
-    cljs_ts.incremental.save_manifest(norm_out_dir, current_js_list, current_dts_list, current_maps_list)
+    let stale_removed = if separate_dts_dir {
+        let r_out = cljs_ts.incremental.cleanup_stale(
+            norm_out_dir,
+            prev_manifest,
+            current_js,
+            Set.new(),
+            current_maps,
+        )
+        cljs_ts.incremental.save_manifest(norm_out_dir, current_js_list, [], current_maps_list)
+        let r_dts = if eff_emit_dts || prev_sep_dts.len() > 0 {
+            let rd = cljs_ts.incremental.cleanup_stale_dts_only(norm_dts_dir, prev_sep_dts, current_dts)
+            cljs_ts.incremental.save_dts_only_manifest(norm_dts_dir, current_dts_list)
+            rd
+        } else {
+            0u64
+        }
+        r_out + r_dts
+    } else {
+        let orphan_dts = cljs_ts.incremental.load_dts_only_manifest(norm_out_dir)
+        for oi in 0..orphan_dts.len() {
+            push_unique_entry(mut prev_manifest.dts_files, orphan_dts[oi])
+        }
+        let r = cljs_ts.incremental.cleanup_stale(
+            norm_out_dir,
+            prev_manifest,
+            current_js,
+            current_dts,
+            current_maps,
+        )
+        cljs_ts.incremental.save_manifest(norm_out_dir, current_js_list, current_dts_list, current_maps_list)
+        cljs_ts.incremental.remove_dts_only_manifest(norm_out_dir)
+        r
+    }
     let t6 = std.perf.now_ns()
 
     if opts.print_timings {
@@ -442,23 +617,39 @@ pub fn compile_project(
     0u8
 }
 
+pub const CLJS_TS_VERSION: str = "0.1.0"
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
         if args.len() == 0 {
-            println_out("usage: cljs_ts compile --project DIR [--build ID] [--entry NS]... [--config FILE] [--cp FILE] --out DIR [--shared-dts FILE] [--opaque SCHEMA]... [--readonly-dts] [--source-map | --no-source-map] [--timings]")
+            println_out("usage: cljs_ts compile --project DIR [--build ID] [--mode release|dev] [--features FEAT,...] [--define KEY=VAL]... [--entry NS]... [--config FILE] [--cp FILE] --out DIR [--dts | --no-dts] [--dts-out DIR] [--shared-dts FILE] [--opaque SCHEMA]... [--readonly-dts] [--source-map | --no-source-map] [--timings]")
             return 0u8
         }
         let cmd = args[0]
+        if cmd == "--version" || cmd == "-V" || cmd == "version" {
+            println_out("cljs_ts $CLJS_TS_VERSION")
+            return 0u8
+        }
+        if cmd == "--help" || cmd == "-h" || cmd == "help" {
+            println_out("usage: cljs_ts compile --project DIR [--build ID] [--mode release|dev] [--features FEAT,...] [--define KEY=VAL]... [--entry NS]... [--config FILE] [--cp FILE] --out DIR [--dts | --no-dts] [--dts-out DIR] [--shared-dts FILE] [--opaque SCHEMA]... [--readonly-dts] [--source-map | --no-source-map] [--timings]")
+            return 0u8
+        }
         if cmd == "compile" {
             let project_dir = "."
             let build_id = ""
+            let mode = "release"
+            let has_explicit_features = false
+            let explicit_features: Vec<str> = []
+            let cli_defines: Vec<(str, cljs_ts.project_config.DefineVal)> = []
             let explicit_entries: Vec<str> = []
             let config_file = ""
             let cp_file = ""
             let out_dir = "./out"
             let emit_source_maps = false
             let source_maps_override: Option<bool> = .None
+            let dts_enabled_override: Option<bool> = .None
+            let dts_out_dir = ""
             let print_timings = false
             let readonly_dts = false
             let shared_dts_name = ""
@@ -471,6 +662,47 @@ pub fn main() -> u8 {
                     i += 2
                 } else if a == "--build" && i + 1 < args.len() {
                     build_id = args[i + 1].clone()
+                    i += 2
+                } else if a == "--mode" && i + 1 < args.len() {
+                    mode = args[i + 1].clone()
+                    i += 2
+                } else if (a == "--features" || a == "--feature") && i + 1 < args.len() {
+                    has_explicit_features = true
+                    let parts = args[i + 1].split(",")
+                    for pi in 0..parts.len() {
+                        let raw_f = parts[pi].trim()
+                        let f = if raw_f.starts_with(":") {
+                            let v: view str = raw_f[1..raw_f.len()]
+                            v.to_owned()
+                        } else {
+                            raw_f
+                        }
+                        if !f.is_empty() && f != "cljs" {
+                            push_unique_entry(mut explicit_features, f)
+                        }
+                    }
+                    i += 2
+                } else if a == "--define" && i + 1 < args.len() {
+                    let spec = args[i + 1]
+                    let eq_opt: Option<u64> = try { .Some(spec.find("=")?) } catch { NotFound { .. } => .None }
+                    let .Some(eq_pos) = eq_opt else {
+                        std.sys.Stdio.eprintln("error: invalid --define '$spec' (expected KEY=VAL)")
+                        return 1u8
+                    }
+                    let kv: view str = spec[0..eq_pos]
+                    let vv: view str = spec[(eq_pos + 1)..spec.len()]
+                    let k_raw = kv.to_owned().trim()
+                    let k = if k_raw.starts_with(":") {
+                        let sub: view str = k_raw[1..k_raw.len()]
+                        sub.to_owned()
+                    } else {
+                        k_raw
+                    }
+                    if k.is_empty() {
+                        std.sys.Stdio.eprintln("error: invalid --define '$spec' (empty key)")
+                        return 1u8
+                    }
+                    cli_defines.push((k, cljs_ts.project_config.parse_cli_define_str(vv.to_owned())))
                     i += 2
                 } else if a == "--entry" && i + 1 < args.len() {
                     explicit_entries.push(args[i + 1].clone())
@@ -497,6 +729,15 @@ pub fn main() -> u8 {
                 } else if a == "--readonly-dts" {
                     readonly_dts = true
                     i += 1
+                } else if a == "--dts" {
+                    dts_enabled_override = .Some(true)
+                    i += 1
+                } else if a == "--no-dts" {
+                    dts_enabled_override = .Some(false)
+                    i += 1
+                } else if a == "--dts-out" && i + 1 < args.len() {
+                    dts_out_dir = args[i + 1].clone()
+                    i += 2
                 } else if a == "--source-map" {
                     emit_source_maps = true
                     source_maps_override = .Some(true)
@@ -519,10 +760,16 @@ pub fn main() -> u8 {
                 ["cljs", "cljs-release"],
                 CompileOptions {
                     build_id
+                    mode
+                    has_explicit_features
+                    explicit_features
+                    cli_defines
                     explicit_entries
                     config_file
                     emit_source_maps
                     source_maps_override
+                    dts_enabled_override
+                    dts_out_dir
                     print_timings
                     readonly_dts
                     shared_dts_name
@@ -823,5 +1070,502 @@ test "compile_project rejects --shared-dts path traversal or subdirectories befo
             CompileOptions { explicit_entries: ["demo.ok"], shared_dts_name: "demo.ok.d.ts" },
         )
         assert rc_coll == 1u8
+    }
+}
+
+test "compile_project supports --no-dts stale cleanup and separate --dts-out directory" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null } {
+        let proj = "/proj_dts_opts"
+        let js_out = "$proj/js-out"
+        let types_out = "$proj/types-out"
+        std.sys.Fs.make_dir_all("$proj/src/demo")?
+        std.sys.Fs.write_atomic("$proj/deps.edn", "{:paths [\"src\"]}\n")?
+        std.sys.Fs.write_atomic(
+            "$proj/src/demo/a.cljs",
+            "(ns demo.a)\n(defn ^:export greet [] \"hi\")\n",
+        )?
+        std.sys.Fs.write_atomic(
+            "$proj/src/demo/b.cljs",
+            "(ns demo.b)\n(defn ^:export farewell [] \"bye\")\n",
+        )?
+
+        // 1. Default build emits both .js and .d.ts + cljs-dts-modules.txt in js_out
+        let rc1 = compile_project(
+            proj, "", js_out, ["cljs", "cljs-release"],
+            CompileOptions { explicit_entries: ["demo.a", "demo.b"] },
+        )
+        assert rc1 == 0u8
+        assert std.sys.Fs.exists("$js_out/demo.a.js")?
+        assert std.sys.Fs.exists("$js_out/demo.a.d.ts")?
+        assert std.sys.Fs.exists("$js_out/cljs-dts-modules.txt")?
+
+        // 2. Rebuilding with --no-dts keeps .js and removes stale .d.ts + cljs-dts-modules.txt from js_out
+        let rc2 = compile_project(
+            proj, "", js_out, ["cljs", "cljs-release"],
+            CompileOptions {
+                explicit_entries: ["demo.a", "demo.b"]
+                dts_enabled_override: .Some(false)
+            },
+        )
+        assert rc2 == 0u8
+        assert std.sys.Fs.exists("$js_out/demo.a.js")?
+        assert !(std.sys.Fs.exists("$js_out/demo.a.d.ts")?)
+        assert !(std.sys.Fs.exists("$js_out/demo.b.d.ts")?)
+        assert !(std.sys.Fs.exists("$js_out/cljs.shared.d.ts")?)
+        assert !(std.sys.Fs.exists("$js_out/cljs-dts-modules.txt")?)
+
+        // 3. Rebuilding with --dts-out writes .d.ts into types_out without touching pre-existing hand-written .js there
+        std.sys.Fs.make_dir_all(types_out)?
+        std.sys.Fs.write_atomic("$types_out/handwritten.js", "// keep me\n")?
+        let rc3 = compile_project(
+            proj, "", js_out, ["cljs", "cljs-release"],
+            CompileOptions {
+                explicit_entries: ["demo.a", "demo.b"]
+                dts_out_dir: types_out.clone()
+            },
+        )
+        assert rc3 == 0u8
+        assert !(std.sys.Fs.exists("$js_out/demo.a.d.ts")?)
+        assert std.sys.Fs.exists("$types_out/demo.a.d.ts")?
+        assert std.sys.Fs.exists("$types_out/demo.b.d.ts")?
+        assert std.sys.Fs.exists("$types_out/cljs-dts-modules.txt")?
+        assert std.sys.Fs.exists("$types_out/handwritten.js")?
+
+        // 4. Dropping demo.b from entries cleans up stale demo.b.d.ts in types_out while keeping handwritten.js
+        let rc4 = compile_project(
+            proj, "", js_out, ["cljs", "cljs-release"],
+            CompileOptions {
+                explicit_entries: ["demo.a"]
+                dts_out_dir: types_out.clone()
+            },
+        )
+        assert rc4 == 0u8
+        assert std.sys.Fs.exists("$types_out/demo.a.d.ts")?
+        assert !(std.sys.Fs.exists("$types_out/demo.b.d.ts")?)
+        assert std.sys.Fs.exists("$types_out/handwritten.js")?
+    }
+}
+
+test "compile_project applies --mode dev|release, --features, :reader-features, :closure-defines, goog-define, and &env :shadow.build/mode" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null } {
+        let proj = "/proj_mode_feat"
+        let out_dev = "$proj/out-dev"
+        let out_rel = "$proj/out-rel"
+        std.sys.Fs.make_dir_all("$proj/src/demo")?
+        std.sys.Fs.write_atomic("$proj/deps.edn", "{:paths [\"src\"]}\n")?
+        std.sys.Fs.write_atomic(
+            "$proj/shadow-cljs.edn",
+            """
+            {:builds
+             {:app {:target :npm-module
+                    :entries [demo.app]
+                    :compiler-options {:reader-features #{:cljs-release}}
+                    :closure-defines {goog.debug.LOGGING_ENABLED true
+                                      demo.app/BANNER "base-banner"}
+                    :dev {:compiler-options {:reader-features #{:cljs-dev}}
+                          :closure-defines {demo.app/BANNER "dev-banner"}}
+                    :release {:closure-defines {goog.debug.LOGGING_ENABLED false}}}}}
+            """,
+        )?
+        std.sys.Fs.write_atomic(
+            "$proj/src/demo/macros.clj",
+            "(ns demo.macros)\n(defmacro env-mode [] (name (:shadow.build/mode &env)))\n",
+        )?
+        std.sys.Fs.write_atomic(
+            "$proj/src/demo/app.cljc",
+            """
+            (ns demo.app
+              #?(:cljs (:require-macros [demo.macros :refer [env-mode]])))
+            (goog-define BANNER "fallback")
+            (goog-define MAX_RETRIES 3)
+            (def ^:export branch #?(:cljs-dev "is-dev" :cljs-test "is-test" :cljs-release "is-rel"))
+            (def ^:export macro-mode (env-mode))
+            (def ^:export banner BANNER)
+            (def ^:export retries MAX_RETRIES)
+            """,
+        )?
+
+        // 1. --mode dev: selects :cljs-dev, &env :dev, goog.DEBUG=true, goog.debug.LOGGING_ENABLED=true, BANNER="dev-banner", and STILL emits .d.ts by default!
+        let rc_dev = compile_project(
+            proj, "", out_dev, ["cljs", "cljs-release"],
+            CompileOptions { build_id: "app", mode: "dev" },
+        )
+        assert rc_dev == 0u8
+        assert std.sys.Fs.exists("$out_dev/demo.app.d.ts")?
+        let dev_js = std.sys.Fs.read_text("$out_dev/demo.app.js")?
+        let dev_rt = std.sys.Fs.read_text("$out_dev/cljs_rt.js")?
+        assert dev_js.contains("\"is-dev\"")
+        assert dev_js.contains("\"dev\"")
+        assert dev_js.contains("\"dev-banner\"")
+        assert dev_rt.contains("goog.DEBUG = true;")
+        assert dev_rt.contains("goog.debug.LOGGING_ENABLED = true;")
+
+        // 2. --mode release (default): selects :cljs-release, &env :release, BANNER="base-banner", LOGGING_ENABLED=false
+        let rc_rel = compile_project(
+            proj, "", out_rel, ["cljs", "cljs-release"],
+            CompileOptions { build_id: "app", mode: "release" },
+        )
+        assert rc_rel == 0u8
+        let rel_js = std.sys.Fs.read_text("$out_rel/demo.app.js")?
+        let rel_rt = std.sys.Fs.read_text("$out_rel/cljs_rt.js")?
+        assert rel_js.contains("\"is-rel\"")
+        assert rel_js.contains("\"release\"")
+        assert rel_js.contains("\"base-banner\"")
+        assert !rel_rt.contains("goog.debug.LOGGING_ENABLED = true;")
+
+        // 3. Explicit --features and --define override shadow-cljs.edn
+        let out_ovr = "$proj/out-ovr"
+        let rc_ovr = compile_project(
+            proj, "", out_ovr, ["cljs", "cljs-release"],
+            CompileOptions {
+                build_id: "app"
+                mode: "release"
+                explicit_features: ["cljs-test"]
+                cli_defines: [
+                    ("demo.app/MAX_RETRIES", cljs_ts.project_config.DefineVal.Int { raw: "9" }),
+                    ("goog.debug.LOGGING_ENABLED", cljs_ts.project_config.DefineVal.Bool { val: true }),
+                ]
+            },
+        )
+        assert rc_ovr == 0u8
+        let ovr_js = std.sys.Fs.read_text("$out_ovr/demo.app.js")?
+        let ovr_rt = std.sys.Fs.read_text("$out_ovr/cljs_rt.js")?
+        assert ovr_js.contains("\"is-test\"")
+        assert ovr_js.contains("= 9;")
+        assert ovr_rt.contains("goog.debug.LOGGING_ENABLED = true;")
+
+        // 4. Invalid --mode fails with exit 1
+        let rc_bad = compile_project(
+            proj, "", "$proj/out-bad", ["cljs", "cljs-release"],
+            CompileOptions { build_id: "app", mode: "invalid-mode" },
+        )
+        assert rc_bad == 1u8
+    }
+}
+
+test "compile_project executes Math/*, dotted JS interop with this binding, goog.math.Long, Closure goog.provide JS, goog-define, and goog.log handlers in Node" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("cljs-ts-phase0-rt") { root =>
+            let src_dir = std.path.join(root, "src/demo")
+            let vendor_dir = std.path.join(root, "src/vendor")
+            let out_dir = std.path.join(root, "out")
+            std.sys.Fs.make_dir_all(src_dir)?
+            std.sys.Fs.make_dir_all(vendor_dir)?
+            std.sys.Fs.write_atomic(std.path.join(root, "deps.edn"), "{:paths [\"src\"]}\n")?
+            std.sys.Fs.write_atomic(
+                std.path.join(vendor_dir, "math_box.js"),
+                """
+                goog.provide("vendor.math_box");
+                goog.require("goog.math.Long");
+                goog.scope(function() {
+                  var mb = vendor.math_box;
+                  mb.Box = function(n) { this.val = goog.math.Long.fromInt(n); };
+                  mb.Box.prototype.toNum = function() { return this.val.toNumber(); };
+                  mb.makeBox = function(n) { return new mb.Box(n); };
+                });
+                """,
+            )?
+            std.sys.Fs.write_atomic(
+                std.path.join(vendor_dir, "mod_box.js"),
+                """
+                goog.module("vendor.mod_box");
+                const Long = goog.require("goog.math.Long");
+                const Legacy = goog.require("vendor.math_box");
+                exports.makePlusOne = function(n) {
+                  return Legacy.makeBox(n + Long.fromInt(1).toNumber());
+                };
+                """,
+            )?
+            std.sys.Fs.write_atomic(
+                std.path.join(vendor_dir, "fn_mod.js"),
+                """
+                goog.module("vendor.fn_mod");
+                exports = function(x) { return x * 3; };
+                """,
+            )?
+            std.sys.Fs.write_atomic(
+                std.path.join(vendor_dir, "false_mod.js"),
+                """
+                goog.module("vendor.false_mod");
+                exports = false;
+                """,
+            )?
+            std.sys.Fs.write_atomic(
+                std.path.join(root, "shadow-cljs.edn"),
+                """
+                {:builds
+                 {:app {:target :npm-module
+                        :entries [demo.rt]
+                        :closure-defines {goog.debug.LOGGING_ENABLED true
+                                          demo.rt/TAG "configured-tag"}
+                        :dev {:compiler-options {:reader-features #{:cljs-dev}}}}}}
+                """,
+            )?
+            std.sys.Fs.write_atomic(
+                std.path.join(src_dir, "rt.cljc"),
+                """
+                (ns demo.rt
+                  (:require [goog.log :as glog]
+                            [vendor.math_box :as mbox]
+                            [vendor.mod_box :as modbox]
+                            [vendor.fn_mod :default fnmod]
+                            [vendor.false_mod :default falsemod])
+                  (:import [goog.math Long Integer]))
+
+                (goog-define TAG "default-tag")
+
+                (extend-type Long
+                  IDeref
+                  (-deref [this] (.toNumber this)))
+
+                (extend-type mbox/Box
+                  IDeref
+                  (-deref [this] (.toNum this)))
+
+                (defn ^:export run-suite [host-obj]
+                  (.tz.setDefault host-obj "Europe/Helsinki")
+                  (set! (.-nested.answer host-obj) (Math/floor (+ Math/PI (Math/pow 2 4))))
+                  (js* "(~{}[~{}] = ~{})" host-obj "rawSum" (js* "(0,eval)(~{});" "40 + 2"))
+                  (let [events (atom [])
+                        named-prod (let [k 6] (cljs.core/js* "~{k} * 7"))
+                        has-mod (js* "typeof(module)")
+                        long-sum @(Long/fromNumber (.toNumber (.add (Long/fromInt 100) (Long/fromInt 23))))
+                        box-val @(mbox/makeBox 77)
+                        mod-box-val @(modbox/makePlusOne 76)
+                        fn-mod-val (fnmod 14)
+                        big-hex (.toString (Integer/fromString "10000000000000000" 16) 16)
+                        root-lg (glog/getLogger "")
+                        child-lg (glog/getLogger "demo.sub")
+                        rec (new goog.debug.LogRecord (.-WARNING glog/Level) "warn-msg" "demo.sub")
+                        ex (js/Error. "boom")]
+                    (glog/addHandler root-lg (fn [r]
+                                               (swap! events conj [(.-loggerName_ r)
+                                                                   (.-name (.-level_ r))
+                                                                   (.-msg_ r)
+                                                                   (some-> (.-exception_ r) .-message)])))
+                    ;; Fine message must be filtered out while root level is INFO
+                    (glog/log child-lg (.-FINE glog/Level) "filtered-fine")
+                    (.setException rec ex)
+                    (glog/publishLogRecord child-lg rec)
+                    ;; Lowering child logger level to FINE allows FINE through
+                    (glog/setLevel child-lg (.-FINE glog/Level))
+                    (glog/log child-lg (.-FINE glog/Level) "allowed-fine")
+                    #js {:tag TAG
+                         :mode #?(:cljs-dev "dev" :cljs-release "release")
+                         :enabled glog/ENABLED
+                         :answer (.-nested.answer host-obj)
+                         :namedProd named-prod
+                         :hasMod has-mod
+                         :longSum long-sum
+                         :boxVal box-val
+                         :modBoxVal mod-box-val
+                         :fnModVal fn-mod-val
+                         :falseModVal falsemod
+                         :bigHex big-hex
+                         :eventsCount (count @events)
+                         :firstMsg (nth (first @events) 2)
+                         :firstEx (nth (first @events) 3)
+                         :secondMsg (nth (second @events) 2)}))
+                """,
+            )?
+
+            let rc = provide { std.sys.Stdio.Null } {
+                compile_project(
+                    root,
+                    "",
+                    out_dir,
+                    ["cljs", "cljs-release"],
+                    CompileOptions { build_id: "app", mode: "dev" },
+                )
+            }
+            assert rc == 0u8
+
+            let node_script = """
+            const assert = require('node:assert/strict');
+            const m = require('./out/demo.rt.js');
+            const modBoxCjs = require('./out/vendor.mod_box.js');
+            const fnModCjs = require('./out/vendor.fn_mod.js');
+            assert.equal(typeof modBoxCjs.makePlusOne, 'function');
+            assert.equal(fnModCjs(5), 15);
+            const host = {
+              nested: { answer: 0 },
+              tz: {
+                current: 'UTC',
+                setDefault: function(zone) { this.current = zone; }
+              }
+            };
+            const res = m.run_suite(host);
+            assert.equal(host.tz.current, 'Europe/Helsinki');
+            assert.equal(host.rawSum, 42);
+            assert.equal(res.tag, 'configured-tag');
+            assert.equal(res.mode, 'dev');
+            assert.equal(res.enabled, true);
+            assert.equal(res.answer, 19);
+            assert.equal(res.namedProd, 42);
+            assert.equal(res.hasMod, 'object');
+            assert.equal(res.longSum, 123);
+            assert.equal(res.boxVal, 77);
+            assert.equal(res.modBoxVal, 77);
+            assert.equal(res.fnModVal, 42);
+            assert.equal(res.falseModVal, false);
+            assert.equal(res.bigHex, '10000000000000000');
+            assert.equal(res.eventsCount, 2);
+            assert.equal(res.firstMsg, 'warn-msg');
+            assert.equal(res.firstEx, 'boom');
+            assert.equal(res.secondMsg, 'allowed-fine');
+            """
+            let cmd = std.sys.command("node")
+            cmd.cwd = root
+            cmd.args.push("-e")
+            cmd.args.push(node_script)
+            let _ = std.sys.Process.run(cmd)?
+        }?
+    }
+}
+
+test "compile_project preserves symlink-equivalent --dts-out declarations, validates goog.* defines, canonicalizes goog-define spellings, and keeps schema features/mode consistent" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("cljs-ts-phase0-edges") { root =>
+            let src_dir = std.path.join(root, "src/demo")
+            let out_dir = std.path.join(root, "out")
+            let link_dir = std.path.join(root, "out-link")
+            std.sys.Fs.make_dir_all(src_dir)?
+            std.sys.Fs.write_atomic(std.path.join(root, "deps.edn"), "{:paths [\"src\"]}\n")?
+            std.sys.Fs.write_atomic(
+                std.path.join(root, "shadow-cljs.edn"),
+                """
+                {:compiler-options {:closure-defines {demo.edge/BANNER "root-slash"}}
+                 :builds
+                 {:app {:target :npm-module
+                        :entries [demo.edge]
+                        :closure-defines {demo.edge.BANNER "build-dot"
+                                          goog.Uri.DEFAULT_PORT 42N
+                                          goog.custom.RADIX 16rFF
+                                          goog.global.LEAKED "bad-global"
+                                          goog.__proto__.polluted "nope"}
+                        :dev {:compiler-options {:reader-features #{:cljs}}
+                              :closure-defines {demo.edge/BANNER "dev-slash"}}}}}
+                """,
+            )?
+            std.sys.Fs.write_atomic(
+                std.path.join(src_dir, "macros.cljc"),
+                """
+                (ns demo.macros)
+                #?(:clj
+                   (defmacro env-mode []
+                     (name (or (:shadow.build/mode &env) :unknown))))
+                """,
+            )?
+            std.sys.Fs.write_atomic(
+                std.path.join(src_dir, "schemas.cljc"),
+                """
+                (ns demo.schemas)
+                (defn mode-schema []
+                  #?(:cljs-dev :int :default :string))
+                """,
+            )?
+            std.sys.Fs.write_atomic(
+                std.path.join(src_dir, "edge.cljc"),
+                """
+                (ns demo.edge
+                  (:require [malli.experimental :as mx]
+                            [demo.schemas :as ds])
+                  (:require-macros [demo.macros :refer [env-mode]]))
+
+                (goog-define BANNER "default")
+
+                (mx/defn ^:export pick :- (ds/mode-schema) []
+                  #?(:cljs-dev 7 :default "rel"))
+
+                (defn ^:export info []
+                  #js {:banner BANNER :envMode (env-mode) :debug goog/DEBUG})
+                """,
+            )?
+
+            // 1. Colocated compile into out_dir, then symlink link_dir -> out_dir and recompile with --dts-out link_dir
+            let rc1 = provide { std.sys.Stdio.Null } {
+                compile_project(
+                    root, "", out_dir, ["cljs", "cljs-release"],
+                    CompileOptions { build_id: "app", mode: "release" },
+                )
+            }
+            assert rc1 == 0u8
+            let ln_cmd = std.sys.command("ln")
+            ln_cmd.args.push("-s")
+            ln_cmd.args.push(out_dir.clone())
+            ln_cmd.args.push(link_dir.clone())
+            let _ = std.sys.Process.run(ln_cmd)?
+
+            let rc2 = provide { std.sys.Stdio.Null } {
+                compile_project(
+                    root, "", out_dir, ["cljs", "cljs-release"],
+                    CompileOptions {
+                        build_id: "app"
+                        mode: "release"
+                        dts_out_dir: link_dir
+                        explicit_features: ["cljs-dev"]
+                        cli_defines: [("demo.edge.BANNER", cljs_ts.project_config.DefineVal.Str { val: "from-dot" })]
+                    },
+                )
+            }
+            assert rc2 == 0u8
+
+            // Freshly written declarations must NOT be deleted when --dts-out aliases --out via symlink
+            assert std.sys.Fs.exists(std.path.join(out_dir, "demo.edge.d.ts"))?
+            assert std.sys.Fs.exists(std.path.join(out_dir, "cljs-dts-modules.txt"))?
+            let dts_txt = std.sys.Fs.read_text(std.path.join(out_dir, "demo.edge.d.ts"))?
+            // Compile-time schema builder must use the active --features cljs-dev (:int -> number), matching runtime JS (7)
+            assert dts_txt.contains("export function pick(): number;")
+
+            // Runtime cljs_rt.js must normalize 42N/16rFF, preserve goog.Uri, and reject __proto__ pollution
+            let rt_txt = std.sys.Fs.read_text(std.path.join(out_dir, "cljs_rt.js"))?
+            assert !rt_txt.contains("__proto__")
+            assert !rt_txt.contains("42N")
+            assert !rt_txt.contains("16rFF")
+
+            let verify_js = """
+            const assert = require('node:assert/strict');
+            const rt = require('./cljs_rt.js');
+            const m = require('./demo.edge.js');
+            assert.equal(({}).polluted, undefined);
+            assert.equal(globalThis.LEAKED, undefined);
+            assert.equal(typeof rt.goog.Uri, 'function');
+            assert.equal(rt.goog.Uri.DEFAULT_PORT, 42);
+            assert.equal(rt.goog.custom.RADIX, 255);
+            assert.equal(m.pick(), 7);
+            const info = m.info();
+            assert.equal(info.banner, 'from-dot');
+            assert.equal(info.envMode, 'release');
+            assert.equal(info.debug, false);
+            """
+            let ncmd = std.sys.command("node")
+            ncmd.cwd = out_dir
+            ncmd.args.push("-e")
+            ncmd.args.push(verify_js)
+            let _ = std.sys.Process.run(ncmd)?
+
+            // 3. shadow-cljs.edn :dev {:compiler-options {:reader-features #{:cljs}}} base-only overlay strips :cljs-dev
+            //    AND 3-layer alternating define spellings (root slash -> build dot -> dev slash) resolve to "dev-slash"
+            let out_dev_overlay = std.path.join(root, "out-dev-overlay")
+            std.sys.Fs.make_dir_all(out_dev_overlay)?
+            // Seed a prior .cljs-ts-dts-manifest.txt with an orphaned stale_only.d.ts to verify MI-R2-2 transition cleanup
+            std.sys.Fs.write_atomic(std.path.join(out_dev_overlay, "stale_only.d.ts"), "export const old: number;\n")?
+            std.sys.Fs.write_atomic(std.path.join(out_dev_overlay, ".cljs-ts-dts-manifest.txt"), "dts:stale_only.d.ts\n")?
+            let rc3 = provide { std.sys.Stdio.Null } {
+                compile_project(
+                    root, "", out_dev_overlay, ["cljs", "cljs-release"],
+                    CompileOptions {
+                        build_id: "app"
+                        mode: "dev"
+                    },
+                )
+            }
+            assert rc3 == 0u8
+            assert !(std.sys.Fs.exists(std.path.join(out_dev_overlay, "stale_only.d.ts"))?)
+            let dts_base = std.sys.Fs.read_text(std.path.join(out_dev_overlay, "demo.edge.d.ts"))?
+            assert dts_base.contains("export function pick(): string;")
+            let dev_js = std.sys.Fs.read_text(std.path.join(out_dev_overlay, "demo.edge.js"))?
+            assert dev_js.contains("\"dev-slash\"")
+        }?
     }
 }

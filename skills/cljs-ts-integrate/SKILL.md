@@ -9,12 +9,12 @@ Set up `cljs_ts` on an existing `shadow-cljs` or `deps.edn` repository with the 
 
 ## Workflow
 
-1. **Run a zero-config compile first.**
-   Inspect `shadow-cljs.edn` (`:builds`) and `deps.edn`, then run `cljs_ts` directly:
+1. **Install `cljs_ts` (if needed) and run a zero-config compile first.**
+   If `cljs_ts` is not already on `PATH`, add `"github:stasgavrylov/cljs-ts" = "0.1.0"` under `[tools]` in `mise.toml` (or run `mise use github:stasgavrylov/cljs-ts@0.1.0`). Inspect `shadow-cljs.edn` (`:builds`) and `deps.edn`, then run `cljs_ts` directly:
    ```bash
    cljs_ts compile --project <project-dir> --out <out-dir> --timings
    ```
-   Pass `--build <id>` when `shadow-cljs.edn` has multiple builds without `:app`, or `--entry <ns>` when `shadow-cljs.edn` is absent. Standard ClojureScript projects and pure Clojure `.clj`/`.cljc` `defmacro` definitions on the classpath compile with zero configuration.
+   Pass `--build <id>` when `shadow-cljs.edn` has multiple builds without `:app`, `--mode dev` to merge `:dev` `:reader-features` and `:closure-defines` (both `release` and `dev` emit `.d.ts` by default; pass `--no-dts` to skip declarations on JS-only test runs or `--dts-out <dir>` to separate them), `--features <f1,f2>` or `--define <k=v>` for explicit CLI overrides, or `--entry <ns>` when `shadow-cljs.edn` is absent. Standard ClojureScript projects and pure Clojure `.clj`/`.cljc` `defmacro` definitions on the classpath compile with zero configuration.
 
 2. **Fix `MacroExpand` host-JVM diagnostics with focused `.cljc` shims.**
    `cljs_ts` interprets `.clj` and `.cljc` `defmacro` definitions in Blood with no JVM. When a macro or a compile-time helper calls a Java class, constructor, or host-only library (`System/nanoTime`, `clojure.lang.RT`, `java.util.*`, `potemkin`), compilation stops with a `MacroExpand` error naming the caller, entry macro, leaf namespace (`in macro (<leaf-ns>)`), and offending host construct.
@@ -36,7 +36,11 @@ Set up `cljs_ts` on an existing `shadow-cljs` or `deps.edn` repository with the 
                    :member-ns "acme.event"
                    :dispatch-key :type}]
     :opaque [acme.schema/query]
-    :dts {:module-prefix "cljs"
+    :features [:cljs :cljs-release]
+    :closure-defines {goog.debug.LOGGING_ENABLED true}
+    :dts {:enabled true
+          :out-dir "target/cljs-types"
+          :module-prefix "cljs"
           :shared-dts "cljs.shared.d.ts"
           :readonly false}
     :source-map false}
@@ -45,6 +49,8 @@ Set up `cljs_ts` on an existing `shadow-cljs` or `deps.edn` repository with the 
    - `:schema-registrars`: names top-level helper functions (including calls inside `doseq`) that compute and register Malli schemas at load time; `cljs_ts` evaluates them in pure ClojureScript mode and captures their registrations into the `.d.ts` index.
    - `:open-unions`: synthesizes a discriminated union at `:target` from all registered schemas in `:member-ns` (omit `:dispatch-key` for tuple-tag unions; set `:dispatch-key` for map unions).
    - `:opaque`: marks registered schemas that cross into JS as unconverted ClojureScript structures so `.d.ts` emits unique-symbol branded handles instead of plain object shapes.
+   - `:features` and `:closure-defines`: override reader-conditional feature sets (`:cljs-dev`, `:cljs-test`) and compile-time constants (`goog.DEBUG`, `goog.debug.LOGGING_ENABLED`, `(goog-define ...)` vars) when not already specified in `shadow-cljs.edn` for the selected `--mode`.
+   - `:dts`: controls declaration output (`:enabled`, optional separate `:out-dir`, `:module-prefix`, `:shared-dts`, and `:readonly`). Omit `:out-dir` to emit `.d.ts` files beside `.js` in `--out`.
 
 4. **Verify runtime exports, TypeScript 7 declarations, and Node execution.**
    Run all three checks sequentially against `<out-dir>`:

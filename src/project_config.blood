@@ -4,6 +4,201 @@ pub struct ConfigError {
     message: str
 }
 
+pub enum DefineVal {
+    Bool { val: bool }
+    Int { raw: str }
+    Float { raw: str }
+    Str { val: str }
+}
+
+priv fn parse_radix_digits_u64(digits: str, radix: u64) -> Option<u64> {
+    if digits.is_empty() || radix < 2 || radix > 36 { return .None }
+    let b: [u8] = digits
+    let acc: u64 = 0
+    for i in 0..b.len() {
+        let c = b[i]
+        let d: u64 = if c >= '0' && c <= '9' {
+            (c - '0').to_u64()
+        } else if c >= 'a' && c <= 'z' {
+            (c - 'a').to_u64() + 10
+        } else if c >= 'A' && c <= 'Z' {
+            (c - 'A').to_u64() + 10
+        } else {
+            return .None
+        }
+        if d >= radix { return .None }
+        if acc > (std.u64.MAX - d) / radix { return .None }
+        acc = acc * radix + d
+    }
+    .Some(acc)
+}
+
+/// Canonicalizes a Closure/CLJS define key so `my.ns/VAR` and `my.ns.VAR` map to the same key (`my.ns/VAR`),
+/// while preserving `goog.*` dotted keys (`goog.DEBUG`, `goog.debug.LOGGING_ENABLED`).
+pub fn canonicalize_define_key(raw_key: str) -> str {
+    let t = raw_key.trim()
+    let k = if t.starts_with(":") {
+        let v: view str = t[1..t.len()]
+        v.to_owned()
+    } else {
+        t
+    }
+    if k.is_empty() || k.starts_with("goog.") || k == "goog" || k.contains("/") {
+        return k
+    }
+    let last_dot: Option<u64> = for i in 0..k.len() {
+        let idx = k.len() - 1 - i
+        if k.byte(idx) == '.' { break .Some(idx) }
+    } else { .None }
+    if last_dot is .Some(ld) && ld > 0 && ld + 1 < k.len() {
+        let nsv: view str = k[0..ld]
+        let nmv: view str = k[(ld + 1)..k.len()]
+        return "${nsv}/${nmv}"
+    }
+    k
+}
+
+/// Validates and serializes a numeric EDN/CLI literal into a safe strict-mode JS numeric literal.
+pub fn normalize_define_num_js(raw: str, is_float: bool) -> Option<str> {
+    let clean = raw.trim()
+    if clean.is_empty() || clean.contains("_") { return .None }
+    let neg_raw = clean.starts_with("-")
+    let plus_raw = clean.starts_with("+")
+    let unsigned_raw = if neg_raw || plus_raw {
+        let v: view str = clean[1..clean.len()]
+        v.to_owned()
+    } else {
+        clean.clone()
+    }
+    // Check Clojure radix integer `<radix>r<digits>` / `<radix>R<digits>` BEFORE stripping trailing `N`/`M`
+    // so valid base-23..36 digits like `36r1r` or `36r1M` are preserved intact.
+    if !is_float && !unsigned_raw.is_empty() {
+        let rb: [u8] = unsigned_raw
+        let r_idx_opt: Option<u64> = for i in 0..rb.len() {
+            if rb[i] == 'r' || rb[i] == 'R' { break .Some(i) }
+            if rb[i] < '0' || rb[i] > '9' { break .None }
+        } else { .None }
+        if (r_idx_opt is .Some(ri)) && ri > 0 && ri + 1 < rb.len() {
+            let rp_v: view str = unsigned_raw[0..ri]
+            let dp_v: view str = unsigned_raw[(ri + 1)..unsigned_raw.len()]
+            let rdx_opt: Option<u64> = try { .Some(std.num.parse_u64(rp_v.to_owned())?) } catch {
+                Malformed { .. } => .None
+                std.Overflow { .. } => .None
+            }
+            let .Some(rdx) = rdx_opt else { return .None }
+            let digits_raw = dp_v.to_owned()
+            let digits = if rdx <= 23 && digits_raw.ends_with("N") {
+                let dv: view str = digits_raw[0..(digits_raw.len() - 1)]
+                dv.to_owned()
+            } else {
+                digits_raw
+            }
+            let .Some(val) = parse_radix_digits_u64(digits, rdx) else { return .None }
+            let s = std.bytes.Bytes.new()
+            if neg_raw && val > 0 { s.push_byte('-') }
+            s.push_u64(val)
+            return .Some(s.to_str() ?? "0")
+        }
+    }
+    let body = if clean.ends_with("N") || clean.ends_with("M") {
+        let v: view str = clean[0..(clean.len() - 1)]
+        v.to_owned()
+    } else {
+        clean
+    }
+    if body.is_empty() { return .None }
+    if is_float || body.contains(".") || (!body.starts_with("0x") && !body.starts_with("0X") && !body.starts_with("-0x") && !body.starts_with("-0X") && (body.contains("e") || body.contains("E"))) {
+        let f_opt: Option<f64> = try { .Some(std.num.parse_f64(body)?) } catch { Malformed { .. } => .None }
+        let .Some(fv) = f_opt else { return .None }
+        if fv != fv || fv == (1.0 / 0.0) || fv == (-1.0 / 0.0) { return .None }
+        return .Some(body)
+    }
+    let neg = body.starts_with("-")
+    let pos_plus = body.starts_with("+")
+    let unsigned_body = if neg || pos_plus {
+        let v: view str = body[1..body.len()]
+        v.to_owned()
+    } else {
+        body.clone()
+    }
+    if unsigned_body.is_empty() { return .None }
+    if unsigned_body.starts_with("0x") || unsigned_body.starts_with("0X") {
+        let hv: view str = unsigned_body[2..unsigned_body.len()]
+        let .Some(val) = parse_radix_digits_u64(hv.to_owned(), 16) else { return .None }
+        let s = std.bytes.Bytes.new()
+        if neg && val > 0 { s.push_byte('-') }
+        s.push_u64(val)
+        return .Some(s.to_str() ?? "0")
+    }
+    if unsigned_body.len() > 1 && unsigned_body.starts_with("0") {
+        let ov: view str = unsigned_body[1..unsigned_body.len()]
+        let .Some(val) = parse_radix_digits_u64(ov.to_owned(), 8) else { return .None }
+        let s = std.bytes.Bytes.new()
+        if neg && val > 0 { s.push_byte('-') }
+        s.push_u64(val)
+        return .Some(s.to_str() ?? "0")
+    }
+    let .Some(val) = parse_radix_digits_u64(unsigned_body, 10) else { return .None }
+    let s = std.bytes.Bytes.new()
+    if neg && val > 0 { s.push_byte('-') }
+    s.push_u64(val)
+    .Some(s.to_str() ?? "0")
+}
+
+pub fn parse_define_val_form(pool: cljs_ts.edn.FormPool, id: u32) -> Option<DefineVal> {
+    let idx = id.to_u64()
+    if idx >= pool.nodes.len() { return .None }
+    match pool.nodes[idx].kind {
+        .Bool { val } => .Some(DefineVal.Bool { val })
+        .Int { raw } => {
+            if normalize_define_num_js(raw, false) is .Some(norm) {
+                .Some(DefineVal.Int { raw: norm })
+            } else {
+                .None
+            }
+        }
+        .Float { raw } => {
+            if normalize_define_num_js(raw, true) is .Some(norm) {
+                .Some(DefineVal.Float { raw: norm })
+            } else {
+                .None
+            }
+        }
+        .Str { val } => .Some(DefineVal.Str { val: val.clone() })
+        .Symbol { ns, name } => {
+            let s = if ns.is_empty() { name.clone() } else { "$ns/$name" }
+            .Some(DefineVal.Str { val: s })
+        }
+        .Keyword { ns, name, .. } => {
+            let s = if ns.is_empty() { name.clone() } else { "$ns/$name" }
+            .Some(DefineVal.Str { val: s })
+        }
+        _ => .None
+    }
+}
+
+pub fn parse_cli_define_str(raw: str) -> DefineVal {
+    let t = raw.trim()
+    if t == "true" { return DefineVal.Bool { val: true } }
+    if t == "false" { return DefineVal.Bool { val: false } }
+    if t.len() >= 2 && t.starts_with("\"") && t.ends_with("\"") {
+        let v: view str = t[1..(t.len() - 1)]
+        return DefineVal.Str { val: v.to_owned() }
+    }
+    let looks_float = !t.contains("r") && !t.contains("R") &&
+        !t.starts_with("0x") && !t.starts_with("0X") &&
+        !t.starts_with("-0x") && !t.starts_with("-0X") &&
+        (t.contains(".") || t.contains("e") || t.contains("E") || t.ends_with("M"))
+    if looks_float {
+        if normalize_define_num_js(t, true) is .Some(nf) {
+            return DefineVal.Float { raw: nf }
+        }
+    } else if normalize_define_num_js(t, false) is .Some(ni) {
+        return DefineVal.Int { raw: ni }
+    }
+    DefineVal.Str { val: raw.clone() }
+}
+
 pub struct OpenUnionRule {
     target: str
     member_ns: str
@@ -20,7 +215,12 @@ pub struct ProjectConfig {
     module_prefix: str = "cljs"
     shared_dts_name: str = "cljs.shared.d.ts"
     readonly_dts: Option<bool> = .None
+    emit_dts: Option<bool> = .None
+    dts_out_dir: str = ""
     emit_source_maps: Option<bool> = .None
+    has_features: bool = false
+    features: Vec<str> = []
+    closure_defines: Map<str, DefineVal> = Map.new()
 }
 
 pub fn ProjectConfig.default() -> ProjectConfig {
@@ -159,11 +359,62 @@ priv fn apply_config_map(
                 }
             }
         }
+        if pool.map_get_kw(dts_id, "", "enabled") is .Some(en_id) {
+            if en_id.to_u64() < pool.nodes.len() {
+                if pool.nodes[en_id.to_u64()].kind is .Bool { val } {
+                    cfg.emit_dts = .Some(val)
+                }
+            }
+        }
+        if pool.map_get_kw(dts_id, "", "out-dir") is .Some(od_id) {
+            if pool.str_val(od_id) is .Some(od) && !od.trim().is_empty() {
+                cfg.dts_out_dir = od
+            }
+        }
     }
     if pool.map_get_kw(map_id, "", "source-map") is .Some(sm_id) {
         if sm_id.to_u64() < pool.nodes.len() {
             if pool.nodes[sm_id.to_u64()].kind is .Bool { val } {
                 cfg.emit_source_maps = .Some(val)
+            }
+        }
+    }
+    if pool.map_get_kw(map_id, "", "features") is .Some(ft_id) {
+        let items = form_coll_items(pool, ft_id)
+        let parsed: Vec<str> = []
+        for i in 0..items.len() {
+            if form_ident_str(pool, items[i]) is .Some(raw_f) {
+                let f = if raw_f.starts_with(":") {
+                    let v: view str = raw_f[1..raw_f.len()]
+                    v.to_owned()
+                } else {
+                    raw_f
+                }
+                if !f.is_empty() && f != "cljs" {
+                    push_unique_str(mut parsed, f)
+                }
+            }
+        }
+        cfg.has_features = true
+        cfg.features = move parsed
+    }
+    if pool.map_get_kw(map_id, "", "closure-defines") is .Some(cd_id) {
+        let cidx = cd_id.to_u64()
+        if cidx < pool.nodes.len() {
+            if pool.nodes[cidx].kind is .Map { entries } {
+                let i: u64 = 0
+                while i + 1 < entries.len() {
+                    let .Some(k_raw) = form_ident_str(pool, entries[i]) else {
+                        fail ConfigError { message: "invalid :closure-defines key in cljs-ts configuration" }
+                    }
+                    let .Some(dv) = parse_define_val_form(pool, entries[i + 1]) else {
+                        fail ConfigError { message: "invalid :closure-defines value for '$k_raw' in cljs-ts configuration" }
+                    }
+                    cfg.closure_defines.insert(canonicalize_define_key(k_raw), move dv)
+                    i += 2
+                }
+            } else {
+                fail ConfigError { message: ":closure-defines must be an EDN map" }
             }
         }
     }
@@ -322,5 +573,29 @@ test "load_project_config fails cleanly on missing explicit --config or malforme
             ConfigError { message } => message
         }
         assert abs_err.contains("shared-dts")
+    }
+}
+
+test "load_project_config parses :dts :enabled and :out-dir" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proj")?
+        std.sys.Fs.write_atomic(
+            "/proj/cljs-ts.edn",
+            "{:dts {:enabled false :out-dir \"target/types\"}}\n",
+        )?
+        let cfg = load_project_config("/proj", "", "")?
+        assert cfg.emit_dts == .Some(false)
+        assert cfg.dts_out_dir == "target/types"
+
+        // Consistent CLI/EDN numeric define normalization and rejection of malformed numbers
+        assert normalize_define_num_js("1__2", false).is_none()
+        assert normalize_define_num_js("16rFF", false) == .Some("255")
+        assert normalize_define_num_js("36r1r", false) == .Some("63")
+        assert normalize_define_num_js("36r1M", false) == .Some("58")
+        assert normalize_define_num_js("42N", false) == .Some("42")
+        assert normalize_define_num_js("0377", false) == .Some("255")
+        assert parse_cli_define_str("16rFF") is .Int { raw: r_hex } && r_hex == "255"
+        assert parse_cli_define_str("42N") is .Int { raw: r_big } && r_big == "42"
+        assert parse_cli_define_str("\"16rFF\"") is .Str { val: s_hex } && s_hex == "16rFF"
     }
 }

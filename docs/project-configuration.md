@@ -17,7 +17,7 @@ cljs_ts compile \
 
 Out of the box, `cljs_ts` handles:
 
-- **Build & entry discovery:** Reads `<project>/shadow-cljs.edn` and selects `:app` (or the sole build in `:builds`; pass `--build <id>` to pick another build, or `--entry <ns>` when you do not use `shadow-cljs.edn`). Supports `:entries`, `:main`, `:init-fn`, `:exports`, `:exports-var`, `:modules`, and `:node-test` builds.
+- **Build, mode & entry discovery:** Reads `<project>/shadow-cljs.edn` and selects `:app` (or the sole build in `:builds`; pass `--build <id>` to pick another build, `--mode dev|release` to merge `:dev` or `:release` overlays, or `--entry <ns>` when you do not use `shadow-cljs.edn`). Supports `:entries`, `:main`, `:init-fn`, `:exports`, `:exports-var`, `:modules`, `:node-test`, `:compiler-options {:reader-features ...}`, and `:closure-defines` (`goog-define` vars, `goog.DEBUG`, and `goog.debug.LOGGING_ENABLED`). `.d.ts` emission stays enabled by default in both `release` and `dev` modes (pass `--no-dts` to skip declarations or `--dts-out DIR` to emit them into a separate folder).
 - **Classpath resolution without a JVM:** Uses the best-scoring CLJS `.cp` file in `<project>/.cpcache/` when present; otherwise resolves `<project>/deps.edn` or standalone `shadow-cljs.edn` (`:source-paths`, `:dependencies`, and fallback `project.clj` `:dependencies`) directly against `~/.m2/repository` (or `$M2_REPO`) and `~/.gitlibs/libs`. You can also pass an explicit colon-separated classpath file with `--cp FILE`.
 - **Classpath `defmacro` & pure schema-builder evaluation:** Evaluates pure Clojure `.clj` and `.cljc` `defmacro` definitions from your source tree and dependency JARs natively in Blood (cached once per macro namespace), including `net.cgrand.macrovich/case` (`:cljs` branch), syntax-quote/unquote-splicing, auto-gensyms, destructuring, `clojure.walk`, `clojure.string`, `clojure.set`, and pure `.cljc`/`.cljs` functions that return Malli schema data.
 - **Standard Malli declarations:** Extracts TypeScript types from `malli.experimental/defn`, `malli.registry/def`, `malli.registry/register!`, `.cljs`-local `def` schemas, and `^:export` vars carrying `:schema` metadata.
@@ -206,13 +206,16 @@ node /path/to/cljs-ts/verify/check_dts.mjs ./target/cljs_ts \
 
 `cljs_ts` loads and merges settings in this order (later sources win for scalar settings; collection settings accumulate unique entries):
 
-1. **Built-in defaults:**
+1. **Built-in & mode defaults:**
+   - `--mode release` (default): fallback reader features `[:cljs :cljs-release]`, `goog.DEBUG = false`, macro `&env` `:shadow.build/mode :release`
+   - `--mode dev`: fallback reader features `[:cljs :cljs-dev]`, `goog.DEBUG = true`, macro `&env` `:shadow.build/mode :dev`
    - `:malli {:defn-namespaces [malli.experimental], :registry-namespaces [malli.registry]}`
-   - `:dts {:module-prefix "cljs", :shared-dts "cljs.shared.d.ts", :readonly false}`
-   - `:source-map false`, empty `:macro-paths`, `:schema-registrars`, `:open-unions`, and `:opaque`
-2. **`:cljs-ts` map inside `<project>/shadow-cljs.edn`** (optional, if you prefer keeping all build config in one file)
-3. **`<project>/cljs-ts.edn`** (or the explicit file passed to `--config FILE`)
-4. **CLI flags & environment overrides:** `--opaque`, `--shared-dts`, `--readonly-dts` (`CLJS_TS_READONLY=1`), `--source-map`, `--no-source-map`
+   - `:dts {:enabled true, :module-prefix "cljs", :shared-dts "cljs.shared.d.ts", :readonly false}`
+   - `:source-map false`, empty `:macro-paths`, `:schema-registrars`, `:open-unions`, `:opaque`, and `:closure-defines`
+2. **Selected build in `<project>/shadow-cljs.edn`:** base `:compiler-options {:reader-features ...}` and `:closure-defines`, overlaid with the active `:release` or `:dev` sub-map
+3. **`:cljs-ts` map inside `<project>/shadow-cljs.edn`** (optional, if you prefer keeping all build config in one file)
+4. **`<project>/cljs-ts.edn`** (or the explicit file passed to `--config FILE`)
+5. **CLI flags & environment overrides:** `--features`, `--define`, `--dts` / `--no-dts`, `--dts-out`, `--opaque`, `--shared-dts`, `--readonly-dts` (`CLJS_TS_READONLY=1`), `--source-map`, `--no-source-map`
 
 ### Full key reference
 
@@ -233,7 +236,14 @@ node /path/to/cljs-ts/verify/check_dts.mjs ./target/cljs_ts \
 
  :opaque [acme.schema/query]
 
- :dts {:module-prefix "cljs"
+ :features [:cljs-release]
+
+ :closure-defines {goog.debug.LOGGING_ENABLED true
+                   acme.app/BANNER "prod"}
+
+ :dts {:enabled true
+       :out-dir "target/cljs_types"
+       :module-prefix "cljs"
        :shared-dts "cljs.shared.d.ts"
        :readonly false}
 
@@ -245,11 +255,15 @@ node /path/to/cljs-ts/verify/check_dts.mjs ./target/cljs_ts \
 | `:macro-paths` | vector of strings | `[]` | Accumulates unique paths | Project-relative (or absolute) directories searched first when loading `.clj`/`.cljc` namespaces for compile-time macro and schema evaluation. Ignored by runtime JS codegen. |
 | `:malli` → `:defn-namespaces` | vector/set of symbols, keywords, or strings | `[malli.experimental]` | Accumulates | Macro namespaces whose `defn` / `defn-` forms support Malli `:-` return and parameter schema annotations. |
 | `:malli` → `:registry-namespaces` | vector/set of symbols, keywords, or strings | `[malli.registry]` | Accumulates | Namespaces whose `def` / `register!` forms register Malli schemas into the global `.d.ts` schema index. |
-| `:schema-registrars` | vector/set of qualified symbols, keywords, or strings | `[]` | Accumulates | Top-level functions evaluated at analysis time in ClojureScript mode (`#{:cljs :cljs-release}`) to capture dynamic schema registrations. |
+| `:schema-registrars` | vector/set of qualified symbols, keywords, or strings | `[]` | Accumulates | Top-level functions evaluated at analysis time in ClojureScript mode to capture dynamic schema registrations. |
 | `:open-unions` | vector of `{:target :ns/name, :member-ns "ns", :dispatch-key :k}` maps | `[]` | Appends rules | Synthesizes `:target` as a union of all registered schemas under `:member-ns` (tuple-tag `:multi` when `:dispatch-key` is omitted; map-key `:multi` when `:dispatch-key` is set). |
 | `:opaque` | vector/set of qualified symbols, keywords, or strings | `[]` | Accumulates (plus `--opaque`) | Emits unique-symbol branded TypeScript types instead of structural object shapes for the listed registry schemas. |
+| `:features` | vector/set of keywords, symbols, or strings | from build/mode | Overrides `shadow-cljs.edn` `:reader-features` (overridden by `--features`) | Reader conditional features active alongside `:cljs` (for example, `[:cljs-dev]` or `[:cljs-test]`). |
+| `:closure-defines` | map of symbol/keyword/string → boolean, number, or string | from build/mode | Merges over `shadow-cljs.edn` `:closure-defines` (overridden by `--define`) | Overrides `(goog-define VAR default)` bindings and `goog.*` globals (including `goog.DEBUG` and `goog.debug.LOGGING_ENABLED`). |
+| `:dts` → `:enabled` | boolean | `true` | Overrides (overridden by `--dts` / `--no-dts`) | Controls whether `.d.ts` declarations and `cljs-dts-modules.txt` are emitted. |
+| `:dts` → `:out-dir` | path string | same as `--out` | Overrides (overridden by `--dts-out`) | Emits `.d.ts` files and `cljs-dts-modules.txt` into a separate directory from `--out`. |
 | `:dts` → `:module-prefix` | string, symbol, or keyword | `"cljs"` | Overrides (overridden by `check_dts.mjs --module-prefix`; `check_dts.mjs` also accepts `--config`) | Import prefix mapped to `--out` in TypeScript consumers (used by `verify/check_dts.mjs`). |
-| `:dts` → `:shared-dts` | plain filename string (no `/` or `..`) | `"cljs.shared.d.ts"` | Overrides (overridden by `--shared-dts`) | Filename of the shared TypeScript type alias declaration module in `--out`. |
+| `:dts` → `:shared-dts` | plain filename string (no `/` or `..`) | `"cljs.shared.d.ts"` | Overrides (overridden by `--shared-dts`) | Filename of the shared TypeScript type alias declaration module. |
 | `:dts` → `:readonly` | boolean | `false` | Overrides (overridden by `--readonly-dts` / `CLJS_TS_READONLY=1`) | Emits `readonly T[]` and `Readonly<...>` in value positions while keeping inline parameter containers mutable. |
 | `:source-map` | boolean | `false` | Overrides (overridden by `--source-map` / `--no-source-map`) | Emits `<module>.js.map` Source Map v3 files with embedded `sourcesContent` alongside `.js` outputs. |
 

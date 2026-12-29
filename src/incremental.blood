@@ -9,6 +9,8 @@ pub struct BuildManifest {
 }
 
 priv const MANIFEST_FILE: str = ".cljs-ts-manifest.txt"
+priv const DTS_ONLY_MANIFEST_FILE: str = ".cljs-ts-dts-manifest.txt"
+priv const DTS_MODULES_FILE: str = "cljs-dts-modules.txt"
 
 pub fn load_manifest(out_dir: str) -> BuildManifest needs { std.sys.Fs } {
     let path = std.path.join(out_dir, MANIFEST_FILE)
@@ -106,11 +108,20 @@ pub fn is_safe_shared_dts_filename(name: str) -> bool {
     is_safe_artifact_filename(name) && name.len() > 5 && name.ends_with(".d.ts")
 }
 
-priv fn remove_stale_list(out_dir: str, prev_files: Vec<str>, current: Set<str>) -> u64 needs { std.sys.Fs } {
+priv fn matches_artifact_kind(name: str, suffix: str) -> bool {
+    is_safe_artifact_filename(name) && name.len() > suffix.len() && name.ends_with(suffix)
+}
+
+priv fn remove_stale_list(
+    out_dir: str,
+    prev_files: Vec<str>,
+    current: Set<str>,
+    required_suffix: str,
+) -> u64 needs { std.sys.Fs } {
     let removed: u64 = 0
     for i in 0..prev_files.len() {
         let f = prev_files[i]
-        if !is_safe_artifact_filename(f) {
+        if !matches_artifact_kind(f, required_suffix) {
             continue
         }
         if !current.contains(f) {
@@ -129,6 +140,19 @@ priv fn remove_stale_list(out_dir: str, prev_files: Vec<str>, current: Set<str>)
     removed
 }
 
+priv fn remove_file_if_exists(path: str) -> u64 needs { std.sys.Fs } {
+    if std.sys.Fs.exists(path) ?? false {
+        let ok = try {
+            std.sys.Fs.remove(path)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if ok { return 1u64 }
+    }
+    0u64
+}
+
 /// Removes any previously emitted `.js`, `.d.ts`, or `.js.map` files no longer in the current build.
 pub fn cleanup_stale(
     out_dir: str,
@@ -138,10 +162,68 @@ pub fn cleanup_stale(
     current_maps: Set<str>,
 ) -> u64 needs { std.sys.Fs } {
     let removed: u64 = 0
-    removed += remove_stale_list(out_dir, prev.js_files, current_js)
-    removed += remove_stale_list(out_dir, prev.dts_files, current_dts)
-    removed += remove_stale_list(out_dir, prev.map_files, current_maps)
+    removed += remove_stale_list(out_dir, prev.js_files, current_js, ".js")
+    removed += remove_stale_list(out_dir, prev.dts_files, current_dts, ".d.ts")
+    if prev.dts_files.len() > 0 && current_dts.len() == 0 {
+        removed += remove_file_if_exists(std.path.join(out_dir, DTS_MODULES_FILE))
+    }
+    removed += remove_stale_list(out_dir, prev.map_files, current_maps, ".js.map")
     removed
+}
+
+pub fn load_dts_only_manifest(dts_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let path = std.path.join(dts_dir, DTS_ONLY_MANIFEST_FILE)
+    let txt_opt: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .None
+        Malformed { .. } => .None
+    }
+    let .Some(txt) = txt_opt else { return [] }
+    let out: Vec<str> = []
+    let lines = txt.split("\n")
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.starts_with("dts:") {
+            let v: view str = line[4..line.len()]
+            out.push(v.to_owned())
+        }
+    }
+    out
+}
+
+pub fn save_dts_only_manifest(dts_dir: str, dts_files: Vec<str>) needs { std.sys.Fs } {
+    let b = std.bytes.Bytes.with_capacity(512)
+    let sd = dts_files.clone()
+    sd.sort()
+    for i in 0..sd.len() {
+        b.push_str("dts:")
+        b.push_str(sd[i])
+        b.push_byte('\n')
+    }
+    let content = b.to_str() ?? ""
+    let path = std.path.join(dts_dir, DTS_ONLY_MANIFEST_FILE)
+    let existing_opt: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .None
+        Malformed { .. } => .None
+    }
+    let unchanged = match existing_opt {
+        .Some(existing) => existing == content
+        .None => false
+    }
+    if !unchanged {
+        let _ = try { std.sys.Fs.write_atomic(path, content)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+pub fn cleanup_stale_dts_only(dts_dir: str, prev_dts: Vec<str>, current_dts: Set<str>) -> u64 needs { std.sys.Fs } {
+    let removed = remove_stale_list(dts_dir, prev_dts, current_dts, ".d.ts")
+    if prev_dts.len() > 0 && current_dts.len() == 0 {
+        removed += remove_file_if_exists(std.path.join(dts_dir, DTS_MODULES_FILE))
+    }
+    removed
+}
+
+pub fn remove_dts_only_manifest(dts_dir: str) needs { std.sys.Fs } {
+    let _ = remove_file_if_exists(std.path.join(dts_dir, DTS_ONLY_MANIFEST_FILE))
 }
 
 test "manifest tracks and removes stale .js.map files when disabled or pruned" {
@@ -197,5 +279,39 @@ test "cleanup_stale refuses to delete traversal or subdirectory paths outside ou
         assert !is_safe_artifact_filename("bad\rname.d.ts")
         assert !is_safe_artifact_filename(" trailing.d.ts ")
         assert is_safe_artifact_filename("acme.shared.d.ts")
+    }
+}
+
+test "cleanup_stale and cleanup_stale_dts_only enforce artifact suffix per manifest kind and never delete non-dts files" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/dts_kind")?
+        std.sys.Fs.write_atomic("/dts_kind/handwritten.js", "module.exports = 1;\n")?
+        std.sys.Fs.write_atomic("/dts_kind/keep.txt", "notes\n")?
+        std.sys.Fs.write_atomic("/dts_kind/stale.d.ts", "export const x: number;\n")?
+        std.sys.Fs.write_atomic(
+            "/dts_kind/.cljs-ts-dts-manifest.txt",
+            "dts:handwritten.js\ndts:keep.txt\ndts:stale.d.ts\n",
+        )?
+        let prev_dts = load_dts_only_manifest("/dts_kind")
+        let removed_dts = cleanup_stale_dts_only("/dts_kind", prev_dts, Set.new())
+        assert removed_dts == 1
+        assert std.sys.Fs.exists("/dts_kind/handwritten.js")?
+        assert std.sys.Fs.exists("/dts_kind/keep.txt")?
+        assert !(std.sys.Fs.exists("/dts_kind/stale.d.ts")?)
+
+        std.sys.Fs.make_dir_all("/mix_kind")?
+        std.sys.Fs.write_atomic("/mix_kind/handwritten.js", "module.exports = 1;\n")?
+        std.sys.Fs.write_atomic("/mix_kind/readme.md", "# hi\n")?
+        std.sys.Fs.write_atomic("/mix_kind/old.js", "// old\n")?
+        std.sys.Fs.write_atomic(
+            "/mix_kind/.cljs-ts-manifest.txt",
+            "dts:handwritten.js\njs:readme.md\nmap:handwritten.js\njs:old.js\n",
+        )?
+        let prev_mix = load_manifest("/mix_kind")
+        let removed_mix = cleanup_stale("/mix_kind", prev_mix, Set.new(), Set.new(), Set.new())
+        assert removed_mix == 1
+        assert std.sys.Fs.exists("/mix_kind/handwritten.js")?
+        assert std.sys.Fs.exists("/mix_kind/readme.md")?
+        assert !(std.sys.Fs.exists("/mix_kind/old.js")?)
     }
 }

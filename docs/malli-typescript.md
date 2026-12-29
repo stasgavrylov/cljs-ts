@@ -433,8 +433,11 @@ When a transformation maps a finite set of input kinds to matching output kinds,
 ## Compiler options, `cljs-ts.edn`, and verification
 
 - `--config FILE`: loads an explicit `cljs-ts.edn` configuration file (default: `<project>/cljs-ts.edn`, merged over `:cljs-ts` in `shadow-cljs.edn`).
+- `--dts` / `--no-dts` (or `:dts {:enabled true|false}`): enables or skips `.d.ts` declaration output. Declarations remain enabled by default in both `--mode release` and `--mode dev`; switching to `--no-dts` removes stale `.d.ts` files and `cljs-dts-modules.txt`.
+- `--dts-out DIR` (or `:dts {:out-dir "DIR"}`): writes `.d.ts` files and `cljs-dts-modules.txt` into a separate directory from `--out`, tracked by `.cljs-ts-dts-manifest.txt`.
 - `--readonly-dts` (or `CLJS_TS_READONLY=1`, or `:dts {:readonly true}`): emits `readonly T[]` and `Readonly<...>` for container types in value positions while keeping inline parameter containers mutable.
 - `--shared-dts FILE` (or `:dts {:shared-dts FILE}`): changes the shared declarations filename (default: `cljs.shared.d.ts`).
+- `--mode release|dev`, `--features f1,f2` (or `:features [...]`), and `--define KEY=VAL` (or `:closure-defines {...}`): select `shadow-cljs.edn` `:release`/`:dev` `:reader-features` and `:closure-defines` overlays, override active reader-conditional branches (`#?(:cljs-dev ...)`), and bind `(goog-define ...)` / `goog.*` compile-time constants (`goog.DEBUG`, `goog.debug.LOGGING_ENABLED`).
 - `--opaque SCHEMA` (or `:opaque [ns/name ...]`): marks a registered schema keyword opaque without editing its source definition (repeatable).
 - `:malli {:defn-namespaces [...] :registry-namespaces [...]}` in `cljs-ts.edn`: registers custom project Malli `defn` and `registry/def` wrapper namespaces.
 - `:schema-registrars [ns/define-fn ...]` and `:open-unions [{:target :ns/union :member-ns "member.ns" :dispatch-key :k}]` in `cljs-ts.edn`: captures load-time schema registration helpers and synthesizes namespace-grouped discriminated unions. See [project-configuration.md](project-configuration.md) for the full user configuration reference and [`../skills/cljs-ts-integrate/SKILL.md`](../skills/cljs-ts-integrate/SKILL.md) for the agent integration workflow.

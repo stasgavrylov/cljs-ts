@@ -15,6 +15,9 @@ pub fn canonicalize_cljs_ns(ns: str) -> str {
     if ns == "clojure.reader" { return "cljs.reader" }
     if ns == "clojure.core.async" { return "cljs.core.async" }
     if ns == "clojure.core.async.macros" { return "cljs.core.async.macros" }
+    if ns == "clojure.spec.alpha" { return "cljs.spec.alpha" }
+    if ns == "clojure.spec.gen.alpha" { return "cljs.spec.gen.alpha" }
+    if ns == "clojure.spec.test.alpha" { return "cljs.spec.test.alpha" }
     ns.clone()
 }
 
@@ -195,6 +198,10 @@ priv fn parse_require_spec(
                 }
                 decl.aliases.insert(a, full.clone())
             }
+        } else if opt == "default" {
+            if pool.sym_full_name(val) is .Some(d_sym) {
+                decl.refers.insert(d_sym, (full.clone(), ""))
+            }
         } else if opt == "as-alias" {
             as_alias_only = true
             if pool.sym_full_name(val) is .Some(a) {
@@ -338,10 +345,110 @@ pub struct ParsedUnit {
     source_path: str = ""
     source_text: str = ""
     source_hash: u64
+    is_closure_js: bool = false
+    closure_is_module: bool = false
     decl: NsDecl
     pool: cljs_ts.edn.FormPool
     forms: Vec<u32>
     inlined_resources: Vec<(str, str)> = []
+    reader_features: Vec<str> = ["cljs", "cljs-release"]
+}
+
+priv fn is_ascii_js_ident_or_dot(c: u8) -> bool {
+    (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '$' || c == '.'
+}
+
+priv fn match_bytes_at(b: [u8], pos: u64, pat: str) -> bool {
+    let pb: [u8] = pat
+    if pos + pb.len() > b.len() { return false }
+    for k in 0..pb.len() {
+        if b[pos + k] != pb[k] { return false }
+    }
+    true
+}
+
+priv fn extract_goog_call_arg(src: str, b: [u8], after_kw: u64) -> Option<(str, u64)> {
+    let n = b.len()
+    let p = after_kw
+    while p < n && (b[p] == ' ' || b[p] == '\t' || b[p] == '\r' || b[p] == '\n') { p += 1 }
+    if p >= n || b[p] != '(' { return .None }
+    p += 1
+    while p < n && (b[p] == ' ' || b[p] == '\t' || b[p] == '\r' || b[p] == '\n') { p += 1 }
+    if p >= n || (b[p] != '"' && b[p] != '\'') { return .None }
+    let q = b[p]
+    p += 1
+    let start = p
+    while p < n && b[p] != q {
+        if b[p] == '\\' && p + 1 < n {
+            p += 2
+        } else {
+            p += 1
+        }
+    }
+    if p >= n { return .None }
+    let sv: view str = src[start..p]
+    .Some((sv.to_owned(), p + 1))
+}
+
+/// Scans a classpath `.js` file for `goog.provide(...)` / `goog.module(...)` and `goog.require(...)`.
+/// Returns `.Some((decl, is_module))` if the `.js` file is a Google Closure namespace/module, else `.None`.
+priv fn parse_closure_js_decl(src: str, fallback_ns: str) -> Option<(NsDecl, bool)> {
+    let b: [u8] = src
+    let n = b.len()
+    let decl = NsDecl.empty(fallback_ns)
+    let has_provide = false
+    let is_module = false
+    let i: u64 = 0
+    while i < n {
+        let c = b[i]
+        if c == '/' && i + 1 < n && b[i + 1] == '/' {
+            i += 2
+            while i < n && b[i] != '\n' { i += 1 }
+            continue
+        }
+        if c == '/' && i + 1 < n && b[i + 1] == '*' {
+            i += 2
+            while i + 1 < n && !(b[i] == '*' && b[i + 1] == '/') { i += 1 }
+            i = if i + 1 < n { i + 2 } else { n }
+            continue
+        }
+        if c == '"' || c == '\'' || c == '`' {
+            let q = c
+            i += 1
+            while i < n && b[i] != q {
+                if b[i] == '\\' && i + 1 < n { i += 2 } else { i += 1 }
+            }
+            if i < n { i += 1 }
+            continue
+        }
+        if c == 'g' && (i == 0 || !is_ascii_js_ident_or_dot(b[i - 1])) {
+            if match_bytes_at(b, i, "goog.provide") {
+                if extract_goog_call_arg(src, b, i + 12) is .Some((_, next_i)) {
+                    has_provide = true
+                    i = next_i
+                    continue
+                }
+            } else if match_bytes_at(b, i, "goog.module") && !(i + 11 < n && is_ascii_js_ident_or_dot(b[i + 11])) {
+                if extract_goog_call_arg(src, b, i + 11) is .Some((_, next_i)) {
+                    has_provide = true
+                    is_module = true
+                    i = next_i
+                    continue
+                }
+            } else if match_bytes_at(b, i, "goog.require") {
+                if extract_goog_call_arg(src, b, i + 12) is .Some((req_raw, next_i)) {
+                    let canon = canonicalize_cljs_ns(req_raw)
+                    if !canon.is_empty() && canon != fallback_ns && canon != "goog" && !canon.starts_with("goog.") {
+                        push_unique(mut decl.req_ns, canon)
+                    }
+                    i = next_i
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+    if has_provide { .Some((decl, is_module)) } else { .None }
 }
 
 pub struct GraphError {
@@ -378,6 +485,34 @@ pub fn load_reachable_graph(
         }
         let _ = visited.insert(ns.clone())
         let .Some(rel_path) = cp.resolve_cljs(ns) else {
+            if cp.resolve_closure_js(ns) is .Some(js_rel_path) {
+                let js_src = cp.read_source(js_rel_path) catch {
+                    cljs_ts.classpath.CpError { message } => fail GraphError { message }
+                }
+                if parse_closure_js_decl(js_src, ns) is .Some((js_decl, is_mod)) {
+                    for ri in 0..js_decl.req_ns.len() {
+                        let req = js_decl.req_ns[ri].clone()
+                        if !visited.contains(req) {
+                            queue.push(req)
+                        }
+                    }
+                    let js_unit = ParsedUnit {
+                        ns: ns.clone()
+                        rel_path: js_rel_path.clone()
+                        disk_dir: cp.disk_dir_of(js_rel_path)
+                        source_path: cp.source_display_path(js_rel_path)
+                        source_hash: std.hash.xxh64(js_src, 0u64)
+                        source_text: move js_src
+                        is_closure_js: true
+                        closure_is_module: is_mod
+                        decl: js_decl
+                        pool: cljs_ts.edn.FormPool.new()
+                        forms: []
+                    }
+                    units_by_ns.insert(ns, move js_unit)
+                    continue
+                }
+            }
             if required_roots.contains(ns) {
                 fail GraphError { message: "entry namespace not found on classpath: $ns" }
             }
@@ -417,6 +552,7 @@ pub fn load_reachable_graph(
             pool
             forms
             inlined_resources
+            reader_features: features.clone()
         }
         units_by_ns.insert(ns, move unit)
     }

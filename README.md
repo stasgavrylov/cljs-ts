@@ -20,19 +20,35 @@ Given a project with a `shadow-cljs.edn` (`:builds {:app {:entries [...]}}`), `c
 - `cljs-dts-modules.txt`, sorted manifest of emitted entry declaration modules
 - `.cljs-ts-manifest.txt`, incremental build manifest used to skip unchanged file writes and remove stale `.js`, `.js.map`, and `.d.ts` outputs
 
-## Prerequisites
+## Install
 
-- Blood toolchain (`blood 0.0.19` or compatible; requires Clang 16+ on macOS 15+ arm64, Linux x86-64-v3, or Linux arm64)
+### With `mise` (prebuilt binary, no Blood toolchain needed)
+
+Prebuilt native binaries are published on [GitHub Releases](https://github.com/stasgavrylov/cljs-ts/releases) for macOS arm64 (`darwin-arm64`), Linux x86_64 (`linux-x86_64`), and Linux arm64 (`linux-arm64`).
+
+Add `cljs_ts` to your project's `mise.toml`:
+
+```toml
+[tools]
+"github:stasgavrylov/cljs-ts" = "0.1.0"
+```
+
+Or install it globally from the terminal:
+
+```bash
+mise use -g github:stasgavrylov/cljs-ts@0.1.0
+cljs_ts --version
+```
+
+### Build from source
+
+Building `cljs_ts` from source requires:
+
+- Blood toolchain (`blood 0.0.25` or compatible; requires Clang 16+ on macOS 15+ arm64, Linux x86-64-v3, or Linux arm64)
 - Node.js (only needed to run compiled JavaScript or the `verify/` scripts, not to compile)
 - Local Maven/gitlibs cache (`~/.m2/repository`, optionally overridden via `M2_REPO`, and `~/.gitlibs/libs`) when resolving third-party ClojureScript dependencies from `deps.edn` or a `.cp` file
 
-Install Blood using the instructions in the [Blood repository](https://github.com/anomalyco/blood), then check that it is on your `PATH`:
-
-```bash
-blood --version
-```
-
-## Build from source
+Install Blood using the instructions in the [Blood repository](https://github.com/anomalyco/blood), then build:
 
 ```bash
 git clone https://github.com/stasgavrylov/cljs-ts.git
@@ -63,15 +79,21 @@ blood build --release --opt 3 -o ./cljs_ts
 |---|---|---|
 | `--project DIR` | `.` | Project root containing `shadow-cljs.edn` (and optional `deps.edn`). Aliases: `--root`, `--worktree`. |
 | `--build ID` | `:app` or sole build | Select a build from `:builds` in `shadow-cljs.edn`. Supports `:entries`, `:main`, `:init-fn`, `:exports`, `:exports-var`, `:modules`, and `:node-test` (which discovers matching test namespaces and emits `node-test-runner.js`). |
+| `--mode MODE` | `release` | Build mode (`release` or `dev`). Merges `:release` or `:dev` `:reader-features` and `:closure-defines` overlays from `shadow-cljs.edn`, sets default `goog.DEBUG` (`false` in `release`, `true` in `dev`), and sets `:shadow.build/mode` in macro `&env`. `.d.ts` emission stays enabled by default in both modes. |
+| `--features LIST` | from build/mode | Comma-separated reader conditional features (for example, `cljs-dev` or `cljs-dev,cljs-test`), overriding `:reader-features` from `shadow-cljs.edn` and `cljs-ts.edn`. `:cljs` is always included. |
+| `--define KEY=VAL` | from build/mode | Override a `:closure-defines` / `goog-define` value (for example, `goog.debug.LOGGING_ENABLED=true` or `acme.app/BANNER="dev"`). Repeatable. |
 | `--entry NS` | none | Compile explicit entry namespace(s) instead of reading entries from a build target. Repeatable. |
 | `--config FILE` | `<project>/cljs-ts.edn` | Load project extension config from `FILE` (merged over optional `:cljs-ts` in `shadow-cljs.edn`). |
-| `--out DIR` | `./out` | Output directory for generated `.js`, `.js.map`, `.d.ts`, and manifests. Created if missing. |
+| `--out DIR` | `./out` | Output directory for generated `.js`, `.js.map`, `.d.ts` (unless `--dts-out` is set), and manifests. Created if missing. |
+| `--dts`, `--no-dts` | `--dts` | Enable or skip TypeScript `.d.ts` declaration emission. Passing `--no-dts` removes stale `.d.ts` and `cljs-dts-modules.txt` files tracked in `--out`. |
+| `--dts-out DIR` | same as `--out` | Write `.d.ts` files and `cljs-dts-modules.txt` to a separate directory from `--out`. |
 | `--cp FILE` | auto | Colon-separated classpath file (such as Clojure's `.cpcache/*.cp`). When omitted, `cljs_ts` picks the newest CLJS `.cp` file under `<project>/.cpcache/`, or resolves `<project>/deps.edn` or standalone `shadow-cljs.edn` (`:source-paths` and `:dependencies`) against `~/.m2/repository` and `~/.gitlibs/libs`. |
 | `--shared-dts FILE` | `cljs.shared.d.ts` | Filename for the shared TypeScript declarations module. |
 | `--opaque SCHEMA` | none | Mark a registered Malli schema keyword (such as `my.app/handle`) as an opaque branded TypeScript type. Repeatable. |
 | `--readonly-dts` | off | Emit `readonly` arrays and `Readonly<...>` objects in `.d.ts` files. Also enabled when `CLJS_TS_READONLY=1` is set. |
 | `--source-map`, `--no-source-map` | off | Enable or disable `<module>.js.map` Source Map v3 files and `//# sourceMappingURL=...` trailers. Disabling removes stale `.js.map` files tracked in `.cljs-ts-manifest.txt`. |
 | `--timings` | off | Print namespace counts, written/skipped/stale file counts, and per-phase millisecond timings. |
+| `--version`, `-V` | — | Print the `cljs_ts` version and exit. |
 
 ### Running compiled output in Node
 
@@ -98,13 +120,16 @@ When a codebase defines custom Malli `defn`/`registry` wrapper namespaces, load-
  :open-unions [{:target :acme.schema/clause
                 :member-ns "acme.clause"}]
  :opaque [acme.schema/query]
- :dts {:module-prefix "cljs"
+ :features [:cljs-release]
+ :closure-defines {goog.debug.LOGGING_ENABLED true}
+ :dts {:enabled true
+       :module-prefix "cljs"
        :shared-dts "cljs.shared.d.ts"
        :readonly false}
  :source-map false}
 ```
 
-`:macro-paths` overrides namespaces during compile-time macro and schema evaluation only; runtime JavaScript emission still compiles the project's real `.cljs`/`.cljc` files. CLI flags (`--shared-dts`, `--opaque`, `--readonly-dts`, `--source-map`, `--no-source-map`) override matching `cljs-ts.edn` defaults.
+`:macro-paths` overrides namespaces during compile-time macro and schema evaluation only; runtime JavaScript emission still compiles the project's real `.cljs`/`.cljc` files. CLI flags (`--mode`, `--features`, `--define`, `--dts`, `--no-dts`, `--dts-out`, `--shared-dts`, `--opaque`, `--readonly-dts`, `--source-map`, `--no-source-map`) override matching `shadow-cljs.edn` and `cljs-ts.edn` defaults.
 
 See [docs/project-configuration.md](docs/project-configuration.md) for the step-by-step setup guide, `:macro-paths` shimming walkthrough, configuration precedence rules, and troubleshooting table.
 
@@ -187,6 +212,6 @@ To measure timings on your own project, pass `--timings` (or wrap the command in
 
 ## Scope and limitations
 
-- Emits CommonJS JavaScript modules using reader features `#{:cljs :cljs-release}`, plus `node-test-runner.js` for `:node-test` builds.
+- Emits CommonJS JavaScript modules using the selected build's `:reader-features` and `--mode` (`#{:cljs :cljs-release}` by default, `#{:cljs :cljs-dev}` under `--mode dev`, or explicit `--features`), plus `node-test-runner.js` for `:node-test` builds.
 - Evaluates pure Clojure `.clj` and `.cljc` `defmacro` definitions from the classpath natively in Blood (cached once per macro namespace), along with built-in expanders for `cljs.core`, `cljs.test`, `cljs.pprint`, `cljs.core.async`, `malli.experimental`, `malli.registry`, `shadow.resource/inline`, and common CLJS libraries (`better-cond`, `camel-snake-kebab`, `taoensso.encore`/`truss`, `lambdaisland.glogi`, `borkdude.dynaload`, `net.cgrand.macrovich`, `cljs.cache`). Macros that call JVM host classes or constructors fail with a structured `MacroExpand` diagnostic and can be overridden via `:macro-paths` in `cljs-ts.edn`.
 - The built-in `deps.edn` and `shadow-cljs.edn` classpath resolvers read already-cached JARs and POMs from `~/.m2/repository` (or `$M2_REPO`) and `~/.gitlibs/libs`; they do not download artifacts over the network.

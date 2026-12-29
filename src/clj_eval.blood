@@ -209,6 +209,8 @@ pub struct MacroEnv {
     ir_arities: Vec<CompiledArity>
     ir_fns: Vec<CompiledFn>
     compiled_fn_by_sym: Map<u64, (u32, bool)>
+    build_mode_dev: bool = false
+    cljs_features: Vec<str> = ["cljs", "cljs-release"]
 }
 
 priv fn MacroEnv.new(
@@ -277,6 +279,14 @@ pub fn MacroEnv.preload_source(mut env: MacroEnv, rel_path: str, src: str) {
     }
 }
 
+pub fn MacroEnv.set_build_mode_dev(mut env: MacroEnv, is_dev: bool) {
+    env.build_mode_dev = is_dev
+}
+
+pub fn MacroEnv.set_cljs_features(mut env: MacroEnv, features: Vec<str>) {
+    env.cljs_features = features.clone()
+}
+
 priv fn MacroEnv.namespace_load_count(env: MacroEnv, ns: str) -> u64 {
     env.load_counts.lookup(ns) ?? 0u64
 }
@@ -296,6 +306,8 @@ priv struct EvalState {
     capture_registrations: bool
     captured: Vec<(str, str, u32)>
     evaled_defs: Map<str, (u32, bool)>
+    dynamic_bindings: Map<str, u32> = Map.new()
+    print_buf: Option<std.bytes.Bytes> = .None
     known_schema_vals: Map<str, u32>
     stack: Vec<u32> = []
     arg_buf: Vec<u32> = []
@@ -963,7 +975,7 @@ priv fn parse_and_store_ns(
     env.load_counts.insert(ns.clone(), prev_cnt + 1)
 
     let pool = cljs_ts.edn.FormPool.new()
-    let features: Vec<str> = if cljs_mode { ["cljs", "cljs-release"] } else { ["clj"] }
+    let features: Vec<str> = if cljs_mode { env.cljs_features.clone() } else { ["clj"] }
     let forms_opt: Option<Vec<u32>> = try {
         .Some(cljs_ts.reader.read_all(src, 0, features, mut pool)?)
     } catch {
@@ -1243,7 +1255,9 @@ priv fn is_clojure_core_sym(name: str) -> bool {
         "some->" | "some->>" | "as->" | "for" | "doseq" | "dotimes" | "while" | "doto" | ".." |
         "delay" | "lazy-seq" | "lazy-cat" | "with-out-str" | "assert" | "comment" | "time" |
         "ex-info" | "ex-message" | "ex-data" | "ex-cause" | "slurp" | "spit" | "eval" |
-        "str" | "print-str" | "pr-str" | "print" | "println" | "format" | "subs" |
+        "memoize" | "find-ns" | "the-ns" | "require" | "re-matches" | "re-find" |
+        "str" | "print-str" | "pr-str" | "pr" | "print" | "println" | "prn" | "format" | "subs" |
+        "*out*" | "*err*" |
         "name" | "namespace" | "keyword" | "symbol" | "gensym" |
         "list" | "list*" | "cons" | "vec" | "vector" | "hash-map" | "array-map" | "sorted-map" |
         "set" | "hash-set" | "sorted-set" | "seq" | "first" | "second" | "ffirst" | "fnext" |
@@ -1762,6 +1776,12 @@ priv fn eval_ns_def(
     name: str,
 ) -> Option<u32> needs { std.sys.Fs } fails { EvalAbort } {
     let fq = "$ns/$name"
+    if st.dynamic_bindings.len() > 0 {
+        if st.dynamic_bindings.lookup(fq) is .Some(dval) {
+            st.used_dynamic_env = true
+            return .Some(dval)
+        }
+    }
     if !st.in_eval {
         if st.evaled_defs.lookup(fq) is .Some(entry) {
             if entry.1 {
@@ -1912,6 +1932,9 @@ priv fn resolve_symbol_val(
             st.used_dynamic_env = true
             return st.vp.sym("", st.caller_ns)
         }
+        if sym_name == "*out*" || sym_name == "*err*" {
+            return st.vp.nil()
+        }
     }
     let (rns, rname) = if get_loaded_ns(env, cur_ns, st.cljs_mode) is .Some(mns) {
         if !sym_ns.is_empty() {
@@ -1943,12 +1966,39 @@ priv fn resolve_symbol_val(
         }
     }
 
+    if rns == "cljs.env" && rname == "*compiler*" {
+        st.used_dynamic_env = true
+        let opt_kw = st.vp.kw("", if env.build_mode_dev { "none" } else { "simple" })
+        let opts_map = st.vp.map([st.vp.kw("", "optimizations"), opt_kw])
+        let comp_map = st.vp.map([st.vp.kw("", "options"), opts_map])
+        return st.vp.new_box(comp_map)
+    }
+    if rns == "cljs.analyzer" {
+        if rname == "*cljs-ns*" {
+            st.used_dynamic_env = true
+            return st.vp.sym("", st.caller_ns)
+        }
+        if rname == "*private-var-access-nowarn*" {
+            return st.vp.bool_val(true)
+        }
+    }
     if rns == "clojure.core" || rns == "cljs.core" {
+        if rname == "*out*" || rname == "*err*" {
+            return st.vp.nil()
+        }
         return st.vp.add(cljs_ts.clj_val.ValKind.BuiltinFn { name: rname })
     }
     if rns == "clojure.string" || rns == "clojure.walk" || rns == "clojure.set" ||
+       rns == "clojure.pprint" || rns == "cljs.pprint" ||
+       rns == "cljs.analyzer" || rns == "cljs.analyzer.api" ||
        rns == "malli.util" || rns == "malli.core" || env.malli_registry_ns.contains(rns) {
         return st.vp.add(cljs_ts.clj_val.ValKind.BuiltinFn { name: "$rns/$rname" })
+    }
+    if st.dynamic_bindings.len() > 0 {
+        if st.dynamic_bindings.lookup("$rns/$rname") is .Some(rebound_v) {
+            st.used_dynamic_env = true
+            return rebound_v
+        }
     }
     if env.has_fn_mode(cp, rns, rname, st.cljs_mode) {
         return st.vp.add(cljs_ts.clj_val.ValKind.NamespaceFn { ns: rns, name: rname })
@@ -2422,6 +2472,104 @@ priv fn postwalk_val(
     apply_val(mut env, cp, mut st, f_val, [inner])?
 }
 
+priv fn re_outcome_to_val(
+    mut vp: cljs_ts.clj_val.ValPool,
+    op_name: str,
+    pat: str,
+    outcome: cljs_ts.shadow_config.ReMatchOutcome,
+) -> u32 fails { EvalAbort } {
+    match outcome {
+        .Unsupported => {
+            fail EvalAbort.HostError {
+                offending: "$op_name #\"$pat\""
+                message: "unsupported regex construct in macro $op_name: #\"$pat\""
+            }
+        }
+        .NoMatch => vp.nil()
+        .Matched { full, captures, has_groups } => {
+            if !has_groups {
+                return vp.str_val(full)
+            }
+            let vitems: Vec<u32> = Vec.with_capacity(captures.len() + 1)
+            vitems.push(vp.str_val(full))
+            for ci in 0..captures.len() {
+                if captures[ci] is .Some(cs) {
+                    vitems.push(vp.str_val(cs))
+                } else {
+                    vitems.push(vp.nil())
+                }
+            }
+            vp.vec(move vitems)
+        }
+    }
+}
+
+priv fn walk_replace_val(
+    mut st: EvalState,
+    smap: u32,
+    val_id: u32,
+    pre_order: bool,
+    depth: u32,
+) -> u32 fails { EvalAbort } {
+    st.tick()?
+    if depth > st.max_depth {
+        fail EvalAbort.BudgetExceeded {
+            message: "macro evaluation recursion depth exceeded in clojure.walk (${st.max_depth} frames)"
+        }
+    }
+    let cur = if pre_order {
+        cljs_ts.clj_val.map_lookup(st.vp, smap, val_id) ?? val_id
+    } else {
+        val_id
+    }
+    let idx = cur.to_u64()
+    if idx >= st.vp.nodes.len() { return cur }
+    let orig_m = st.vp.meta_of(cur)
+    let walked = match st.vp.nodes[idx].kind {
+        .List { items } => {
+            let xs = items.clone()
+            let out: Vec<u32> = Vec.with_capacity(xs.len())
+            for i in 0..xs.len() { out.push(walk_replace_val(mut st, smap, xs[i], pre_order, depth + 1)?) }
+            let lv = st.vp.list(move out)
+            if orig_m != cljs_ts.clj_val.NO_VAL { st.vp.with_meta(lv, orig_m) } else { lv }
+        }
+        .Vector { items } => {
+            let xs = items.clone()
+            let out: Vec<u32> = Vec.with_capacity(xs.len())
+            for i in 0..xs.len() { out.push(walk_replace_val(mut st, smap, xs[i], pre_order, depth + 1)?) }
+            let vv = st.vp.vec(move out)
+            if orig_m != cljs_ts.clj_val.NO_VAL { st.vp.with_meta(vv, orig_m) } else { vv }
+        }
+        .Set { items } => {
+            let xs = items.clone()
+            let s = st.vp.set([])
+            for i in 0..xs.len() {
+                let el = walk_replace_val(mut st, smap, xs[i], pre_order, depth + 1)?
+                s = cljs_ts.clj_val.set_conj_one(mut st.vp, s, el)
+            }
+            if orig_m != cljs_ts.clj_val.NO_VAL { st.vp.with_meta(s, orig_m) } else { s }
+        }
+        .Map { entries } => {
+            let es = entries.clone()
+            let m = st.vp.map([])
+            let i: u64 = 0
+            while i + 1 < es.len() {
+                let nk = walk_replace_val(mut st, smap, es[i], pre_order, depth + 1)?
+                let nv = walk_replace_val(mut st, smap, es[i + 1], pre_order, depth + 1)?
+                m = cljs_ts.clj_val.map_assoc_one(mut st.vp, m, nk, nv)
+                i += 2
+            }
+            if orig_m != cljs_ts.clj_val.NO_VAL { st.vp.with_meta(m, orig_m) } else { m }
+        }
+        _ => cur
+    }
+    if !pre_order {
+        cljs_ts.clj_val.map_lookup(st.vp, smap, walked) ?? walked
+    } else {
+        walked
+    }
+}
+
 priv fn prewalk_val(
     mut env: MacroEnv,
     cp: cljs_ts.classpath.Classpath,
@@ -2524,6 +2672,40 @@ priv fn call_builtin_cat0(
     raw_name: str,
     args: Vec<u32>,
 ) -> u32 needs { std.sys.Fs } fails { EvalAbort } {
+    if raw_name == "clojure.pprint/pprint" || raw_name == "cljs.pprint/pprint" {
+        return st.vp.nil()
+    }
+    if raw_name == "cljs.analyzer.api/resolve" || raw_name == "cljs.analyzer/resolve-var" {
+        st.used_dynamic_env = true
+        if args.len() >= 2 && args[1].to_u64() < st.vp.nodes.len() {
+            if st.vp.nodes[args[1].to_u64()].kind is .Symbol { ns, name } {
+                let sns = ns.clone()
+                let snm = name.clone()
+                let tns = if !sns.is_empty() {
+                    if get_loaded_ns(env, st.caller_ns, true) is .Some(cmns) {
+                        cmns.decl.aliases.lookup(sns) ?? sns
+                    } else if get_loaded_ns(env, st.caller_ns, false) is .Some(cmns2) {
+                        cmns2.decl.aliases.lookup(sns) ?? sns
+                    } else if sns == "c" {
+                        "cljs.core"
+                    } else {
+                        sns
+                    }
+                } else if is_clojure_core_sym(snm) {
+                    "cljs.core"
+                } else if !st.caller_ns.is_empty() {
+                    st.caller_ns.clone()
+                } else {
+                    ""
+                }
+                if !tns.is_empty() {
+                    let qsym = st.vp.sym(tns, snm)
+                    return st.vp.map([st.vp.kw("", "name"), qsym])
+                }
+            }
+        }
+        return st.vp.nil()
+    }
     // Malli registry functions
     if raw_name.ends_with("/register!") || raw_name.ends_with("/def") {
         if st.capture_registrations && args.len() >= 2 {
@@ -2671,6 +2853,12 @@ priv fn call_builtin_cat0(
     if raw_name == "clojure.walk/prewalk" && args.len() >= 2 {
         return prewalk_val(mut env, cp, mut st, args[0], args[1])?
     }
+    if raw_name == "clojure.walk/postwalk-replace" && args.len() >= 2 {
+        return walk_replace_val(mut st, args[0], args[1], false, 0)?
+    }
+    if raw_name == "clojure.walk/prewalk-replace" && args.len() >= 2 {
+        return walk_replace_val(mut st, args[0], args[1], true, 0)?
+    }
 
     // clojure.set
     if raw_name == "clojure.set/union" {
@@ -2728,7 +2916,7 @@ priv fn call_builtin_cat0(
         let rep = cljs_ts.clj_val.val_to_str(st.vp, args[2])
         if st.vp.nodes[args[1].to_u64()].kind is .Regex { pattern } {
             let pat_str = pattern.clone()
-            let .Some(replaced) = eval_simple_regex_replace(s, pat_str, rep) else {
+            let .Some(replaced) = cljs_ts.shadow_config.regex_replace_all(pat_str, s, rep) else {
                 fail EvalAbort.HostError {
                     offending: "#\"$pat_str\""
                     message: "unsupported regex pattern or replacement in clojure.string/replace (#\"$pat_str\") during macro evaluation; add a pure .cljc override under :macro-paths in cljs-ts.edn"
@@ -2907,12 +3095,134 @@ priv fn call_builtin_cat1(
             st.in_eval = prev_in_eval
             res
         }
-        "identity" | "transient" | "persistent!" | "doall" | "unreduced" => {
+        "identity" | "memoize" | "transient" | "persistent!" | "doall" | "unreduced" => {
             if args.len() >= 1 {
                 if raw_name == "unreduced" && (st.vp.nodes[args[0].to_u64()].kind is .Reduced { val }) {
                     return val
                 }
                 return args[0]
+            }
+            st.vp.nil()
+        }
+        "find-ns" | "the-ns" => {
+            if args.len() >= 1 { args[0] } else { st.vp.nil() }
+        }
+        "require" => {
+            let sl_opt: Option<u64> = try { .Some(st.active_macro_fq.find("/")?) } catch { NotFound => .None }
+            let target_host_ns = if sl_opt is .Some(sl) {
+                let v: view str = st.active_macro_fq[0..sl]
+                v.to_owned()
+            } else {
+                st.caller_ns.clone()
+            }
+            for ai in 0..args.len() {
+                let arg = args[ai]
+                if arg.to_u64() >= st.vp.nodes.len() { continue }
+                match st.vp.nodes[arg.to_u64()].kind {
+                    .Symbol { ns, name } => {
+                        let req_ns = if ns.is_empty() { name.clone() } else { "$ns/$name" }
+                        let _ = ensure_ns_loaded_mode(mut env, cp, req_ns, st.cljs_mode)
+                    }
+                    .Vector { items } | .List { items } => {
+                        let xs = items.clone()
+                        if xs.len() == 0 { continue }
+                        let req_ns = match st.vp.nodes[xs[0].to_u64()].kind {
+                            .Symbol { ns, name } => if ns.is_empty() { name.clone() } else { "$ns/$name" }
+                            _ => ""
+                        }
+                        if req_ns.is_empty() { continue }
+                        let _ = ensure_ns_loaded_mode(mut env, cp, req_ns, st.cljs_mode)
+                        let as_alias = ""
+                        let refer_syms: Vec<str> = []
+                        let k: u64 = 1
+                        while k + 1 < xs.len() {
+                            if st.vp.nodes[xs[k].to_u64()].kind is .Keyword { name: opt_nm, .. } {
+                                if opt_nm == "as" {
+                                    if st.vp.nodes[xs[k + 1].to_u64()].kind is .Symbol { name: al, .. } {
+                                        as_alias = al.clone()
+                                    }
+                                } else if opt_nm == "refer" {
+                                    let ritems = cljs_ts.clj_val.seq_items(st.vp, xs[k + 1])
+                                    for ri in 0..ritems.len() {
+                                        if st.vp.nodes[ritems[ri].to_u64()].kind is .Symbol { name: rsym, .. } {
+                                            refer_syms.push(rsym.clone())
+                                        }
+                                    }
+                                }
+                            }
+                            k += 2
+                        }
+                        if st.cljs_mode {
+                            if env.cljs_loaded.lookup(target_host_ns) is .Some(mns_val) {
+                                let updated = move mns_val
+                                if !as_alias.is_empty() {
+                                    updated.decl.aliases.insert(as_alias.clone(), req_ns.clone())
+                                    updated.decl.macro_aliases.insert(as_alias, req_ns.clone())
+                                }
+                                for ri in 0..refer_syms.len() {
+                                    let rs = refer_syms[ri].clone()
+                                    updated.decl.refers.insert(rs.clone(), (req_ns.clone(), rs.clone()))
+                                    updated.decl.macro_refers.insert(rs.clone(), (req_ns.clone(), rs))
+                                }
+                                env.cljs_loaded.insert(target_host_ns.clone(), move updated)
+                            }
+                        } else {
+                            if env.loaded.lookup(target_host_ns) is .Some(mns_val) {
+                                let updated = move mns_val
+                                if !as_alias.is_empty() {
+                                    updated.decl.aliases.insert(as_alias.clone(), req_ns.clone())
+                                    updated.decl.macro_aliases.insert(as_alias, req_ns.clone())
+                                }
+                                for ri in 0..refer_syms.len() {
+                                    let rs = refer_syms[ri].clone()
+                                    updated.decl.refers.insert(rs.clone(), (req_ns.clone(), rs.clone()))
+                                    updated.decl.macro_refers.insert(rs.clone(), (req_ns.clone(), rs))
+                                }
+                                env.loaded.insert(target_host_ns.clone(), move updated)
+                            }
+                        }
+                    }
+                    _ => ()
+                }
+            }
+            st.vp.nil()
+        }
+        "pr" | "print" | "println" | "prn" => {
+            if st.print_buf.is_some() {
+                let is_pr = raw_name == "pr" || raw_name == "prn"
+                let is_nl = raw_name == "println" || raw_name == "prn"
+                let parts: Vec<str> = Vec.with_capacity(args.len())
+                for i in 0..args.len() {
+                    if is_pr {
+                        parts.push(cljs_ts.clj_val.val_pr_str(st.vp, args[i]))
+                    } else {
+                        parts.push(cljs_ts.clj_val.val_to_str(st.vp, args[i]))
+                    }
+                }
+                let joined = std.text.join(parts, " ")
+                let prev = std.mem.replace(mut st.print_buf, .None)
+                if prev is .Some(b_val) {
+                    let b = move b_val
+                    b.push_str(joined)
+                    if is_nl { b.push_byte('\n') }
+                    st.print_buf = .Some(move b)
+                }
+            }
+            st.vp.nil()
+        }
+        "re-matches" => {
+            if args.len() >= 2 && (st.vp.nodes[args[0].to_u64()].kind is .Regex { pattern }) {
+                let pat = pattern.clone()
+                let s = cljs_ts.clj_val.val_to_str(st.vp, args[1])
+                return re_outcome_to_val(mut st.vp, "re-matches", pat, cljs_ts.shadow_config.regex_matches_outcome(pat, s))?
+            }
+            st.vp.nil()
+        }
+        "re-find" => {
+            if args.len() >= 2 && (st.vp.nodes[args[0].to_u64()].kind is .Regex { pattern }) {
+                let pat = pattern.clone()
+                let s = cljs_ts.clj_val.val_to_str(st.vp, args[1])
+                return re_outcome_to_val(mut st.vp, "re-find", pat, cljs_ts.shadow_config.regex_find_outcome(pat, s))?
             }
             st.vp.nil()
         }
@@ -4395,7 +4705,9 @@ priv fn classify_builtin(raw_name: str) -> Option<(u8, FastBuiltin)> {
            raw_name.ends_with("/registered-schema") || raw_name.ends_with("/resolve-schema") ||
            raw_name == "malli.registry/schema" || raw_name.starts_with("malli.core/") ||
            raw_name.starts_with("malli.util/") || raw_name.starts_with("clojure.walk/") ||
-           raw_name.starts_with("clojure.set/") || raw_name.starts_with("clojure.string/") {
+           raw_name.starts_with("clojure.set/") || raw_name.starts_with("clojure.string/") ||
+           raw_name.starts_with("clojure.pprint/") || raw_name.starts_with("cljs.pprint/") ||
+           raw_name.starts_with("cljs.analyzer/") || raw_name.starts_with("cljs.analyzer.api/") {
             return .Some((0u8, FastBuiltin.Generic))
         }
         if raw_name == "/" {
@@ -4405,8 +4717,9 @@ priv fn classify_builtin(raw_name: str) -> Option<(u8, FastBuiltin)> {
     }
     match raw_name {
         // Cat 1: Host/eval & higher-order
-        "identity" | "transient" | "persistent!" | "doall" => .Some((1u8, FastBuiltin.Identity))
+        "identity" | "memoize" | "transient" | "persistent!" | "doall" => .Some((1u8, FastBuiltin.Identity))
         "slurp" | "spit" | "eval" | "unreduced" | "reduced" | "reduced?" |
+        "find-ns" | "the-ns" | "require" | "pr" | "print" | "println" | "prn" | "re-matches" | "re-find" |
         "constantly" | "complement" | "partial" | "comp" | "juxt" | "fnil" |
         "some-fn" | "every-pred" | "apply" => .Some((1u8, FastBuiltin.Generic))
         // Cat 2: Equality & type predicates
@@ -4513,97 +4826,6 @@ priv fn call_builtin(
         offending: raw_name.clone()
         message: "unsupported built-in '$raw_name' in macro evaluation; add a pure .cljc override under :macro-paths in cljs-ts.edn"
     }
-}
-
-priv fn expand_regex_replacement(rep: str, matched: str) -> Option<str> {
-    let b: [u8] = rep
-    let out = std.bytes.Bytes.with_capacity(b.len())
-    let i: u64 = 0
-    while i < b.len() {
-        let c = b[i]
-        if c == '\\' {
-            if i + 1 >= b.len() { return .None }
-            out.push_byte(b[i + 1])
-            i += 2
-            continue
-        }
-        if c == '$' {
-            if i + 1 >= b.len() { return .None }
-            if b[i + 1] == '0' && (i + 2 >= b.len() || b[i + 2] < '0' || b[i + 2] > '9') {
-                out.push_str(matched)
-                i += 2
-                continue
-            }
-            return .None
-        }
-        out.push_byte(c)
-        i += 1
-    }
-    let s = out.to_str() catch { Malformed { .. } => return .None }
-    .Some(s)
-}
-
-priv fn eval_simple_regex_replace(s: str, pattern: str, rep: str) -> Option<str> {
-    let b: [u8] = pattern
-    let start: u64 = if b.len() > 0 && b[0] == '^' { 1 } else { 0 }
-    let anchor_start = start == 1
-    let anchor_end = if b.len() > start && b[b.len() - 1] == '$' {
-        // Check that trailing `$` is not preceded by an odd number of backslashes
-        let bs: u64 = 0
-        let k = b.len() - 1
-        while k > start && b[k - 1] == '\\' {
-            bs += 1
-            k -= 1
-        }
-        (bs % 2) == 0
-    } else {
-        false
-    }
-    let end: u64 = if anchor_end { b.len() - 1 } else { b.len() }
-    let lit_buf = std.bytes.Bytes.with_capacity(end - start)
-    let i = start
-    while i < end {
-        let c = b[i]
-        if c == '\\' {
-            if i + 1 >= end { return .None }
-            let next = b[i + 1]
-            match next {
-                'n' => lit_buf.push_byte('\n')
-                'r' => lit_buf.push_byte('\r')
-                't' => lit_buf.push_byte('\t')
-                '.' | '-' | '_' | '/' | '\\' | '^' | '$' | '*' | '+' | '?' |
-                '(' | ')' | '[' | ']' | '{' | '}' | '|' | ':' => lit_buf.push_byte(next)
-                _ => return .None
-            }
-            i += 2
-            continue
-        }
-        match c {
-            '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '^' | '$' => return .None
-            _ => lit_buf.push_byte(c)
-        }
-        i += 1
-    }
-    let lit = lit_buf.to_str() catch { Malformed { .. } => return .None }
-    let eff_rep = expand_regex_replacement(rep, lit)?
-    if anchor_start && anchor_end {
-        return .Some(if s == lit { eff_rep } else { s.clone() })
-    }
-    if anchor_start {
-        if s.starts_with(lit) {
-            let tail: view str = s[lit.len()..s.len()]
-            return .Some("${eff_rep}${tail}")
-        }
-        return .Some(s.clone())
-    }
-    if anchor_end {
-        if s.ends_with(lit) {
-            let head: view str = s[0..(s.len() - lit.len())]
-            return .Some("${head}${eff_rep}")
-        }
-        return .Some(s.clone())
-    }
-    .Some(s.replace(lit, eff_rep))
 }
 
 priv fn assoc_in_helper(
@@ -4971,7 +5193,7 @@ priv fn eval_list_expr(
             }
 
             let is_core = (rns == "clojure.core" || rns == "cljs.core" || head_sym == rname) &&
-                !(get_loaded_ns(env, cur_ns, st.cljs_mode) is .Some(mns2) && (mns2.macros.contains(rname) || mns2.fns.contains(rname)))
+                (head_sym.contains("/") || !(get_loaded_ns(env, cur_ns, st.cljs_mode) is .Some(mns2) && (mns2.macros.contains(rname) || mns2.fns.contains(rname))))
 
             if is_core {
                 match rname {
@@ -5368,6 +5590,86 @@ priv fn eval_list_expr(
                         // Benign no-op during schema registrar capture
                         return st.vp.nil()
                     }
+                    "binding" | "with-redefs" => {
+                        let saved_bindings: Vec<(str, Option<u32>)> = []
+                        if items.len() >= 2 {
+                            let bvec = f_vec_items(env.pools[pool_idx.to_u64()], items[1])
+                            let new_pairs: Vec<(str, u32)> = []
+                            let i: u64 = 0
+                            while i + 1 < bvec.len() {
+                                let bval = eval_expr(mut env, cp, mut st, cur_ns, pool_idx, bvec[i + 1], locals)?
+                                let bsym_id = bvec[i]
+                                let raw_bsym = env.pools[pool_idx.to_u64()].sym_full_name(bsym_id) ?? ""
+                                if !raw_bsym.is_empty() {
+                                    let (bns, bnm) = if get_loaded_ns(env, cur_ns, st.cljs_mode) is .Some(mns) {
+                                        if !raw_bsym.contains("/") && (mns.defs.contains(raw_bsym) || mns.fns.contains(raw_bsym) || mns.declared.contains(raw_bsym)) {
+                                            (cur_ns.clone(), raw_bsym)
+                                        } else {
+                                            resolve_decl_head(mns.decl, env.pools[pool_idx.to_u64()], bsym_id)
+                                        }
+                                    } else if raw_bsym.contains("/") {
+                                        let sl = raw_bsym.find("/") catch { NotFound => 0u64 }
+                                        let nsv: view str = raw_bsym[0..sl]
+                                        let nmv: view str = raw_bsym[(sl + 1)..raw_bsym.len()]
+                                        (nsv.to_owned(), nmv.to_owned())
+                                    } else {
+                                        (cur_ns.clone(), raw_bsym)
+                                    }
+                                    new_pairs.push(("$bns/$bnm", bval))
+                                }
+                                i += 2
+                            }
+                            for pi in 0..new_pairs.len() {
+                                let bk = new_pairs[pi].0.clone()
+                                let prev_opt = st.dynamic_bindings.lookup(bk)
+                                saved_bindings.push((bk.clone(), prev_opt))
+                                st.dynamic_bindings.insert(bk, new_pairs[pi].1)
+                            }
+                            if new_pairs.len() > 0 {
+                                st.used_dynamic_env = true
+                            }
+                        }
+                        let body_res: Result<u32, EvalAbort> = try {
+                            let last = st.vp.nil()
+                            for i in 2..items.len() {
+                                last = eval_expr(mut env, cp, mut st, cur_ns, pool_idx, items[i], locals)?
+                            }
+                            last
+                        }
+                        let ri = saved_bindings.len()
+                        while ri > 0 {
+                            ri -= 1
+                            let bk = saved_bindings[ri].0.clone()
+                            if saved_bindings[ri].1 is .Some(prev_v) {
+                                st.dynamic_bindings.insert(bk, prev_v)
+                            } else {
+                                let _ = st.dynamic_bindings.remove(bk)
+                            }
+                        }
+                        match move body_res {
+                            .Ok(v) => return v
+                            .Err(e) => fail move e
+                        }
+                    }
+                    "with-out-str" => {
+                        let prev_buf = std.mem.replace(mut st.print_buf, .Some(std.bytes.Bytes.new()))
+                        let body_res: Result<(), EvalAbort> = try {
+                            for i in 1..items.len() {
+                                let _ = eval_expr(mut env, cp, mut st, cur_ns, pool_idx, items[i], locals)?
+                            }
+                        }
+                        let finished_buf = std.mem.replace(mut st.print_buf, move prev_buf)
+                        match move body_res {
+                            .Ok(_) => ()
+                            .Err(e) => fail move e
+                        }
+                        let s = if finished_buf is .Some(b) {
+                            b.to_str() ?? ""
+                        } else {
+                            ""
+                        }
+                        return st.vp.str_val(s)
+                    }
                     _ => ()
                 }
             }
@@ -5390,8 +5692,9 @@ priv fn eval_list_expr(
             // 3b. Check if head is another classpath `defmacro` (e.g. `(config/build-type-case :dev ...)` inside `logp`!)
             if env.has_macro(cp, rns, rname) && ensure_macros_ns_loaded(mut env, cp, rns) {
                 if env.loaded.get_view(rns) is .Some(mns3) && mns3.macros.contains(rname) {
+                    let is_dev_nested = env.build_mode_dev
                     let amp_form = cljs_ts.clj_val.form_to_val(env.pools[pool_idx.to_u64()], form_id, mut st.vp, true)
-                    let amp_env = make_cljs_amp_env(mut st.vp, st.caller_ns)
+                    let amp_env = make_cljs_amp_env(mut st.vp, st.caller_ns, is_dev_nested)
                     let arg_start = st.arg_buf.len()
                     for i in 1..items.len() {
                         st.arg_buf.push(cljs_ts.clj_val.form_to_val(env.pools[pool_idx.to_u64()], items[i], mut st.vp, false))
@@ -6038,7 +6341,8 @@ priv fn lower_list_expr(
                 }
             }
 
-            let is_core = (rns == "clojure.core" || rns == "cljs.core" || head_sym == rname) && !is_same_ns_macro_or_fn
+            let is_core = (rns == "clojure.core" || rns == "cljs.core" || head_sym == rname) &&
+                (head_sym.contains("/") || !is_same_ns_macro_or_fn)
             if is_core {
                 match rname {
                     "do" => {
@@ -6270,7 +6574,7 @@ priv fn lower_list_expr(
                         })
                     }
                     "condp" | "case" | "letfn" | "letfn*" | "for" | "doseq" |
-                    "assert" | "throw" | "try" | "defmethod" => {
+                    "assert" | "throw" | "try" | "defmethod" | "binding" | "with-redefs" | "with-out-str" => {
                         let act = snapshot_active_locals(mut env, ctx)
                         return push_ir_expr(mut env, MExpr.FallbackForm { form_id, active_locals: act })
                     }
@@ -6289,7 +6593,7 @@ priv fn lower_list_expr(
             }
 
             // Direct builtin op call
-            if (rns == "clojure.core" || rns == "cljs.core") && !is_same_ns_macro_or_fn {
+            if (rns == "clojure.core" || rns == "cljs.core") && (head_sym.contains("/") || !is_same_ns_macro_or_fn) {
                 if classify_builtin(rname) is .Some((cat, fast)) {
                     let arg_f: Vec<u32> = Vec.with_capacity(items.len() - 1)
                     for i in 1..items.len() { arg_f.push(items[i]) }
@@ -6297,6 +6601,8 @@ priv fn lower_list_expr(
                 }
             }
             if rns == "clojure.string" || rns == "clojure.walk" || rns == "clojure.set" ||
+               rns == "clojure.pprint" || rns == "cljs.pprint" ||
+               rns == "cljs.analyzer" || rns == "cljs.analyzer.api" ||
                rns == "malli.util" || rns == "malli.core" || env.malli_registry_ns.contains(rns) {
                 let fq = "$rns/$rname"
                 let (cat, fast) = classify_builtin(fq) ?? (0u8, FastBuiltin.Generic)
@@ -6835,12 +7141,39 @@ priv fn eval_global_sym_ir(
 ) -> u32 needs { std.sys.Fs } fails { EvalAbort } {
     let rns = env.ir_syms[ns_sym.to_u64()].clone()
     let rname = env.ir_syms[name_sym.to_u64()].clone()
+    if rns == "cljs.env" && rname == "*compiler*" {
+        st.used_dynamic_env = true
+        let opt_kw = st.vp.kw("", if env.build_mode_dev { "none" } else { "simple" })
+        let opts_map = st.vp.map([st.vp.kw("", "optimizations"), opt_kw])
+        let comp_map = st.vp.map([st.vp.kw("", "options"), opts_map])
+        return st.vp.new_box(comp_map)
+    }
+    if rns == "cljs.analyzer" {
+        if rname == "*cljs-ns*" {
+            st.used_dynamic_env = true
+            return st.vp.sym("", st.caller_ns)
+        }
+        if rname == "*private-var-access-nowarn*" {
+            return st.vp.bool_val(true)
+        }
+    }
     if rns == "clojure.core" || rns == "cljs.core" {
+        if rname == "*out*" || rname == "*err*" {
+            return cljs_ts.clj_val.VAL_NIL
+        }
         return st.vp.add(cljs_ts.clj_val.ValKind.BuiltinFn { name: rname })
     }
     if rns == "clojure.string" || rns == "clojure.walk" || rns == "clojure.set" ||
+       rns == "clojure.pprint" || rns == "cljs.pprint" ||
+       rns == "cljs.analyzer" || rns == "cljs.analyzer.api" ||
        rns == "malli.util" || rns == "malli.core" || env.malli_registry_ns.contains(rns) {
         return st.vp.add(cljs_ts.clj_val.ValKind.BuiltinFn { name: "$rns/$rname" })
+    }
+    if st.dynamic_bindings.len() > 0 {
+        if st.dynamic_bindings.lookup("$rns/$rname") is .Some(rebound_v) {
+            st.used_dynamic_env = true
+            return rebound_v
+        }
     }
     if env.has_fn_mode(cp, rns, rname, st.cljs_mode) {
         return st.vp.add(cljs_ts.clj_val.ValKind.NamespaceFn { ns: rns, name: rname })
@@ -7075,6 +7408,14 @@ priv fn invoke_ns_fn_by_sym_from_arg_buf(
     arg_start: u64,
     argc: u64,
 ) -> u32 needs { std.sys.Fs } fails { EvalAbort } {
+    if st.dynamic_bindings.len() > 0 {
+        let tns_dyn = env.ir_syms[ns_sym.to_u64()].clone()
+        let tnm_dyn = env.ir_syms[name_sym.to_u64()].clone()
+        if st.dynamic_bindings.lookup("$tns_dyn/$tnm_dyn") is .Some(rebound_fn) {
+            st.used_dynamic_env = true
+            return apply_val_from_arg_buf(mut env, cp, mut st, rebound_fn, arg_start, argc)?
+        }
+    }
     if !st.capture_registrations {
         let k64 = sym_fn_cache_key(ns_sym, name_sym, false, st.cljs_mode)
         if env.compiled_fn_by_sym.lookup(k64) is .Some((fn_ir_id, false)) {
@@ -7673,13 +8014,13 @@ priv fn eval_ir(
     }
 }
 
-priv fn make_cljs_amp_env(mut vp: cljs_ts.clj_val.ValPool, caller_ns: str) -> u32 {
+priv fn make_cljs_amp_env(mut vp: cljs_ts.clj_val.ValPool, caller_ns: str, is_dev: bool) -> u32 {
     let k_name = vp.kw("", "name")
     let v_name = vp.sym("", caller_ns)
     let ns_map = vp.map([k_name, v_name])
     let k_ns = vp.kw("", "ns")
     let k_mode = vp.kw("shadow.build", "mode")
-    let v_mode = vp.kw("", "release")
+    let v_mode = vp.kw("", if is_dev { "dev" } else { "release" })
     vp.map([k_ns, ns_map, k_mode, v_mode])
 }
 
@@ -7714,11 +8055,12 @@ pub fn MacroEnv.expand_macro_call(
         }
     }
 
+    let is_dev = env.build_mode_dev
     let st = take_eval_state(mut env, caller_ns, macro_fq, false, gensym_counter, 100_000, 128, false)
     let span = caller_pool.span_of(call_form_id)
     let call_len = caller_pool.list_len(call_form_id)
     let amp_form = cljs_ts.clj_val.form_to_val(caller_pool, call_form_id, mut st.vp, true)
-    let amp_env = make_cljs_amp_env(mut st.vp, caller_ns)
+    let amp_env = make_cljs_amp_env(mut st.vp, caller_ns, is_dev)
     let arg_start = st.arg_buf.len()
     let argc: u64 = if call_len > 0 { call_len - 1 } else { 0u64 }
     for i in 1..call_len {
@@ -9363,5 +9705,189 @@ test "clj_eval: exact defmacro scanner rejects quoted metadata-prefixed lists an
 
         assert !env.has_macro(cp, "acme.fake-qual", "not-core-macro")
         assert env.macro_names_in_ns(cp, "acme.fake-qual").len() == 0
+    }
+}
+
+test "clj_eval: handles clojure.core/and inside namespace shadowing and, cljs.env/*compiler*, cljs.analyzer.api/resolve, memoize, binding, find-ns, require, and re-matches" {
+    provide { std.sys.MemFs } {
+        let root = "/proj_spec_devtools_core"
+        std.sys.Fs.make_dir_all("$root/src/acme")?
+        std.sys.Fs.write_atomic(
+            "$root/src/acme/spec_like.cljc",
+            """
+            (ns acme.spec-like
+              (:refer-clojure :exclude [and assert])
+              (:require [cljs.env :as env]
+                        [cljs.analyzer :as ana]
+                        [cljs.analyzer.api :refer [resolve]]
+                        [clojure.walk :as walk]
+                        [clojure.string :as str]))
+
+            (defmacro and [& preds] `[:custom-and ~@preds])
+            (defmacro assert [spec x] `[:spec-assert ~spec ~x])
+            (defmacro base-style [] "padding: 0px; ")
+
+            (defn- raw-cfg []
+              (if env/*compiler*
+                (get-in @env/*compiler* [:options :optimizations])
+                :missing))
+
+            (def memo-cfg (memoize raw-cfg))
+
+            (defmacro inspect-env [sym css]
+              (let [ok? (clojure.core/and (symbol? sym) (string? css))
+                    resolved (:name (resolve &env sym))
+                    var-res (:name (binding [ana/*private-var-access-nowarn* true]
+                                     (ana/resolve-var &env sym)))
+                    cur-cljs-ns ana/*cljs-ns*
+                    walked (walk/postwalk-replace {'x '%} '[x (+ x 1)])
+                    evaled-css (binding [*ns* (find-ns 'clojure.core)]
+                                 (eval `(do (require '~'[acme.spec-like :as s]) (str (s/base-style) ~css))))
+                    sanitized (str/replace evaled-css #"([:,;])\\s+" "$$1")
+                    semi-ok (some? (re-matches #".*;$" sanitized))
+                    semi-bad (some? (re-matches #".*;$" "missing-semi"))]
+                {:ok ok?
+                 :opt (memo-cfg)
+                 :resolved (str resolved)
+                 :var-res (str var-res)
+                 :cljs-ns (str cur-cljs-ns)
+                 :walked (str walked)
+                 :sanitized sanitized
+                 :semi [semi-ok semi-bad]}))
+            """,
+        )?
+
+        let cp = cljs_ts.classpath.Classpath.from_entries(root, ["src"])
+        let env = MacroEnv.new(root, [], Set.new())
+        env.set_build_mode_dev(true)
+        let pool = cljs_ts.edn.FormPool.new()
+        let forms = cljs_ts.reader.read_all("(inspect-env foo \"color: red;\")", 1, ["cljs", "cljs-dev"], mut pool)?
+        let g: u64 = 0
+
+        let out = env.expand_macro_call(cp, "acme.spec-like", "inspect-env", "acme.caller", mut pool, forms[0], mut g) catch {
+            MacroEvalError { message, .. } => { assert message.is_empty(); 0u32 }
+        }
+        let s = pool.pr_str(out)
+        assert s.contains(":ok true")
+        assert s.contains(":opt :none")
+        assert s.contains(":cljs-ns \"acme.caller\"")
+        assert s.contains(":walked \"[% (+ % 1)]\"")
+        assert s.contains(":sanitized \"padding:0px;color:red;\"")
+        assert s.contains(":semi [true false]")
+    }
+}
+
+test "MacroEnv handles UTF-8 and capture groups in re-find/re-matches, bounds cyclic prewalk-replace, and supports with-out-str and binding" {
+    provide { std.sys.MemFs } {
+        let root = "/proj_rev_eval"
+        std.sys.Fs.make_dir_all("$root/src/acme")?
+        std.sys.Fs.write_atomic(
+            "$root/src/acme/m.cljc",
+            """
+            (ns acme.m
+              (:require [clojure.walk :as walk]
+                        [clojure.string :as str]))
+
+            (def ^:dynamic *tag* "default")
+            (defn current-tag [] *tag*)
+            (defn helper-num [] 10)
+            (defn indirect-num [] (+ 1 (helper-num)))
+
+            (defmacro run-checks []
+              (let [w1 (indirect-num)
+                    u-hit (re-find #"." "é")
+                    u-plus (re-find #"é+" "xééy")
+                    u-cls (re-find #"[é]" "aéb")
+                    u-neg (re-find #"[^é]" "éa")
+                    bt-alt (re-matches #"(a|ab)+c" "abc")
+                    rep-opt (str/replace "ê" #"é?" "X")
+                    alt-hit (re-find #"a|ab" "ab")
+                    cap-hit (re-find #"([a-z]+)-([0-9]+)(?:-([a-z]+))?" "id: item-42!")
+                    full-cap (re-matches #"([a-z]+)=([0-9]+)" "k=9")
+                    printed (with-out-str (print "hi" "there") (print "!"))
+                    rebound (binding [*tag* "scoped"] (current-tag))
+                    restored (current-tag)
+                    orig-fn helper-num
+                    redef-res (with-redefs [helper-num (fn [] 99)] [(orig-fn) (helper-num) (indirect-num)])
+                    self-redef (with-redefs [helper-num helper-num] (helper-num))
+                    redef-after [(helper-num) (indirect-num)]]
+                {:w1 w1
+                 :u-hit u-hit
+                 :u-plus u-plus
+                 :u-cls u-cls
+                 :u-neg u-neg
+                 :bt-alt bt-alt
+                 :rep-opt rep-opt
+                 :alt-hit alt-hit
+                 :cap-hit cap-hit
+                 :full-cap full-cap
+                 :printed printed
+                 :rebound rebound
+                 :restored restored
+                 :redef-res redef-res
+                 :self-redef self-redef
+                 :redef-after redef-after}))
+
+            (defmacro bad-walk []
+              (walk/prewalk-replace {'x '[x]} 'x))
+
+            (defmacro bad-regex []
+              (re-find #"a+?" "aaa"))
+
+            (defmacro bad-hex-regex []
+              (re-find #"\\x41" "x41"))
+            """,
+        )?
+
+        let cp = cljs_ts.classpath.Classpath.from_entries(root, ["src"])
+        let env = MacroEnv.new(root, [], Set.new())
+        let pool = cljs_ts.edn.FormPool.new()
+        let forms = cljs_ts.reader.read_all("(run-checks) (bad-walk) (bad-regex) (bad-hex-regex)", 1, ["cljs"], mut pool)?
+        let g: u64 = 0
+
+        let out = env.expand_macro_call(cp, "acme.m", "run-checks", "acme.caller", mut pool, forms[0], mut g) catch {
+            MacroEvalError { message, .. } => { assert message.is_empty(); 0u32 }
+        }
+        let s = pool.pr_str(out)
+        assert s.contains(":w1 11")
+        assert s.contains(":u-hit \"é\"")
+        assert s.contains(":u-plus \"éé\"")
+        assert s.contains(":u-cls \"é\"")
+        assert s.contains(":u-neg \"a\"")
+        assert s.contains(":bt-alt [\"abc\" \"ab\"]")
+        assert s.contains(":rep-opt \"XêX\"")
+        assert s.contains(":alt-hit \"a\"")
+        assert s.contains(":cap-hit [\"item-42\" \"item\" \"42\" nil]")
+        assert s.contains(":full-cap [\"k=9\" \"k\" \"9\"]")
+        assert s.contains(":printed \"hi there!\"")
+        assert s.contains(":rebound \"scoped\"")
+        assert s.contains(":restored \"default\"")
+        assert s.contains(":redef-res [10 99 100]")
+        assert s.contains(":self-redef 10")
+        assert s.contains(":redef-after [10 11]")
+
+        let walk_err = try {
+            let _ = env.expand_macro_call(cp, "acme.m", "bad-walk", "acme.caller", mut pool, forms[1], mut g)?
+            ""
+        } catch {
+            MacroEvalError { message, .. } => message
+        }
+        assert !walk_err.is_empty()
+
+        let re_err = try {
+            let _ = env.expand_macro_call(cp, "acme.m", "bad-regex", "acme.caller", mut pool, forms[2], mut g)?
+            ""
+        } catch {
+            MacroEvalError { message, .. } => message
+        }
+        assert !re_err.is_empty()
+
+        let hex_re_err = try {
+            let _ = env.expand_macro_call(cp, "acme.m", "bad-hex-regex", "acme.caller", mut pool, forms[3], mut g)?
+            ""
+        } catch {
+            MacroEvalError { message, .. } => message
+        }
+        assert !hex_re_err.is_empty()
     }
 }

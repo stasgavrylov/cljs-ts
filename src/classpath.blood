@@ -1259,6 +1259,19 @@ pub fn Classpath.resolve_cljs(cp: Classpath, ns: str) -> Option<str> {
     .None
 }
 
+/// Resolves a Google Closure `.js` namespace (`goog.provide(...)`) on the classpath to its relative `.js` path.
+pub fn Classpath.resolve_closure_js(cp: Classpath, ns: str) -> Option<str> {
+    let slash_js = "${ns.replace(".", "/")}.js"
+    if cp.files.contains(slash_js) {
+        return .Some(slash_js)
+    }
+    let stem_js = "${cljs_ts.munge.ns_to_path_stem(ns)}.js"
+    if cp.files.contains(stem_js) {
+        return .Some(stem_js)
+    }
+    .None
+}
+
 /// Resolves a macro namespace (`.clj`, then `.cljc`, with `clojure.* -> cljs.*` fallback) to its relative classpath path.
 pub fn Classpath.resolve_macros(cp: Classpath, ns: str) -> Option<str> {
     let stem = cljs_ts.munge.ns_to_path_stem(ns)

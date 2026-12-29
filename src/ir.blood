@@ -89,6 +89,8 @@ pub enum ExprKind {
     Binding { pairs: Vec<BindPair>, body: u32 }
     VarObj { ns: str, name: str }
     Exists { path: str }
+    ExistsVar { ns: str, name: str }
+    JsRaw { segments: Vec<str>, args: Vec<u32>, is_debugger: bool, has_line_comment: bool }
 }
 
 pub struct ExprNode {
@@ -148,6 +150,8 @@ pub struct NsIr {
     source_path: str = ""
     source_text: str = ""
     source_hash: u64
+    is_closure_js: bool = false
+    closure_is_module: bool = false
     decl: cljs_ts.ns_graph.NsDecl
     pool: cljs_ts.edn.FormPool
     exprs: ExprPool
