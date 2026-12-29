@@ -88,10 +88,31 @@ pub fn save_manifest(
     }
 }
 
+pub fn is_safe_artifact_filename(name: str) -> bool {
+    if name.is_empty() || name == "." || name == ".." || name.trim() != name {
+        return false
+    }
+    let b: [u8] = name
+    for i in 0..b.len() {
+        let c = b[i]
+        if c < 32 || c == 127 || c == '/' || c == '\\' {
+            return false
+        }
+    }
+    true
+}
+
+pub fn is_safe_shared_dts_filename(name: str) -> bool {
+    is_safe_artifact_filename(name) && name.len() > 5 && name.ends_with(".d.ts")
+}
+
 priv fn remove_stale_list(out_dir: str, prev_files: Vec<str>, current: Set<str>) -> u64 needs { std.sys.Fs } {
     let removed: u64 = 0
     for i in 0..prev_files.len() {
         let f = prev_files[i]
+        if !is_safe_artifact_filename(f) {
+            continue
+        }
         if !current.contains(f) {
             let p = std.path.join(out_dir, f)
             if std.sys.Fs.exists(p) ?? false {
@@ -152,5 +173,29 @@ test "manifest tracks and removes stale .js.map files when disabled or pruned" {
             assert r2 == 1
             assert !(std.sys.Fs.exists(std.path.join(dir, "a.js.map"))?)
         }?
+    }
+}
+
+test "cleanup_stale refuses to delete traversal or subdirectory paths outside out_dir" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/parent/out/sub")?
+        std.sys.Fs.write_atomic("/parent/sentinel.d.ts", "export const keep = 1;\n")?
+        std.sys.Fs.write_atomic("/parent/out/sub/nested.js", "// keep\n")?
+        std.sys.Fs.write_atomic("/parent/out/stale.d.ts", "export const drop = 1;\n")?
+        std.sys.Fs.write_atomic(
+            "/parent/out/.cljs-ts-manifest.txt",
+            "dts:../sentinel.d.ts\njs:sub/nested.js\ndts:/parent/sentinel.d.ts\ndts:stale.d.ts\n",
+        )?
+        let loaded = load_manifest("/parent/out")
+        let removed = cleanup_stale("/parent/out", loaded, Set.new(), Set.new(), Set.new())
+        assert removed == 1
+        assert std.sys.Fs.exists("/parent/sentinel.d.ts")?
+        assert std.sys.Fs.exists("/parent/out/sub/nested.js")?
+        assert !(std.sys.Fs.exists("/parent/out/stale.d.ts")?)
+
+        assert !is_safe_artifact_filename("bad\ndts:keep.d.ts")
+        assert !is_safe_artifact_filename("bad\rname.d.ts")
+        assert !is_safe_artifact_filename(" trailing.d.ts ")
+        assert is_safe_artifact_filename("acme.shared.d.ts")
     }
 }

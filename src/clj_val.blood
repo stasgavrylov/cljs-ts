@@ -1,0 +1,1160 @@
+namespace cljs_ts.clj_val
+
+pub const NO_VAL: u32 = 0xFFFF_FFFFu32
+pub const VAL_NIL: u32 = 0u32
+pub const VAL_FALSE: u32 = 1u32
+pub const VAL_TRUE: u32 = 2u32
+pub const VAL_INT_MIN: i64 = -1i64
+pub const VAL_INT_MAX: i64 = 32i64
+pub const VAL_STATIC_COUNT: u32 = 37u32
+
+pub struct FnArity {
+    params: Vec<u32>
+    has_rest: bool
+    rest_param: u32
+    body: Vec<u32>
+}
+
+pub enum ValKind {
+    Nil
+    Bool { val: bool }
+    Int { val: i64 }
+    Float { val: f64, raw: str }
+    Char { val: str }
+    Str { val: str }
+    Regex { pattern: str }
+    Keyword { ns: str, name: str }
+    Symbol { ns: str, name: str }
+    List { items: Vec<u32> }
+    Vector { items: Vec<u32> }
+    /// Alternating [k0, v0, k1, v1, ...] preserving insertion order.
+    Map { entries: Vec<u32> }
+    Set { items: Vec<u32> }
+    Tagged { tag: str, val: u32 }
+    Closure {
+        def_ns: str
+        self_name: str
+        arities_idx: u32
+        captured: Map<str, u32>
+    }
+    FastClosure {
+        fn_ir_id: u32
+        captured_vals: Vec<u32>
+    }
+    BuiltinFn { name: str }
+    NamespaceFn { ns: str, name: str }
+    ComposedFn { fns: Vec<u32> }
+    PartialFn { f: u32, bound_args: Vec<u32> }
+    ComplementFn { f: u32 }
+    ConstantlyFn { val: u32 }
+    JuxtFn { fns: Vec<u32> }
+    FnilFn { f: u32, defaults: Vec<u32> }
+    PredChainFn { fns: Vec<u32>, is_every: bool }
+    XfMap { f: u32 }
+    XfMapcat { f: u32 }
+    XfMapIndexed { f: u32 }
+    XfFilter { f: u32, negate: bool }
+    XfKeep { f: u32 }
+    XfTake { n: u64 }
+    XfDrop { n: u64 }
+    XfPartitionAll { n: u64 }
+    XfComp { xfs: Vec<u32> }
+    Reduced { val: u32 }
+    Box { slot: u32 }
+}
+
+pub struct ValNode {
+    kind: ValKind
+    meta: u32
+}
+
+pub struct ClosureDef {
+    pool_idx: u32
+    arities: Vec<FnArity>
+}
+
+pub struct ValPool {
+    nodes: Vec<ValNode>
+    boxes: Vec<u32>
+    closures: Vec<ClosureDef>
+    source_pools: Vec<cljs_ts.edn.FormPool>
+    unresolved_vals: Set<u32> = Set.new()
+}
+
+@derive(Copy)
+pub struct FormBudgetError {
+    max_forms: u64
+}
+
+priv fn init_static_vals(mut vp: ValPool) {
+    if vp.nodes.len() > 0 { return }
+    vp.nodes.push(ValNode { kind: ValKind.Nil, meta: NO_VAL })
+    vp.nodes.push(ValNode { kind: ValKind.Bool { val: false }, meta: NO_VAL })
+    vp.nodes.push(ValNode { kind: ValKind.Bool { val: true }, meta: NO_VAL })
+    let v: i64 = VAL_INT_MIN
+    while v <= VAL_INT_MAX {
+        vp.nodes.push(ValNode { kind: ValKind.Int { val: v }, meta: NO_VAL })
+        v += 1
+    }
+}
+
+pub fn ValPool.new() -> ValPool {
+    let vp = ValPool {
+        nodes: Vec.with_capacity<ValNode>(512)
+        boxes: []
+        closures: []
+        source_pools: []
+        unresolved_vals: Set.new()
+    }
+    init_static_vals(mut vp)
+    vp
+}
+
+pub fn ValPool.clear_for_reuse(mut vp: ValPool) {
+    if vp.nodes.len() < VAL_STATIC_COUNT.to_u64() {
+        vp.nodes.clear()
+        init_static_vals(mut vp)
+    } else {
+        vp.nodes.truncate(VAL_STATIC_COUNT.to_u64())
+    }
+    vp.boxes.clear()
+    vp.closures.clear()
+    vp.source_pools.clear()
+    if vp.unresolved_vals.len() > 0 {
+        vp.unresolved_vals = Set.new()
+    }
+}
+
+pub fn ValPool.add(mut vp: ValPool, move kind: ValKind) -> u32 {
+    let id = vp.nodes.len().to_u32()
+    vp.nodes.push(ValNode { kind: move kind, meta: NO_VAL })
+    id
+}
+
+pub fn ValPool.add_with_meta(mut vp: ValPool, move kind: ValKind, meta: u32) -> u32 {
+    let id = vp.nodes.len().to_u32()
+    vp.nodes.push(ValNode { kind: move kind, meta })
+    id
+}
+
+pub fn ValPool.nil(mut vp: ValPool) -> u32 {
+    let _ = vp.nodes.len()
+    VAL_NIL
+}
+pub fn ValPool.bool_val(mut vp: ValPool, val: bool) -> u32 {
+    let _ = vp.nodes.len()
+    if val { VAL_TRUE } else { VAL_FALSE }
+}
+pub fn ValPool.int_val(mut vp: ValPool, val: i64) -> u32 {
+    if val >= VAL_INT_MIN && val <= VAL_INT_MAX {
+        return (3i64 + (val - VAL_INT_MIN)).to_u32()
+    }
+    vp.add(ValKind.Int { val })
+}
+pub fn ValPool.str_val(mut vp: ValPool, val: str) -> u32 { vp.add(ValKind.Str { val: val.clone() }) }
+pub fn ValPool.kw(mut vp: ValPool, ns: str, name: str) -> u32 {
+    vp.add(ValKind.Keyword { ns: ns.clone(), name: name.clone() })
+}
+pub fn ValPool.sym(mut vp: ValPool, ns: str, name: str) -> u32 {
+    vp.add(ValKind.Symbol { ns: ns.clone(), name: name.clone() })
+}
+pub fn ValPool.unresolved_sym(mut vp: ValPool, ns: str, name: str) -> u32 {
+    let id = vp.add(ValKind.Symbol { ns: ns.clone(), name: name.clone() })
+    let _ = vp.unresolved_vals.insert(id)
+    id
+}
+pub fn ValPool.list(mut vp: ValPool, move items: Vec<u32>) -> u32 {
+    vp.add(ValKind.List { items: move items })
+}
+pub fn ValPool.vec(mut vp: ValPool, move items: Vec<u32>) -> u32 {
+    vp.add(ValKind.Vector { items: move items })
+}
+pub fn ValPool.map(mut vp: ValPool, move entries: Vec<u32>) -> u32 {
+    vp.add(ValKind.Map { entries: move entries })
+}
+pub fn ValPool.set(mut vp: ValPool, move items: Vec<u32>) -> u32 {
+    vp.add(ValKind.Set { items: move items })
+}
+
+pub fn ValPool.new_box(mut vp: ValPool, init: u32) -> u32 {
+    let slot = vp.boxes.len().to_u32()
+    vp.boxes.push(init)
+    vp.add(ValKind.Box { slot })
+}
+
+pub fn ValPool.meta_of(vp: ValPool, id: u32) -> u32 {
+    let idx = id.to_u64()
+    if idx >= vp.nodes.len() { return NO_VAL }
+    vp.nodes[idx].meta
+}
+
+pub fn ValPool.supports_meta(vp: ValPool, id: u32) -> bool {
+    let idx = id.to_u64()
+    if idx >= vp.nodes.len() { return false }
+    match vp.nodes[idx].kind {
+        .Symbol { .. } | .List { .. } | .Vector { .. } | .Map { .. } | .Set { .. } |
+        .Closure { .. } | .FastClosure { .. } => true
+        _ => false
+    }
+}
+
+pub fn ValPool.with_meta(mut vp: ValPool, id: u32, meta_id: u32) -> u32 {
+    let idx = id.to_u64()
+    if idx >= vp.nodes.len() || !vp.supports_meta(id) {
+        return id
+    }
+    let eff_meta = if meta_id != NO_VAL && meta_id.to_u64() < vp.nodes.len() && (vp.nodes[meta_id.to_u64()].kind is .Nil) {
+        NO_VAL
+    } else {
+        meta_id
+    }
+    let cloned_kind = vp.nodes[idx].kind.clone()
+    let was_unres = vp.unresolved_vals.contains(id)
+    let nid = vp.add_with_meta(move cloned_kind, eff_meta)
+    if was_unres {
+        let _ = vp.unresolved_vals.insert(nid)
+    }
+    nid
+}
+
+pub fn ValPool.is_truthy(vp: ValPool, id: u32) -> bool {
+    let idx = id.to_u64()
+    if idx >= vp.nodes.len() { return false }
+    match vp.nodes[idx].kind {
+        .Nil => false
+        .Bool { val } => val
+        _ => true
+    }
+}
+
+/// Structural Clojure `=` across EDN values (Lists & Vectors compare sequentially; Maps & Sets order-insensitively).
+pub fn val_eq(vp: ValPool, a: u32, b: u32) -> bool {
+    if a == b { return true }
+    let ia = a.to_u64()
+    let ib = b.to_u64()
+    if ia >= vp.nodes.len() || ib >= vp.nodes.len() { return false }
+    let a_is_seq = (vp.nodes[ia].kind is .List { .. }) || (vp.nodes[ia].kind is .Vector { .. })
+    let b_is_seq = (vp.nodes[ib].kind is .List { .. }) || (vp.nodes[ib].kind is .Vector { .. })
+    if a_is_seq && b_is_seq {
+        let sa = seq_items(vp, a)
+        let sb = seq_items(vp, b)
+        if sa.len() != sb.len() { return false }
+        for i in 0..sa.len() {
+            if !val_eq(vp, sa[i], sb[i]) { return false }
+        }
+        return true
+    }
+    match vp.nodes[ia].kind {
+        .Nil => vp.nodes[ib].kind is .Nil
+        .Bool { val: va } => match vp.nodes[ib].kind { .Bool { val: vb } => va == vb, _ => false }
+        .Int { val: va } => match vp.nodes[ib].kind {
+            .Int { val: vb } => va == vb
+            _ => false
+        }
+        .Float { val: va, .. } => match vp.nodes[ib].kind {
+            .Float { val: vb, .. } => va == vb
+            _ => false
+        }
+        .Char { val: va } => match vp.nodes[ib].kind { .Char { val: vb } => va == vb, _ => false }
+        .Str { val: va } => match vp.nodes[ib].kind { .Str { val: vb } => va == vb, _ => false }
+        .Regex { pattern: pa } => match vp.nodes[ib].kind { .Regex { pattern: pb } => pa == pb, _ => false }
+        .Keyword { ns: na, name: ma } => match vp.nodes[ib].kind {
+            .Keyword { ns: nb, name: mb } => na == nb && ma == mb
+            _ => false
+        }
+        .Symbol { ns: na, name: ma } => match vp.nodes[ib].kind {
+            .Symbol { ns: nb, name: mb } => na == nb && ma == mb
+            _ => false
+        }
+        .Map { entries: ea } => {
+            let eb: Vec<u32> = match vp.nodes[ib].kind {
+                .Map { entries } => entries.clone()
+                _ => return false
+            }
+            if ea.len() != eb.len() { return false }
+            let ea_c = ea.clone()
+            let i: u64 = 0
+            while i + 1 < ea_c.len() {
+                let .Some(vb) = map_lookup(vp, b, ea_c[i]) else { return false }
+                if !val_eq(vp, ea_c[i + 1], vb) { return false }
+                i += 2
+            }
+            true
+        }
+        .Set { items: sa } => {
+            let sb: Vec<u32> = match vp.nodes[ib].kind {
+                .Set { items } => items.clone()
+                _ => return false
+            }
+            if sa.len() != sb.len() { return false }
+            let sa_c = sa.clone()
+            for i in 0..sa_c.len() {
+                if !set_contains(vp, b, sa_c[i]) { return false }
+            }
+            true
+        }
+        .Tagged { tag: ta, val: va } => match vp.nodes[ib].kind {
+            .Tagged { tag: tb, val: vb } => ta == tb && val_eq(vp, va, vb)
+            _ => false
+        }
+        _ => false
+    }
+}
+
+pub fn seq_items(vp: ValPool, id: u32) -> Vec<u32> {
+    let idx = id.to_u64()
+    if idx >= vp.nodes.len() { return [] }
+    match vp.nodes[idx].kind {
+        .List { items } | .Vector { items } | .Set { items } => items.clone()
+        _ => []
+    }
+}
+
+/// Converts any seqable value (Nil, List, Vector, Set, Map -> [k v] vectors, Str -> Chars) into items.
+pub fn to_seq_vec(mut vp: ValPool, id: u32) -> Vec<u32> {
+    let idx = id.to_u64()
+    if idx >= vp.nodes.len() { return [] }
+    match vp.nodes[idx].kind {
+        .Nil => []
+        .List { items } | .Vector { items } | .Set { items } => items.clone()
+        .Map { entries } => {
+            let es = entries.clone()
+            let out: Vec<u32> = Vec.with_capacity(es.len() / 2)
+            let i: u64 = 0
+            while i + 1 < es.len() {
+                out.push(vp.vec([es[i], es[i + 1]]))
+                i += 2
+            }
+            out
+        }
+        .Str { val } => {
+            let s = val.clone()
+            let out: Vec<u32> = []
+            let pos: u64 = 0
+            while pos < s.len() {
+                let dec = std.text.decode_char(s, pos)
+                let next_pos = pos + dec.len
+                let ch_v: view str = s[pos..next_pos]
+                out.push(vp.add(ValKind.Char { val: ch_v.to_owned() }))
+                pos = next_pos
+            }
+            out
+        }
+        _ => []
+    }
+}
+
+pub fn map_lookup(vp: ValPool, map_id: u32, key_id: u32) -> Option<u32> {
+    let idx = map_id.to_u64()
+    if idx >= vp.nodes.len() { return .None }
+    match vp.nodes[idx].kind {
+        .Map { entries } => {
+            let i: u64 = 0
+            while i + 1 < entries.len() {
+                if val_eq(vp, entries[i], key_id) {
+                    return .Some(entries[i + 1])
+                }
+                i += 2
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+pub fn map_contains(vp: ValPool, map_id: u32, key_id: u32) -> bool {
+    map_lookup(vp, map_id, key_id).is_some()
+}
+
+pub fn map_assoc_one(mut vp: ValPool, map_id: u32, key_id: u32, val_id: u32) -> u32 {
+    let idx = map_id.to_u64()
+    if idx < vp.nodes.len() {
+        if vp.nodes[idx].kind is .Vector { items } {
+            let vs = items.clone()
+            if key_id.to_u64() < vp.nodes.len() {
+                if vp.nodes[key_id.to_u64()].kind is .Int { val: k_i } {
+                    if k_i >= 0 && k_i.to_u64() <= vs.len() {
+                        let ku = k_i.to_u64()
+                        if ku == vs.len() {
+                            vs.push(val_id)
+                        } else {
+                            vs[ku] = val_id
+                        }
+                        let m = vp.meta_of(map_id)
+                        let nv = vp.vec(move vs)
+                        return if m != NO_VAL { vp.with_meta(nv, m) } else { nv }
+                    }
+                }
+            }
+        }
+    }
+    let entries: Vec<u32> = if idx < vp.nodes.len() {
+        match vp.nodes[idx].kind {
+            .Map { entries: es } => es.clone()
+            _ => []
+        }
+    } else { [] }
+    let out: Vec<u32> = Vec.with_capacity(entries.len() + 2)
+    let replaced = false
+    let i: u64 = 0
+    while i + 1 < entries.len() {
+        if !replaced && val_eq(vp, entries[i], key_id) {
+            out.push(entries[i])
+            out.push(val_id)
+            replaced = true
+        } else {
+            out.push(entries[i])
+            out.push(entries[i + 1])
+        }
+        i += 2
+    }
+    if !replaced {
+        out.push(key_id)
+        out.push(val_id)
+    }
+    let m = vp.meta_of(map_id)
+    let nm = vp.map(move out)
+    if m != NO_VAL { vp.with_meta(nm, m) } else { nm }
+}
+
+pub fn map_dissoc_one(mut vp: ValPool, map_id: u32, key_id: u32) -> u32 {
+    let idx = map_id.to_u64()
+    if idx >= vp.nodes.len() { return vp.nil() }
+    if vp.nodes[idx].kind is .Nil { return map_id }
+    let entries: Vec<u32> = match vp.nodes[idx].kind {
+        .Map { entries: es } => es.clone()
+        _ => return map_id
+    }
+    let out: Vec<u32> = Vec.with_capacity(entries.len())
+    let i: u64 = 0
+    while i + 1 < entries.len() {
+        if !val_eq(vp, entries[i], key_id) {
+            out.push(entries[i])
+            out.push(entries[i + 1])
+        }
+        i += 2
+    }
+    let m = vp.meta_of(map_id)
+    let nm = vp.map(move out)
+    if m != NO_VAL { vp.with_meta(nm, m) } else { nm }
+}
+
+pub fn set_contains(vp: ValPool, set_id: u32, item_id: u32) -> bool {
+    let idx = set_id.to_u64()
+    if idx >= vp.nodes.len() { return false }
+    match vp.nodes[idx].kind {
+        .Set { items } => {
+            for i in 0..items.len() {
+                if val_eq(vp, items[i], item_id) { return true }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+pub fn set_conj_one(mut vp: ValPool, set_id: u32, item_id: u32) -> u32 {
+    if set_contains(vp, set_id, item_id) {
+        return set_id
+    }
+    let items = seq_items(vp, set_id)
+    items.push(item_id)
+    let m = vp.meta_of(set_id)
+    let ns = vp.set(move items)
+    if m != NO_VAL { vp.with_meta(ns, m) } else { ns }
+}
+
+pub fn set_disj_one(mut vp: ValPool, set_id: u32, item_id: u32) -> u32 {
+    let idx = set_id.to_u64()
+    if idx >= vp.nodes.len() || (vp.nodes[idx].kind is .Nil) { return set_id }
+    let items = seq_items(vp, set_id)
+    let out: Vec<u32> = Vec.with_capacity(items.len())
+    for i in 0..items.len() {
+        if !val_eq(vp, items[i], item_id) {
+            out.push(items[i])
+        }
+    }
+    let m = vp.meta_of(set_id)
+    let ns = vp.set(move out)
+    if m != NO_VAL { vp.with_meta(ns, m) } else { ns }
+}
+
+pub fn conj_one(mut vp: ValPool, coll_id: u32, item_id: u32) -> u32 {
+    let idx = coll_id.to_u64()
+    if idx >= vp.nodes.len() { return vp.list([item_id]) }
+    let m = vp.meta_of(coll_id)
+    let res = match vp.nodes[idx].kind {
+        .Nil => vp.list([item_id])
+        .List { items } => {
+            let xs = items.clone()
+            let out: Vec<u32> = Vec.with_capacity(xs.len() + 1)
+            out.push(item_id)
+            for i in 0..xs.len() { out.push(xs[i]) }
+            vp.list(move out)
+        }
+        .Vector { items } => {
+            let xs = items.clone()
+            xs.push(item_id)
+            vp.vec(move xs)
+        }
+        .Set { .. } => return set_conj_one(mut vp, coll_id, item_id)
+        .Map { .. } => {
+            // Item may be a 2-element vector [k v] or another map
+            let iidx = item_id.to_u64()
+            if iidx < vp.nodes.len() {
+                if vp.nodes[iidx].kind is .Map { entries } {
+                    let es = entries.clone()
+                    let cur = coll_id
+                    let k: u64 = 0
+                    while k + 1 < es.len() {
+                        cur = map_assoc_one(mut vp, cur, es[k], es[k + 1])
+                        k += 2
+                    }
+                    return cur
+                }
+                let pair = seq_items(vp, item_id)
+                if pair.len() >= 2 {
+                    return map_assoc_one(mut vp, coll_id, pair[0], pair[1])
+                }
+            }
+            coll_id
+        }
+        _ => coll_id
+    }
+    if m != NO_VAL { vp.with_meta(res, m) } else { res }
+}
+
+pub fn val_to_str(vp: ValPool, id: u32) -> str {
+    let idx = id.to_u64()
+    if idx >= vp.nodes.len() { return "" }
+    match vp.nodes[idx].kind {
+        .Nil => ""
+        .Str { val } => val.clone()
+        .Char { val } => val.clone()
+        .Bool { val } => if val { "true" } else { "false" }
+        .Int { val } => "$val"
+        .Float { raw, .. } => raw.clone()
+        .Keyword { ns, name } => if ns.is_empty() { ":$name" } else { ":$ns/$name" }
+        .Symbol { ns, name } => if ns.is_empty() { name.clone() } else { "$ns/$name" }
+        .Regex { pattern } => pattern.clone()
+        _ => val_pr_str(vp, id)
+    }
+}
+
+priv fn val_pr_into(vp: ValPool, id: u32, mut out: std.bytes.Bytes, depth: u32) {
+    if depth > 64 { out.push_str("..."); return }
+    let idx = id.to_u64()
+    if idx >= vp.nodes.len() { out.push_str("nil"); return }
+    match vp.nodes[idx].kind {
+        .Nil => out.push_str("nil")
+        .Bool { val } => out.push_str(if val { "true" } else { "false" })
+        .Int { val } => out.push_i64(val)
+        .Float { raw, .. } => out.push_str(raw)
+        .Char { val } => { out.push_byte('\\'); out.push_str(val) }
+        .Str { val } => {
+            out.push_byte('"')
+            let raw: [u8] = val
+            for i in 0..raw.len() {
+                let c = raw[i]
+                if c == '"' { out.push_str("\\\"") }
+                else if c == '\\' { out.push_str("\\\\") }
+                else if c == '\n' { out.push_str("\\n") }
+                else if c == '\r' { out.push_str("\\r") }
+                else if c == '\t' { out.push_str("\\t") }
+                else { out.push_byte(c) }
+            }
+            out.push_byte('"')
+        }
+        .Regex { pattern } => { out.push_str("#\""); out.push_str(pattern); out.push_byte('"') }
+        .Keyword { ns, name } => {
+            out.push_byte(':')
+            if !ns.is_empty() { out.push_str(ns); out.push_byte('/') }
+            out.push_str(name)
+        }
+        .Symbol { ns, name } => {
+            if !ns.is_empty() { out.push_str(ns); out.push_byte('/') }
+            out.push_str(name)
+        }
+        .List { items } => {
+            out.push_byte('(')
+            for i in 0..items.len() {
+                if i > 0 { out.push_byte(' ') }
+                val_pr_into(vp, items[i], mut out, depth + 1)
+            }
+            out.push_byte(')')
+        }
+        .Vector { items } => {
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_byte(' ') }
+                val_pr_into(vp, items[i], mut out, depth + 1)
+            }
+            out.push_byte(']')
+        }
+        .Map { entries } => {
+            out.push_byte('{')
+            let i: u64 = 0
+            while i < entries.len() {
+                if i > 0 { out.push_byte(' ') }
+                val_pr_into(vp, entries[i], mut out, depth + 1)
+                if i + 1 < entries.len() {
+                    out.push_byte(' ')
+                    val_pr_into(vp, entries[i + 1], mut out, depth + 1)
+                }
+                i += 2
+            }
+            out.push_byte('}')
+        }
+        .Set { items } => {
+            out.push_str("#{")
+            for i in 0..items.len() {
+                if i > 0 { out.push_byte(' ') }
+                val_pr_into(vp, items[i], mut out, depth + 1)
+            }
+            out.push_byte('}')
+        }
+        .Tagged { tag, val } => {
+            out.push_byte('#')
+            out.push_str(tag)
+            out.push_byte(' ')
+            val_pr_into(vp, val, mut out, depth + 1)
+        }
+        _ => out.push_str("#<fn>")
+    }
+}
+
+pub fn val_pr_str(vp: ValPool, id: u32) -> str {
+    let out = std.bytes.Bytes.with_capacity(64)
+    val_pr_into(vp, id, mut out, 0)
+    out.to_str() ?? ""
+}
+
+priv fn parse_int_raw(raw: str) -> i64 {
+    let clean = if raw.ends_with("N") {
+        let v: view str = raw[0..(raw.len() - 1)]
+        v.to_owned()
+    } else {
+        raw.clone()
+    }
+    if clean.starts_with("0x") || clean.starts_with("0X") {
+        let acc: i64 = 0
+        let b: [u8] = clean
+        for i in 2..b.len() {
+            let c = b[i]
+            let d: i64 = if c >= '0' && c <= '9' { (c - '0').to_i64() }
+                else if c >= 'a' && c <= 'f' { (c - 'a' + 10).to_i64() }
+                else if c >= 'A' && c <= 'F' { (c - 'A' + 10).to_i64() }
+                else { 0i64 }
+            acc = acc * 16 + d
+        }
+        return acc
+    }
+    std.num.parse_i64(clean) catch {
+        Malformed { .. } => 0i64
+        std.Overflow { .. } => 0i64
+    }
+}
+
+/// Imports an EDN `FormId` from `pool` into `vp` as an unevaluated Clojure datum,
+/// optionally attaching `:line` and `:column` from `span` onto `attach_span_meta`.
+pub fn form_to_val(
+    pool: cljs_ts.edn.FormPool,
+    form_id: u32,
+    mut vp: ValPool,
+    attach_span_meta: bool,
+) -> u32 {
+    let idx = form_id.to_u64()
+    if form_id == cljs_ts.edn.NO_FORM || idx >= pool.nodes.len() {
+        return vp.nil()
+    }
+    let span = pool.nodes[idx].span
+    let fmeta = pool.nodes[idx].meta
+    let base = match pool.nodes[idx].kind {
+        .Nil => vp.nil()
+        .Bool { val } => vp.bool_val(val)
+        .Int { raw } => vp.int_val(parse_int_raw(raw))
+        .Float { raw } => {
+            let clean = if raw.ends_with("M") {
+                let v: view str = raw[0..(raw.len() - 1)]
+                v.to_owned()
+            } else {
+                raw.clone()
+            }
+            let fv = std.num.parse_f64(clean) catch { Malformed { .. } => 0.0 }
+            vp.add(ValKind.Float { val: fv, raw: raw.clone() })
+        }
+        .Ratio { num, den } => {
+            let n = parse_int_raw(num).to_f64()
+            let d = parse_int_raw(den).to_f64()
+            let fv = if d != 0.0 { n / d } else { 0.0 }
+            vp.add(ValKind.Float { val: fv, raw: "$num/$den" })
+        }
+        .Char { val } => vp.add(ValKind.Char { val: val.clone() })
+        .Str { val } => vp.str_val(val)
+        .Regex { pattern } => vp.add(ValKind.Regex { pattern: pattern.clone() })
+        .Keyword { ns, name, .. } => vp.kw(ns, name)
+        .Symbol { ns, name } => vp.sym(ns, name)
+        .List { items } => {
+            let xs = items.clone()
+            let out: Vec<u32> = Vec.with_capacity(xs.len())
+            for i in 0..xs.len() {
+                out.push(form_to_val(pool, xs[i], mut vp, false))
+            }
+            vp.list(move out)
+        }
+        .Vector { items } => {
+            let xs = items.clone()
+            let out: Vec<u32> = Vec.with_capacity(xs.len())
+            for i in 0..xs.len() {
+                out.push(form_to_val(pool, xs[i], mut vp, false))
+            }
+            vp.vec(move out)
+        }
+        .Map { entries } => {
+            let xs = entries.clone()
+            let out: Vec<u32> = Vec.with_capacity(xs.len())
+            for i in 0..xs.len() {
+                out.push(form_to_val(pool, xs[i], mut vp, false))
+            }
+            vp.map(move out)
+        }
+        .Set { items } => {
+            let xs = items.clone()
+            let out: Vec<u32> = Vec.with_capacity(xs.len())
+            for i in 0..xs.len() {
+                out.push(form_to_val(pool, xs[i], mut vp, false))
+            }
+            vp.set(move out)
+        }
+        .Tagged { tag, val } => {
+            let inner = form_to_val(pool, val, mut vp, false)
+            vp.add(ValKind.Tagged { tag: tag.clone(), val: inner })
+        }
+    }
+
+    let meta_val = if fmeta != cljs_ts.edn.NO_FORM {
+        form_to_val(pool, fmeta, mut vp, false)
+    } else {
+        NO_VAL
+    }
+    if attach_span_meta && span.line > 0 && vp.supports_meta(base) {
+        let m_base = if meta_val != NO_VAL { meta_val } else { vp.map([]) }
+        let kl = vp.kw("", "line")
+        let vl = vp.int_val(span.line.to_i64())
+        let m1 = map_assoc_one(mut vp, m_base, kl, vl)
+        let kc = vp.kw("", "column")
+        let vc = vp.int_val(span.col.to_i64())
+        let m2 = map_assoc_one(mut vp, m1, kc, vc)
+        return vp.with_meta(base, m2)
+    }
+    if meta_val != NO_VAL && vp.supports_meta(base) {
+        return vp.with_meta(base, meta_val)
+    }
+    base
+}
+
+/// Converts an evaluated `ValId` back into `dst` `FormPool` at `span` (preserving metadata).
+pub fn val_to_form(
+    vp: ValPool,
+    val_id: u32,
+    mut dst: cljs_ts.edn.FormPool,
+    span: cljs_ts.span.Span,
+) -> u32 {
+    let idx = val_id.to_u64()
+    if val_id == NO_VAL || idx >= vp.nodes.len() {
+        return dst.add(cljs_ts.edn.FormKind.Nil, span)
+    }
+    let res = match vp.nodes[idx].kind {
+        .Nil => dst.add(cljs_ts.edn.FormKind.Nil, span)
+        .Bool { val } => dst.add(cljs_ts.edn.FormKind.Bool { val }, span)
+        .Int { val } => dst.add(cljs_ts.edn.FormKind.Int { raw: "$val" }, span)
+        .Float { raw, .. } => dst.add(cljs_ts.edn.FormKind.Float { raw: raw.clone() }, span)
+        .Char { val } => dst.add(cljs_ts.edn.FormKind.Char { val: val.clone() }, span)
+        .Str { val } => dst.add(cljs_ts.edn.FormKind.Str { val: val.clone() }, span)
+        .Regex { pattern } => dst.add(cljs_ts.edn.FormKind.Regex { pattern: pattern.clone() }, span)
+        .Keyword { ns, name } => dst.kw(ns, name, span)
+        .Symbol { ns, name } => dst.sym(ns, name, span)
+        .List { items } => {
+            let xs = items.clone()
+            let out: Vec<u32> = Vec.with_capacity(xs.len())
+            for i in 0..xs.len() { out.push(val_to_form(vp, xs[i], mut dst, span)) }
+            dst.list(move out, span)
+        }
+        .Vector { items } => {
+            let xs = items.clone()
+            let out: Vec<u32> = Vec.with_capacity(xs.len())
+            for i in 0..xs.len() { out.push(val_to_form(vp, xs[i], mut dst, span)) }
+            dst.vec(move out, span)
+        }
+        .Map { entries } => {
+            let xs = entries.clone()
+            let out: Vec<u32> = Vec.with_capacity(xs.len())
+            for i in 0..xs.len() { out.push(val_to_form(vp, xs[i], mut dst, span)) }
+            dst.map(move out, span)
+        }
+        .Set { items } => {
+            let xs = items.clone()
+            let out: Vec<u32> = Vec.with_capacity(xs.len())
+            for i in 0..xs.len() { out.push(val_to_form(vp, xs[i], mut dst, span)) }
+            dst.add(cljs_ts.edn.FormKind.Set { items: move out }, span)
+        }
+        .Tagged { tag, val } => {
+            let inner = val_to_form(vp, val, mut dst, span)
+            dst.add(cljs_ts.edn.FormKind.Tagged { tag: tag.clone(), val: inner }, span)
+        }
+        .NamespaceFn { ns, name } => dst.sym(ns, name, span)
+        .BuiltinFn { name } => {
+            let pos_opt: Option<u64> = try { .Some(name.find("/")?) } catch { NotFound { .. } => .None }
+            if pos_opt is .Some(pos) {
+                let bns: view str = name[0..pos]
+                let bnm: view str = name[(pos + 1)..name.len()]
+                dst.sym(bns.to_owned(), bnm.to_owned(), span)
+            } else {
+                dst.sym("", name, span)
+            }
+        }
+        _ => {
+            // Represent runtime function values embedded in schema maps (e.g. `:decode/normalize`) as a placeholder fn*
+            let fn_s = dst.sym("", "fn*", span)
+            let u_s = dst.sym("", "_", span)
+            let pv = dst.vec([u_s], span)
+            let nv = dst.add(cljs_ts.edn.FormKind.Nil, span)
+            dst.list([fn_s, pv, nv], span)
+        }
+    }
+    let m = vp.meta_of(val_id)
+    if m != NO_VAL {
+        let mf = val_to_form(vp, m, mut dst, span)
+        dst.set_meta(res, mf)
+    }
+    res
+}
+
+pub fn val_to_form_bounded(
+    vp: ValPool,
+    val_id: u32,
+    mut dst: cljs_ts.edn.FormPool,
+    span: cljs_ts.span.Span,
+    mut remaining: u64,
+) -> u32 fails { FormBudgetError } {
+    if remaining == 0 {
+        fail FormBudgetError { max_forms: 0 }
+    }
+    remaining -= 1
+    let idx = val_id.to_u64()
+    if val_id == NO_VAL || idx >= vp.nodes.len() {
+        return dst.add(cljs_ts.edn.FormKind.Nil, span)
+    }
+    let res = match vp.nodes[idx].kind {
+        .Nil => dst.add(cljs_ts.edn.FormKind.Nil, span)
+        .Bool { val } => dst.add(cljs_ts.edn.FormKind.Bool { val }, span)
+        .Int { val } => dst.add(cljs_ts.edn.FormKind.Int { raw: "$val" }, span)
+        .Float { raw, .. } => dst.add(cljs_ts.edn.FormKind.Float { raw: raw.clone() }, span)
+        .Char { val } => dst.add(cljs_ts.edn.FormKind.Char { val: val.clone() }, span)
+        .Str { val } => dst.add(cljs_ts.edn.FormKind.Str { val: val.clone() }, span)
+        .Regex { pattern } => dst.add(cljs_ts.edn.FormKind.Regex { pattern: pattern.clone() }, span)
+        .Keyword { ns, name } => dst.kw(ns, name, span)
+        .Symbol { ns, name } => dst.sym(ns, name, span)
+        .List { items } => {
+            let xs = items.clone()
+            if xs.len() > remaining { fail FormBudgetError { max_forms: 0 } }
+            let out: Vec<u32> = Vec.with_capacity(xs.len())
+            for i in 0..xs.len() { out.push(val_to_form_bounded(vp, xs[i], mut dst, span, mut remaining)?) }
+            dst.list(move out, span)
+        }
+        .Vector { items } => {
+            let xs = items.clone()
+            if xs.len() > remaining { fail FormBudgetError { max_forms: 0 } }
+            let out: Vec<u32> = Vec.with_capacity(xs.len())
+            for i in 0..xs.len() { out.push(val_to_form_bounded(vp, xs[i], mut dst, span, mut remaining)?) }
+            dst.vec(move out, span)
+        }
+        .Map { entries } => {
+            let xs = entries.clone()
+            if xs.len() > remaining { fail FormBudgetError { max_forms: 0 } }
+            let out: Vec<u32> = Vec.with_capacity(xs.len())
+            for i in 0..xs.len() { out.push(val_to_form_bounded(vp, xs[i], mut dst, span, mut remaining)?) }
+            dst.map(move out, span)
+        }
+        .Set { items } => {
+            let xs = items.clone()
+            if xs.len() > remaining { fail FormBudgetError { max_forms: 0 } }
+            let out: Vec<u32> = Vec.with_capacity(xs.len())
+            for i in 0..xs.len() { out.push(val_to_form_bounded(vp, xs[i], mut dst, span, mut remaining)?) }
+            dst.add(cljs_ts.edn.FormKind.Set { items: move out }, span)
+        }
+        .Tagged { tag, val } => {
+            let inner = val_to_form_bounded(vp, val, mut dst, span, mut remaining)?
+            dst.add(cljs_ts.edn.FormKind.Tagged { tag: tag.clone(), val: inner }, span)
+        }
+        .NamespaceFn { ns, name } => dst.sym(ns, name, span)
+        .BuiltinFn { name } => {
+            let pos_opt: Option<u64> = try { .Some(name.find("/")?) } catch { NotFound { .. } => .None }
+            if pos_opt is .Some(pos) {
+                let bns: view str = name[0..pos]
+                let bnm: view str = name[(pos + 1)..name.len()]
+                dst.sym(bns.to_owned(), bnm.to_owned(), span)
+            } else {
+                dst.sym("", name, span)
+            }
+        }
+        _ => {
+            let fn_s = dst.sym("", "fn*", span)
+            let u_s = dst.sym("", "_", span)
+            let pv = dst.vec([u_s], span)
+            let nv = dst.add(cljs_ts.edn.FormKind.Nil, span)
+            dst.list([fn_s, pv, nv], span)
+        }
+    }
+    let m = vp.meta_of(val_id)
+    if m != NO_VAL {
+        let mf = val_to_form_bounded(vp, m, mut dst, span, mut remaining)?
+        dst.set_meta(res, mf)
+    }
+    res
+}
+
+/// printf-style `format` supporting `%s`, `%d`, and `%%` used in macro docstrings and messages.
+pub fn clj_format(vp: ValPool, fmt: str, args: Vec<u32>) -> str {
+    let b: [u8] = fmt
+    let out = std.bytes.Bytes.with_capacity(b.len() + 16)
+    let ai: u64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '%' && i + 1 < b.len() {
+            let spec = b[i + 1]
+            if spec == '%' {
+                out.push_byte('%')
+                i += 2
+                continue
+            }
+            if spec == 's' || spec == 'd' {
+                if ai < args.len() {
+                    out.push_str(val_to_str(vp, args[ai]))
+                    ai += 1
+                }
+                i += 2
+                continue
+            }
+        }
+        out.push_byte(b[i])
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn val_has_mutable_box_memo(vp: ValPool, id: u32, mut seen: Set<u32>) -> bool {
+    let idx = id.to_u64()
+    if id == NO_VAL || id < VAL_STATIC_COUNT || idx >= vp.nodes.len() || seen.contains(id) {
+        return false
+    }
+    let _ = seen.insert(id)
+    let m = vp.meta_of(id)
+    if m != NO_VAL && val_has_mutable_box_memo(vp, m, mut seen) {
+        return true
+    }
+    match vp.nodes[idx].kind {
+        .Box { .. } => true
+        .List { items } | .Vector { items } | .Set { items } |
+        .FastClosure { captured_vals: items, .. } |
+        .ComposedFn { fns: items } | .JuxtFn { fns: items } |
+        .PredChainFn { fns: items, .. } | .XfComp { xfs: items } => {
+            for i in 0..items.len() {
+                if val_has_mutable_box_memo(vp, items[i], mut seen) {
+                    return true
+                }
+            }
+            false
+        }
+        .Map { entries } => {
+            for i in 0..entries.len() {
+                if val_has_mutable_box_memo(vp, entries[i], mut seen) {
+                    return true
+                }
+            }
+            false
+        }
+        .Tagged { val, .. } | .ComplementFn { f: val } | .ConstantlyFn { val } |
+        .XfMap { f: val } | .XfMapcat { f: val } | .XfMapIndexed { f: val } |
+        .XfFilter { f: val, .. } | .XfKeep { f: val } | .Reduced { val } => {
+            val_has_mutable_box_memo(vp, val, mut seen)
+        }
+        .PartialFn { f, bound_args } => {
+            if val_has_mutable_box_memo(vp, f, mut seen) { return true }
+            for i in 0..bound_args.len() {
+                if val_has_mutable_box_memo(vp, bound_args[i], mut seen) { return true }
+            }
+            false
+        }
+        .FnilFn { f, defaults } => {
+            if val_has_mutable_box_memo(vp, f, mut seen) { return true }
+            for i in 0..defaults.len() {
+                if val_has_mutable_box_memo(vp, defaults[i], mut seen) { return true }
+            }
+            false
+        }
+        .Closure { captured, .. } => {
+            let ks = captured.keys_view()
+            for i in 0..ks.len() {
+                if captured.lookup(ks[i]) is .Some(cv) {
+                    if val_has_mutable_box_memo(vp, cv, mut seen) { return true }
+                }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+/// Returns true if `id` transitively contains any mutable `Box` (`atom` / `volatile!`).
+pub fn val_has_mutable_box(vp: ValPool, id: u32) -> bool {
+    let seen: Set<u32> = Set.new()
+    val_has_mutable_box_memo(vp, id, mut seen)
+}
+
+priv fn copy_val_vec(src: ValPool, items: Vec<u32>, mut dst: ValPool, mut memo: Map<u32, u32>) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(items.len())
+    for i in 0..items.len() {
+        out.push(copy_const_val(src, items[i], mut dst, mut memo))
+    }
+    out
+}
+
+/// Deep-copies an immutable value DAG from `src` into `dst`, preserving DAG sharing,
+/// metadata, closures, and unresolved callable provenance.
+pub fn copy_const_val(
+    src: ValPool,
+    id: u32,
+    mut dst: ValPool,
+    mut memo: Map<u32, u32>,
+) -> u32 {
+    if id == NO_VAL { return NO_VAL }
+    if id < VAL_STATIC_COUNT { return id }
+    let idx = id.to_u64()
+    if idx >= src.nodes.len() { return dst.nil() }
+    if memo.lookup(id) is .Some(existing) {
+        return existing
+    }
+    let new_id = dst.add(ValKind.Nil)
+    memo.insert(id, new_id)
+    let new_kind: ValKind = match src.nodes[idx].kind {
+        .Nil => ValKind.Nil
+        .Bool { val } => ValKind.Bool { val }
+        .Int { val } => ValKind.Int { val }
+        .Float { val, raw } => ValKind.Float { val, raw: raw.clone() }
+        .Char { val } => ValKind.Char { val: val.clone() }
+        .Str { val } => ValKind.Str { val: val.clone() }
+        .Regex { pattern } => ValKind.Regex { pattern: pattern.clone() }
+        .Keyword { ns, name } => ValKind.Keyword { ns: ns.clone(), name: name.clone() }
+        .Symbol { ns, name } => ValKind.Symbol { ns: ns.clone(), name: name.clone() }
+        .List { items } => {
+            let xs = items.clone()
+            ValKind.List { items: copy_val_vec(src, xs, mut dst, mut memo) }
+        }
+        .Vector { items } => {
+            let xs = items.clone()
+            ValKind.Vector { items: copy_val_vec(src, xs, mut dst, mut memo) }
+        }
+        .Map { entries } => {
+            let xs = entries.clone()
+            ValKind.Map { entries: copy_val_vec(src, xs, mut dst, mut memo) }
+        }
+        .Set { items } => {
+            let xs = items.clone()
+            ValKind.Set { items: copy_val_vec(src, xs, mut dst, mut memo) }
+        }
+        .Tagged { tag, val } => {
+            let t = tag.clone()
+            let iv = copy_const_val(src, val, mut dst, mut memo)
+            ValKind.Tagged { tag: t, val: iv }
+        }
+        .Closure { def_ns, self_name, arities_idx, captured } => {
+            let dns = def_ns.clone()
+            let snm = self_name.clone()
+            let cap_c = captured.clone()
+            let new_aidx = dst.closures.len().to_u32()
+            dst.closures.push(src.closures[arities_idx.to_u64()].clone())
+            let new_cap: Map<str, u32> = Map.new()
+            let cks = cap_c.keys_view()
+            for i in 0..cks.len() {
+                let ck = cks[i].clone()
+                if cap_c.lookup(ck) is .Some(cv) {
+                    new_cap.insert(ck, copy_const_val(src, cv, mut dst, mut memo))
+                }
+            }
+            ValKind.Closure {
+                def_ns: dns
+                self_name: snm
+                arities_idx: new_aidx
+                captured: move new_cap
+            }
+        }
+        .FastClosure { fn_ir_id, captured_vals } => {
+            let fid = fn_ir_id
+            let xs = captured_vals.clone()
+            ValKind.FastClosure {
+                fn_ir_id: fid
+                captured_vals: copy_val_vec(src, xs, mut dst, mut memo)
+            }
+        }
+        .BuiltinFn { name } => ValKind.BuiltinFn { name: name.clone() }
+        .NamespaceFn { ns, name } => ValKind.NamespaceFn { ns: ns.clone(), name: name.clone() }
+        .ComposedFn { fns } => {
+            let xs = fns.clone()
+            ValKind.ComposedFn { fns: copy_val_vec(src, xs, mut dst, mut memo) }
+        }
+        .PartialFn { f, bound_args } => {
+            let fv = f
+            let ba = bound_args.clone()
+            let nf = copy_const_val(src, fv, mut dst, mut memo)
+            ValKind.PartialFn { f: nf, bound_args: copy_val_vec(src, ba, mut dst, mut memo) }
+        }
+        .ComplementFn { f } => ValKind.ComplementFn { f: copy_const_val(src, f, mut dst, mut memo) }
+        .ConstantlyFn { val } => ValKind.ConstantlyFn { val: copy_const_val(src, val, mut dst, mut memo) }
+        .JuxtFn { fns } => {
+            let xs = fns.clone()
+            ValKind.JuxtFn { fns: copy_val_vec(src, xs, mut dst, mut memo) }
+        }
+        .FnilFn { f, defaults } => {
+            let fv = f
+            let ds = defaults.clone()
+            let nf = copy_const_val(src, fv, mut dst, mut memo)
+            ValKind.FnilFn { f: nf, defaults: copy_val_vec(src, ds, mut dst, mut memo) }
+        }
+        .PredChainFn { fns, is_every } => {
+            let xs = fns.clone()
+            let ev = is_every
+            ValKind.PredChainFn { fns: copy_val_vec(src, xs, mut dst, mut memo), is_every: ev }
+        }
+        .XfMap { f } => ValKind.XfMap { f: copy_const_val(src, f, mut dst, mut memo) }
+        .XfMapcat { f } => ValKind.XfMapcat { f: copy_const_val(src, f, mut dst, mut memo) }
+        .XfMapIndexed { f } => ValKind.XfMapIndexed { f: copy_const_val(src, f, mut dst, mut memo) }
+        .XfFilter { f, negate } => {
+            let neg = negate
+            ValKind.XfFilter { f: copy_const_val(src, f, mut dst, mut memo), negate: neg }
+        }
+        .XfKeep { f } => ValKind.XfKeep { f: copy_const_val(src, f, mut dst, mut memo) }
+        .XfTake { n } => ValKind.XfTake { n }
+        .XfDrop { n } => ValKind.XfDrop { n }
+        .XfPartitionAll { n } => ValKind.XfPartitionAll { n }
+        .XfComp { xfs } => {
+            let xs = xfs.clone()
+            ValKind.XfComp { xfs: copy_val_vec(src, xs, mut dst, mut memo) }
+        }
+        .Reduced { val } => ValKind.Reduced { val: copy_const_val(src, val, mut dst, mut memo) }
+        .Box { slot } => {
+            let inner = src.boxes[slot.to_u64()]
+            let ninner = copy_const_val(src, inner, mut dst, mut memo)
+            let nslot = dst.boxes.len().to_u32()
+            dst.boxes.push(ninner)
+            ValKind.Box { slot: nslot }
+        }
+    }
+    let m = src.meta_of(id)
+    let new_m = if m != NO_VAL { copy_const_val(src, m, mut dst, mut memo) } else { NO_VAL }
+    dst.nodes[new_id.to_u64()] = ValNode { kind: move new_kind, meta: new_m }
+    if src.unresolved_vals.contains(id) {
+        let _ = dst.unresolved_vals.insert(new_id)
+    }
+    new_id
+}

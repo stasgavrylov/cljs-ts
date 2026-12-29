@@ -89,6 +89,24 @@ pub fn FormPool.map(mut pool: FormPool, move entries: Vec<u32>, span: cljs_ts.sp
     pool.add(FormKind.Map { entries: move entries }, span)
 }
 
+pub fn FormPool.list_len(pool: FormPool, id: u32) -> u64 {
+    let idx = id.to_u64()
+    if idx >= pool.nodes.len() { return 0 }
+    match pool.nodes[idx].kind {
+        .List { items } => items.len()
+        _ => 0
+    }
+}
+
+pub fn FormPool.list_nth(pool: FormPool, id: u32, n: u64) -> u32 {
+    let idx = id.to_u64()
+    if idx >= pool.nodes.len() { return NO_FORM }
+    match pool.nodes[idx].kind {
+        .List { items } => if n < items.len() { items[n] } else { NO_FORM }
+        _ => NO_FORM
+    }
+}
+
 pub fn FormPool.is_sym(pool: FormPool, id: u32, want_name: str) -> bool {
     let idx = id.to_u64()
     if idx >= pool.nodes.len() { return false }

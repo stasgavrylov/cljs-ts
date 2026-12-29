@@ -730,12 +730,12 @@ test "schema: resolve-registered-schema-preserves-descendant-refs-test" {
 
 test "schema: multi-branch-literal-with-properties-test" {
     let reg: Vec<(str, str)> = [
-        ("t/stage-native", "[:map {:closed true} [:lib/type [:= {:decode/normalize identity} :mbql.stage/native]]]")
-        ("t/stage-mbql", "[:map {:closed true} [:lib/type [:= {:decode/normalize identity} :mbql.stage/mbql]]]")
+        ("t/stage-native", "[:map {:closed true} [:lib/type [:= {:decode/normalize identity} :ql.stage/native]]]")
+        ("t/stage-structured", "[:map {:closed true} [:lib/type [:= {:decode/normalize identity} :ql.stage/structured]]]")
     ]
-    let s = compile_ts_with_reg(reg, "[:multi {:dispatch :lib/type} [:mbql.stage/native [:ref :t/stage-native]] [:mbql.stage/mbql [:ref :t/stage-mbql]]]")
+    let s = compile_ts_with_reg(reg, "[:multi {:dispatch :lib/type} [:ql.stage/native [:ref :t/stage-native]] [:ql.stage/structured [:ref :t/stage-structured]]]")
     assert s.contains("T_StageNative")
-    assert s.contains("T_StageMbql")
+    assert s.contains("T_StageStructured")
 }
 
 test "schema: map-of-preserved-ref-key-test" {
@@ -874,13 +874,13 @@ test "refs: contextual-input-alias-closure-test" {
 test "refs: multi-extract-aliases-test" {
     let reg: Vec<(str, str)> = [
         ("r.ns/tagged", "[:multi {:dispatch :type} [:field [:map {:closed true} [:x :string]]] [:expression [:map {:closed true} [:y :int]]]]")
-        ("r.ns/intersected", "[:and [:map {:closed true} [:common :boolean]] [:multi {:dispatch :type} [:mbql [:map {:closed true} [:a :string]]] [:native [:map {:closed true} [:b :int]]]]]")
+        ("r.ns/intersected", "[:and [:map {:closed true} [:common :boolean]] [:multi {:dispatch :type} [:structured [:map {:closed true} [:a :string]]] [:native [:map {:closed true} [:b :int]]]]]")
     ]
     let ac = compile_aliases(reg, ["r.ns/tagged", "r.ns/intersected"], [], false)
     assert decls_has_exact(ac.declarations, "export type R_Ns_Tagged = {\n  type: \"field\";\n  x: string;\n} | {\n  type: \"expression\";\n  y: number;\n};")
     assert decls_has_exact(ac.declarations, "export type R_Ns_Tagged_Field = Extract<R_Ns_Tagged, { \"type\": \"field\" }>;")
     assert decls_has_exact(ac.declarations, "export type R_Ns_Tagged_Expression = Extract<R_Ns_Tagged, { \"type\": \"expression\" }>;")
-    assert decls_has_exact(ac.declarations, "export type R_Ns_Intersected_Mbql = Extract<R_Ns_Intersected, { \"type\": \"mbql\" }>;")
+    assert decls_has_exact(ac.declarations, "export type R_Ns_Intersected_Structured = Extract<R_Ns_Intersected, { \"type\": \"structured\" }>;")
     assert decls_has_exact(ac.declarations, "export type R_Ns_Intersected_Native = Extract<R_Ns_Intersected, { \"type\": \"native\" }>;")
 }
 
@@ -1013,6 +1013,17 @@ test "refs: recursive-alias-safety-test" {
     assert decls_has_exact(ac4.declarations, "export type R_Ns_OpenDict = Record<string, unknown>;")
     assert !decls_contain(ac4.declarations, "Set<")
     assert has_diag(ac4.diagnostics, "unsafe-recursive-ref")
+
+    // 5. `:multi` `:malli.core/default` pointing back to an enclosing parent union prunes only the cyclic
+    //    default fallback without collapsing the branch or parent union to `unknown`
+    let ac5 = compile_aliases([
+        ("r.ns/filter", "[:or [:ref :r.ns/bool-expr] :string]")
+        ("r.ns/bool-expr", "[:or [:ref :r.ns/and-clause] [:tuple [:= :eq] :int :int]]")
+        ("r.ns/and-clause", "[:multi {:dispatch first} [:and [:tuple [:= :and] [:ref :r.ns/filter] [:ref :r.ns/filter]]] [:malli.core/default [:ref :r.ns/filter]]]")
+    ], ["r.ns/filter"], [], false)
+    assert decls_has_exact(ac5.declarations, "export type R_Ns_AndClause = [\"and\", R_Ns_Filter, R_Ns_Filter];")
+    assert decls_has_exact(ac5.declarations, "export type R_Ns_BoolExpr = R_Ns_AndClause | [\"eq\", number, number];")
+    assert decls_has_exact(ac5.declarations, "export type R_Ns_Filter = R_Ns_BoolExpr | string;")
 }
 
 // ============================================================================
@@ -1275,12 +1286,12 @@ test "declaration: base-type-name-test" {
     assert cljs_ts.ts_type.ref_base_name("example.lib.schema/query") == "Example_Lib_Schema_Query"
     assert cljs_ts.ts_type.ref_base_name("example.lib.schema.binning/bin-width") == "Example_Lib_Schema_Binning_BinWidth"
     assert cljs_ts.ts_type.ref_base_name("example.util.currency/currency-info") == "Example_Util_Currency_CurrencyInfo"
-    assert cljs_ts.ts_type.ref_base_name("example.lib.schema.mbql-clause/some-type") == "Example_Lib_Schema_MbqlClause_SomeType"
-    assert cljs_ts.ts_type.ref_base_name("example.lib.schema.mbql-clause/!=") == "Example_Lib_Schema_MbqlClause_BangEq"
-    assert cljs_ts.ts_type.ref_base_name("example.lib.schema.mbql-clause/+") == "Example_Lib_Schema_MbqlClause_Plus"
-    assert cljs_ts.ts_type.ref_base_name("example.lib.schema.mbql-clause/<") == "Example_Lib_Schema_MbqlClause_Lt"
-    assert cljs_ts.ts_type.ref_base_name("example.legacy-mbql.schema/aggregation") == "Example_LegacyMbql_Schema_Aggregation"
-    assert cljs_ts.ts_type.ref_base_name("example.legacy-mbql.schema/Aggregation") == "Example_LegacyMbql_Schema_AggregationUpper"
+    assert cljs_ts.ts_type.ref_base_name("example.lib.schema.query-clause/some-type") == "Example_Lib_Schema_QueryClause_SomeType"
+    assert cljs_ts.ts_type.ref_base_name("example.lib.schema.query-clause/!=") == "Example_Lib_Schema_QueryClause_BangEq"
+    assert cljs_ts.ts_type.ref_base_name("example.lib.schema.query-clause/+") == "Example_Lib_Schema_QueryClause_Plus"
+    assert cljs_ts.ts_type.ref_base_name("example.lib.schema.query-clause/<") == "Example_Lib_Schema_QueryClause_Lt"
+    assert cljs_ts.ts_type.ref_base_name("example.legacy-query.schema/aggregation") == "Example_LegacyQuery_Schema_Aggregation"
+    assert cljs_ts.ts_type.ref_base_name("example.legacy-query.schema/Aggregation") == "Example_LegacyQuery_Schema_AggregationUpper"
 }
 
 test "declaration: argument-seqex-key-transform-test" {
@@ -2016,7 +2027,7 @@ test "defect regression D-1.1a: opaque CLJS handles emit branded unique symbol t
     let reg_src = """
     (ns example.lib.schema
       (:require [malli.registry :as mr]))
-    (mr/def ::query [:map {:ts/opaque true} [:lib/type [:= :mbql/query]] [:stages [:sequential :any]]])
+    (mr/def ::query [:map {:ts/opaque true} [:lib/type [:= :ql/query]] [:stages [:sequential :any]]])
     """
     let entry_src = """
     (ns example.lib.limit
@@ -2056,7 +2067,7 @@ test "defect regression D-1.1c: unconverted opaque CLJS params never emit Input_
     let reg_src = """
     (ns example.lib.schema
       (:require [malli.registry :as mr]))
-    (mr/def ::query [:map {:ts/opaque true} [:lib/type [:= :mbql/query]] [:stages [:maybe [:sequential :any]]]])
+    (mr/def ::query [:map {:ts/opaque true} [:lib/type [:= :ql/query]] [:stages [:maybe [:sequential :any]]]])
     """
     let entry_src = """
     (ns example.lib.limit
@@ -2192,14 +2203,14 @@ test "defect regression D-1.2i: namespaced keyword values stay qualified in lite
 
 test "defect regression D-1.3a: tuple-guard specialization narrows :ref branches to literal tag" {
     let reg: Vec<(str, str)> = [
-        ("mbql/opts", "[:map {:closed true} [:lib/uuid :string]]")
-        ("mbql/plus-minus-numeric", "[:cat :keyword [:ref :mbql/opts] [:+ {:min 2} :int]]")
+        ("ql/opts", "[:map {:closed true} [:lib/uuid :string]]")
+        ("ql/plus-minus-numeric", "[:cat :keyword [:ref :ql/opts] [:+ {:min 2} :int]]")
     ]
     let s = compile_ts_with_reg(
         reg,
-        "[:and [:cat [:= :+] [:ref :mbql/opts] [:+ {:min 2} :any]] [:multi {:dispatch first} [:numeric [:ref :mbql/plus-minus-numeric]]]]",
+        "[:and [:cat [:= :+] [:ref :ql/opts] [:+ {:min 2} :any]] [:multi {:dispatch first} [:numeric [:ref :ql/plus-minus-numeric]]]]",
     )
-    assert s == "[\"+\", Mbql_Opts, number, number, ...number[]]"
+    assert s == "[\"+\", Ql_Opts, number, number, ...number[]]"
     assert !s.contains("[string,")
 }
 
@@ -2593,4 +2604,145 @@ test "colliding export-as names deduplicate with last definition winning and sor
     let out = compile_entry_dts([("example.collide", src)], ["example.collide"], false)
     let dts = find_dts(out, "example.collide.d.ts")
     assert dts == "export const alphaExport: boolean;\n\nexport const zetaExport: string;\n"
+}
+
+test "project-agnostic SchemaIndex defaults, :open-unions synthesis, pure .cljc schema builders, and uninhabited {:json-schema {:not {}}} never" {
+    // 1. Zero project-specific default opaques
+    let fresh_idx = cljs_ts.ts_schema.SchemaIndex.new()
+    assert fresh_idx.opaque_schemas.len() == 0
+
+    // 2. End-to-end pure .cljc schema builders + :open-unions + cljs.core predicate precedence + uninhabited :fn -> never
+    provide { std.sys.MemFs } {
+        let root = "/proj_dts_gen"
+        std.sys.Fs.make_dir_all("$root/src/cljs")?
+        std.sys.Fs.make_dir_all("$root/src/acme")?
+        std.sys.Fs.write_atomic(
+            "$root/src/cljs/core.cljs",
+            "(ns cljs.core)\n(defn pos-int? [x] x)\n(defn string? [x] x)\n",
+        )?
+        std.sys.Fs.write_atomic(
+            "$root/src/acme/schema.cljc",
+            """
+            (ns acme.schema
+              (:require [malli.registry :as mr]
+                        [malli.util :as mut]))
+
+            (defn never
+              ([] (never {}))
+              ([props] [:fn (merge {:json-schema {:not {}}} props) (constantly false)]))
+
+            (defn source-node [kind]
+              [:map {:closed true}
+               [:node/type [:= kind]]
+               [:id pos-int?]
+               [:label {:optional true} [:maybe string?]]])
+
+            (defn js-parts [s]
+              [:any {:ts/object-of (mut/update-properties (if (keyword? s) (mr/registered-schema s) s) assoc :closed true)
+                     :ts/key-transform :camelCase}])
+
+            (mr/def ::base-filter [:map [:field-id :int] [:op-name :string]])
+            (mr/def ::js-filter (js-parts ::base-filter))
+            (mr/def ::metric-node (source-node :source/metric))
+            (mr/def ::strict-label [:or :string (never {:error/message "invalid"})])
+            (mr/def :acme.clause/field [:tuple [:= :field] :int])
+            (mr/def :acme.clause/count [:tuple [:= :count]])
+            """,
+        )?
+        std.sys.Fs.write_atomic(
+            "$root/src/acme/api.cljs",
+            """
+            (ns acme.api
+              (:require [malli.experimental :as mx]
+                        [acme.schema]))
+            (mx/defn ^:export inspect-clause :- :acme.schema/strict-label
+              [clause :- :acme.schema/clause
+               node :- :acme.schema/metric-node
+               flt :- :acme.schema/js-filter]
+              "ok")
+            """,
+        )?
+
+        let cp = cljs_ts.classpath.Classpath.from_entries(root, ["src"])
+        let cfg = cljs_ts.project_config.ProjectConfig.default()
+        cfg.open_unions.push(cljs_ts.project_config.OpenUnionRule {
+            target: "acme.schema/clause"
+            member_ns: "acme.clause"
+            dispatch_key: ""
+        })
+        let env = cljs_ts.clj_eval.MacroEnv.with_malli_namespaces(root, [], cfg.malli_defn_ns, cfg.malli_registry_ns)
+        let units = cljs_ts.ns_graph.load_reachable_graph(cp, ["acme.api", "cljs.core"], ["cljs", "cljs-release"])?
+        let irs: Vec<cljs_ts.ir.NsIr> = []
+        for u in move units {
+            irs.push(cljs_ts.analyzer.analyze_unit_with_env(move u, cfg, cp, mut env))
+        }
+        let dts_out = cljs_ts.ts_dts.emit_all_dts_with_env(
+            irs,
+            ["acme.api"],
+            cljs_ts.ts_dts.DtsOptions {},
+            cfg.open_unions,
+            cp,
+            mut env,
+        )
+        let shared = find_dts(dts_out, "cljs.shared.d.ts")
+        let api_dts = find_dts(dts_out, "acme.api.d.ts")
+        assert_dts_invariants(shared)
+        assert_dts_invariants(api_dts)
+
+        assert shared.contains("export type Acme_Schema_Clause = Acme_Clause_Count | Acme_Clause_Field;")
+        assert shared.contains("export type Acme_Clause_Field = [\"field\", number];")
+        assert shared.contains("export type Acme_Schema_MetricNode = {\n  \"node/type\": \"source/metric\";\n  id: number;\n  label?: string | null;\n};")
+        assert shared.contains("export type Acme_Schema_JsFilter = {\n  fieldId: number;\n  opName: string;\n};")
+        assert shared.contains("export type Acme_Schema_StrictLabel = string;")
+        assert !shared.contains("unknown")
+    }
+}
+
+test "quoted schema builder forms unwrap and evaluate pure .cljc builders instead of degrading to unknown" {
+    provide { std.sys.MemFs } {
+        let root = "/proj_quoted_builder"
+        std.sys.Fs.make_dir_all("$root/src/acme")?
+        std.sys.Fs.write_atomic(
+            "$root/src/acme/schema.cljc",
+            """
+            (ns acme.schema (:require [malli.registry :as mr]))
+            (defn tagged-box [kind]
+              [:map {:closed true} [:kind [:= kind]] [:count :int]])
+            (mr/def ::quoted-box '(tagged-box :box/primary))
+            """,
+        )?
+        std.sys.Fs.write_atomic(
+            "$root/src/acme/api.cljs",
+            """
+            (ns acme.api (:require [malli.experimental :as mx] [acme.schema]))
+            (mx/defn ^:export unwrap-box :- :int
+              [box :- :acme.schema/quoted-box]
+              0)
+            """,
+        )?
+
+        let cp = cljs_ts.classpath.Classpath.from_entries(root, ["src"])
+        let cfg = cljs_ts.project_config.ProjectConfig.default()
+        let env = cljs_ts.clj_eval.MacroEnv.with_malli_namespaces(root, [], cfg.malli_defn_ns, cfg.malli_registry_ns)
+        let units = cljs_ts.ns_graph.load_reachable_graph(cp, ["acme.api"], ["cljs", "cljs-release"])?
+        let irs: Vec<cljs_ts.ir.NsIr> = []
+        for u in move units {
+            irs.push(cljs_ts.analyzer.analyze_unit_with_env(move u, cfg, cp, mut env))
+        }
+        let dts_out = cljs_ts.ts_dts.emit_all_dts_with_env(
+            irs,
+            ["acme.api"],
+            cljs_ts.ts_dts.DtsOptions {},
+            cfg.open_unions,
+            cp,
+            mut env,
+        )
+        let shared = find_dts(dts_out, "cljs.shared.d.ts")
+        let api_dts = find_dts(dts_out, "acme.api.d.ts")
+        assert_dts_invariants(shared)
+        assert_dts_invariants(api_dts)
+        assert shared.contains("export type Acme_Schema_QuotedBox = {\n  kind: \"box/primary\";\n  count: number;\n};")
+        assert !shared.contains("unknown")
+        assert !api_dts.contains("unknown")
+    }
 }

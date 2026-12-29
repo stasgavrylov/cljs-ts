@@ -30,10 +30,12 @@ priv fn println_out(s: str) needs { std.sys.Stdio } {
 pub struct CompileOptions {
     build_id: str = ""
     explicit_entries: Vec<str> = []
+    config_file: str = ""
     emit_source_maps: bool = false
+    source_maps_override: Option<bool> = .None
     print_timings: bool = false
     readonly_dts: bool = false
-    shared_dts_name: str = "cljs.shared.d.ts"
+    shared_dts_name: str = ""
     extra_opaque: Vec<str> = []
 }
 
@@ -71,6 +73,7 @@ pub fn compile_project(
     let norm_project_dir = resolve_against_pwd(project_dir)
     let norm_out_dir = resolve_against_pwd(out_dir)
     let norm_cp_file = if cp_file.is_empty() { "" } else { resolve_against_pwd(cp_file) }
+    let norm_cfg_file = if opts.config_file.is_empty() { "" } else { resolve_against_pwd(opts.config_file) }
 
     let shadow_path = std.path.join(norm_project_dir, "shadow-cljs.edn")
     let has_shadow = std.sys.Fs.exists(shadow_path) ?? false
@@ -90,6 +93,30 @@ pub fn compile_project(
         return 1u8
     } else {
         ""
+    }
+
+    let proj_cfg = cljs_ts.project_config.load_project_config(norm_project_dir, norm_cfg_file, shadow_txt) catch {
+        cljs_ts.project_config.ConfigError { message } => {
+            std.sys.Stdio.eprintln("error in cljs-ts configuration: $message")
+            return 1u8
+        }
+    }
+    let eff_source_maps = match opts.source_maps_override {
+        .Some(v) => v
+        .None => if opts.emit_source_maps { true } else { proj_cfg.emit_source_maps ?? false }
+    }
+    let eff_shared_dts = if !opts.shared_dts_name.is_empty() {
+        if !cljs_ts.incremental.is_safe_shared_dts_filename(opts.shared_dts_name) {
+            std.sys.Stdio.eprintln("error: invalid --shared-dts filename '${opts.shared_dts_name}': must be a plain .d.ts filename without path separators, '..', or control characters")
+            return 1u8
+        }
+        opts.shared_dts_name.clone()
+    } else {
+        proj_cfg.shared_dts_name.clone()
+    }
+    let merged_opaque: Vec<str> = proj_cfg.opaque_schemas.clone()
+    for oi in 0..opts.extra_opaque.len() {
+        push_unique_entry(mut merged_opaque, opts.extra_opaque[oi])
     }
 
     let is_test_target = false
@@ -115,6 +142,14 @@ pub fn compile_project(
             push_unique_entry(mut entries, plan.entries[i])
         }
         .Some(plan)
+    }
+
+    for ei in 0..entries.len() {
+        let entry_dts = "${cljs_ts.munge.munge_ns(entries[ei])}.d.ts"
+        if eff_shared_dts == entry_dts {
+            std.sys.Stdio.eprintln("error: --shared-dts filename '$eff_shared_dts' collides with entry declaration file '$entry_dts'")
+            return 1u8
+        }
     }
 
     let aliases: Vec<str> = if shadow_txt.is_empty() {
@@ -213,10 +248,19 @@ pub fn compile_project(
         let _ = available_ns.insert(units[i].ns.clone())
     }
 
+    let macro_env = cljs_ts.clj_eval.MacroEnv.with_malli_namespaces(
+        norm_project_dir,
+        proj_cfg.macro_paths,
+        proj_cfg.malli_defn_ns,
+        proj_cfg.malli_registry_ns,
+    )
+    for ui in 0..units.len() {
+        macro_env.preload_source(units[ui].rel_path, units[ui].source_text)
+    }
     let irs: Vec<cljs_ts.ir.NsIr> = Vec.with_capacity<cljs_ts.ir.NsIr>(units.len())
     let has_errors = false
     for u in move units {
-        let ir = cljs_ts.analyzer.analyze_unit(move u)
+        let ir = cljs_ts.analyzer.analyze_unit_with_env(move u, proj_cfg, cp, mut macro_env)
         for di in 0..ir.diagnostics.len() {
             let d = ir.diagnostics[di]
             std.sys.Stdio.eprintln(d.format())
@@ -285,14 +329,14 @@ pub fn compile_project(
         let js_name = "$mfile.js"
         let js_path = std.path.join(norm_out_dir, js_name)
         let emitted = if js_plan.resolved_specs.len() == 0 {
-            cljs_ts.js_codegen.emit_module_js(irs[i], available_ns, js_name, opts.emit_source_maps)
+            cljs_ts.js_codegen.emit_module_js(irs[i], available_ns, js_name, eff_source_maps)
         } else {
             cljs_ts.js_codegen.emit_module_js_with_local_map(
                 irs[i],
                 available_ns,
                 js_plan.resolved_specs,
                 js_name,
-                opts.emit_source_maps,
+                eff_source_maps,
             )
         }
         let wrote = try { write_if_changed(js_path, emitted.js)? } catch {
@@ -337,15 +381,18 @@ pub fn compile_project(
     let t5 = std.perf.now_ns()
 
     // Emit TypeScript declarations (.d.ts) + shared types + cljs-dts-modules.txt
-    let readonly_dts = opts.readonly_dts || (std.sys.Env.var("CLJS_TS_READONLY") ?? "") != ""
-    let dts_out = cljs_ts.ts_dts.emit_all_dts(
+    let readonly_dts = opts.readonly_dts || (proj_cfg.readonly_dts ?? false) || (std.sys.Env.var("CLJS_TS_READONLY") ?? "") != ""
+    let dts_out = cljs_ts.ts_dts.emit_all_dts_with_env(
         irs,
         entries,
         cljs_ts.ts_dts.DtsOptions {
             readonly: readonly_dts
-            shared_dts_name: opts.shared_dts_name.clone()
-            extra_opaque: opts.extra_opaque.clone()
+            shared_dts_name: eff_shared_dts
+            extra_opaque: merged_opaque
         },
+        proj_cfg.open_unions,
+        cp,
+        mut macro_env,
     )
     let current_dts: Set<str> = Set.new()
     let current_dts_list: Vec<str> = []
@@ -399,7 +446,7 @@ pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
         if args.len() == 0 {
-            println_out("usage: cljs_ts compile --project DIR [--build ID] [--entry NS]... [--cp FILE] --out DIR [--shared-dts FILE] [--opaque SCHEMA]... [--readonly-dts] [--source-map | --no-source-map] [--timings]")
+            println_out("usage: cljs_ts compile --project DIR [--build ID] [--entry NS]... [--config FILE] [--cp FILE] --out DIR [--shared-dts FILE] [--opaque SCHEMA]... [--readonly-dts] [--source-map | --no-source-map] [--timings]")
             return 0u8
         }
         let cmd = args[0]
@@ -407,12 +454,14 @@ pub fn main() -> u8 {
             let project_dir = "."
             let build_id = ""
             let explicit_entries: Vec<str> = []
+            let config_file = ""
             let cp_file = ""
             let out_dir = "./out"
             let emit_source_maps = false
+            let source_maps_override: Option<bool> = .None
             let print_timings = false
             let readonly_dts = false
-            let shared_dts_name = "cljs.shared.d.ts"
+            let shared_dts_name = ""
             let extra_opaque: Vec<str> = []
             let i: u64 = 1
             while i < args.len() {
@@ -426,6 +475,9 @@ pub fn main() -> u8 {
                 } else if a == "--entry" && i + 1 < args.len() {
                     explicit_entries.push(args[i + 1].clone())
                     i += 2
+                } else if a == "--config" && i + 1 < args.len() {
+                    config_file = args[i + 1].clone()
+                    i += 2
                 } else if a == "--cp" && i + 1 < args.len() {
                     cp_file = args[i + 1].clone()
                     i += 2
@@ -433,6 +485,10 @@ pub fn main() -> u8 {
                     out_dir = args[i + 1].clone()
                     i += 2
                 } else if a == "--shared-dts" && i + 1 < args.len() {
+                    if !cljs_ts.incremental.is_safe_shared_dts_filename(args[i + 1]) {
+                        std.sys.Stdio.eprintln("error: invalid --shared-dts filename '${args[i + 1]}': must be a plain .d.ts filename without path separators, '..', or control characters")
+                        return 1u8
+                    }
                     shared_dts_name = args[i + 1].clone()
                     i += 2
                 } else if a == "--opaque" && i + 1 < args.len() {
@@ -443,9 +499,11 @@ pub fn main() -> u8 {
                     i += 1
                 } else if a == "--source-map" {
                     emit_source_maps = true
+                    source_maps_override = .Some(true)
                     i += 1
                 } else if a == "--no-source-map" {
                     emit_source_maps = false
+                    source_maps_override = .Some(false)
                     i += 1
                 } else if a == "--timings" {
                     print_timings = true
@@ -462,7 +520,9 @@ pub fn main() -> u8 {
                 CompileOptions {
                     build_id
                     explicit_entries
+                    config_file
                     emit_source_maps
+                    source_maps_override
                     print_timings
                     readonly_dts
                     shared_dts_name
@@ -620,5 +680,148 @@ test "compile_project computes multi-hop CLJS -> ESM -> goog:CLJS -> local JS cl
         assert backend_js.contains("require(\"./__local_js_")
         assert !backend_js.contains("require(\"./nested.js\")")
         assert backend_js.contains("require(\"../src/demo/nested_cjs.js\")")
+    }
+}
+
+test "compile_project integrates cljs-ts.edn (:macro-paths, :malli, :schema-registrars, :open-unions, :opaque, :dts) and aborts with exit 1 on unshimmed host-JVM macros" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null } {
+        let proj = "/proj_cfg_e2e"
+        let out = "/proj_cfg_e2e/out"
+        std.sys.Fs.make_dir_all("$proj/src/acme")?
+        std.sys.Fs.write_atomic("$proj/deps.edn", "{:paths [\"src\"]}\n")?
+        std.sys.Fs.write_atomic(
+            "$proj/src/acme/host_macro.clj",
+            "(ns acme.host-macro)\n(defmacro host-tag [x] `(vector ~(System/nanoTime) ~x))\n",
+        )?
+        std.sys.Fs.write_atomic(
+            "$proj/src/acme/clauses.cljc",
+            """
+            (ns acme.clauses (:require [acme.reg :as ar]))
+            (defn define-clause [tag s]
+              (ar/def (keyword "acme.clause" (name tag)) [:tuple [:= tag] s]))
+            (define-clause :field :int)
+            (define-clause :count :string)
+            """,
+        )?
+        std.sys.Fs.write_atomic(
+            "$proj/src/acme/api.cljs",
+            """
+            (ns acme.api
+              (:require [acme.malli :as am]
+                        [acme.reg :as ar]
+                        [acme.clauses])
+              (:require-macros [acme.host-macro :as hm]))
+            (ar/def ::handle [:map [:secret :string]])
+            (am/defn ^:export run-query :- :acme.api/handle
+              [h :- :acme.api/handle c :- :acme.clauses/any-clause]
+              (hm/host-tag c))
+            """,
+        )?
+        std.sys.Fs.write_atomic(
+            "$proj/cljs-ts.edn",
+            """
+            {:malli {:defn-namespaces [acme.malli]
+                     :registry-namespaces [acme.reg]}
+             :schema-registrars [acme.clauses/define-clause]
+             :open-unions [{:target :acme.clauses/any-clause
+                            :member-ns "acme.clause"}]
+             :opaque [acme.api/handle]
+             :dts {:shared-dts "acme.shared.d.ts"}}
+            """,
+        )?
+
+        // 1. Unshimmed host-JVM macro must fail with exit code 1 and write nothing
+        let rc_fail = compile_project(
+            proj,
+            "",
+            out,
+            ["cljs", "cljs-release"],
+            CompileOptions { explicit_entries: ["acme.api"] },
+        )
+        assert rc_fail == 1u8
+        assert !(std.sys.Fs.exists("$out/acme.api.js") ?? false)
+
+        // 2. Adding a pure .cljc shim under :macro-paths resolves the host macro cleanly
+        std.sys.Fs.make_dir_all("$proj/shims/acme")?
+        std.sys.Fs.write_atomic(
+            "$proj/shims/acme/host_macro.cljc",
+            "(ns acme.host-macro)\n(defmacro host-tag [x] `[:shimmed ~x])\n",
+        )?
+        std.sys.Fs.write_atomic(
+            "$proj/cljs-ts.edn",
+            """
+            {:macro-paths ["shims"]
+             :malli {:defn-namespaces [acme.malli]
+                     :registry-namespaces [acme.reg]}
+             :schema-registrars [acme.clauses/define-clause]
+             :open-unions [{:target :acme.clauses/any-clause
+                            :member-ns "acme.clause"}]
+             :opaque [acme.api/handle]
+             :dts {:shared-dts "acme.shared.d.ts"}}
+            """,
+        )?
+
+        let rc_ok = compile_project(
+            proj,
+            "",
+            out,
+            ["cljs", "cljs-release"],
+            CompileOptions { explicit_entries: ["acme.api"] },
+        )
+        assert rc_ok == 0u8
+        let api_js = std.sys.Fs.read_text("$out/acme.api.js")?
+        assert api_js.contains("shimmed")
+        let shared_dts = std.sys.Fs.read_text("$out/acme.shared.d.ts")?
+        assert shared_dts.contains("declare const __cljs_Acme_Api_Handle: unique symbol;")
+        assert shared_dts.contains("export type Acme_Clauses_AnyClause = Acme_Clause_Count | Acme_Clause_Field;")
+        let api_dts = std.sys.Fs.read_text("$out/acme.api.d.ts")?
+        assert api_dts.contains("import type * as Shared from './acme.shared';")
+        assert api_dts.contains("export function run_query(h: Shared.Acme_Api_Handle, c: Shared.Acme_Clauses_AnyClause): Shared.Acme_Api_Handle;")
+    }
+}
+
+test "compile_project rejects --shared-dts path traversal or subdirectories before writing files" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null } {
+        let proj = "/proj_sd_trav"
+        let out = "/proj_sd_trav/out"
+        std.sys.Fs.make_dir_all("$proj/src/demo")?
+        std.sys.Fs.write_atomic("$proj/deps.edn", "{:paths [\"src\"]}\n")?
+        std.sys.Fs.write_atomic(
+            "$proj/src/demo/ok.cljs",
+            "(ns demo.ok)\n(defn ^:export greet [] \"hello\")\n",
+        )?
+
+        let rc = compile_project(
+            proj,
+            "",
+            out,
+            ["cljs", "cljs-release"],
+            CompileOptions {
+                explicit_entries: ["demo.ok"]
+                shared_dts_name: "../escape.d.ts"
+            },
+        )
+        assert rc == 1u8
+        assert !(std.sys.Fs.exists("$proj/escape.d.ts") ?? false)
+        assert !(std.sys.Fs.exists("$out/demo.ok.js") ?? false)
+
+        // Newline injection, non-.d.ts extension, and collision with an entry's .d.ts filename must also fail with exit 1
+        let rc_nl = compile_project(
+            proj, "", out, ["cljs", "cljs-release"],
+            CompileOptions { explicit_entries: ["demo.ok"], shared_dts_name: "custom.d.ts\ndts:keep.d.ts" },
+        )
+        assert rc_nl == 1u8
+
+        let rc_js = compile_project(
+            proj, "", out, ["cljs", "cljs-release"],
+            CompileOptions { explicit_entries: ["demo.ok"], shared_dts_name: "cljs_rt.js" },
+        )
+        assert rc_js == 1u8
+
+        let rc_coll = compile_project(
+            proj, "", out, ["cljs", "cljs-release"],
+            CompileOptions { explicit_entries: ["demo.ok"], shared_dts_name: "demo.ok.d.ts" },
+        )
+        assert rc_coll == 1u8
     }
 }

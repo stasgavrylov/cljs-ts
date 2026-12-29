@@ -59,6 +59,52 @@ priv fn is_cyclic_edge(graph: Map<str, Set<str>>, owner: str, target: str) -> bo
     owner == target || graph_reachable(graph, target, owner)
 }
 
+/// Prunes `:malli.core/default` fallback branches on `:multi` unions when they form an unguarded cycle
+/// back to an enclosing union and the `:multi` already has concrete dispatched branches.
+priv fn prune_cyclic_multi_defaults(
+    mut tp: cljs_ts.ts_type.TsPool,
+    keys: Vec<str>,
+    mut compiled: Map<str, cljs_ts.ts_schema.CompileResult>,
+    mut graph: Map<str, Set<str>>,
+) {
+    if tp.multi_default_tys.len() == 0 { return }
+    for i in 0..keys.len() {
+        let k = keys[i]
+        let .Some(cr) = compiled.lookup(k) else { continue }
+        let idx = cr.ty.to_u64()
+        if idx >= tp.nodes.len() { continue }
+        let .Union { members } = tp.nodes[idx] else { continue }
+        let ms = members.clone()
+        let kept: Vec<u32> = Vec.with_capacity<u32>(ms.len())
+        let pruned_any = false
+        for j in 0..ms.len() {
+            let m = ms[j]
+            let is_cyc_def = if tp.multi_default_tys.contains(m) && m.to_u64() < tp.nodes.len() {
+                match tp.nodes[m.to_u64()] {
+                    .Ref { schema_kw, .. } => is_cyclic_edge(graph, k, schema_kw)
+                    _ => false
+                }
+            } else {
+                false
+            }
+            if is_cyc_def {
+                pruned_any = true
+            } else {
+                kept.push(m)
+            }
+        }
+        if pruned_any && kept.len() > 0 {
+            let new_ty = tp.union(kept)
+            let updated_cr = cr
+            updated_cr.ty = new_ty
+            compiled.insert(k.clone(), move updated_cr)
+            let uset: Set<str> = Set.new()
+            collect_unguarded_refs(tp, new_ty, mut uset)
+            graph.insert(k.clone(), move uset)
+        }
+    }
+}
+
 /// Rewrites unguarded recursive self/mutual references to `unknown` (with diagnostic)
 /// so emitted TypeScript type aliases never trigger TS2456 circularity errors.
 priv fn make_recursion_safe(
@@ -351,6 +397,7 @@ pub fn build_alias_closure(
             unguarded_graph.insert(k.clone(), move uset)
         }
     }
+    prune_cyclic_multi_defaults(mut tp, val_keys, mut value_compiled, mut unguarded_graph)
 
     let safe_val_types: Map<str, u32> = Map.new()
     for i in 0..val_keys.len() {
@@ -376,6 +423,7 @@ pub fn build_alias_closure(
             in_graph.insert(k.clone(), move uset)
         }
     }
+    prune_cyclic_multi_defaults(mut tp, in_keys, mut input_compiled, mut in_graph)
 
     let safe_in_types: Map<str, u32> = Map.new()
     let input_dedup: Set<str> = Set.new()

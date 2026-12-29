@@ -3,7 +3,7 @@
  * TypeScript 7 declaration & optional consumer verification suite.
  *
  * Usage:
- *   node verify/check_dts.mjs <out-dir> [--project <dir>] [--consumer <path>]
+ *   node verify/check_dts.mjs <out-dir> [--project <dir>] [--config <file>] [--consumer <path>] [--module-prefix <prefix>] [--node-modules <dir>]
  *
  * Checks:
  *  1. Zero explicit `any` keywords across all generated `.d.ts` files (TS 7 AST).
@@ -20,26 +20,37 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import process from "node:process";
+import { fileURLToPath } from "node:url";
 import { importTs7Submodule, resolveTypeScript7 } from "./ts7_loader.mjs";
 
+const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const MAX_REPORTED_PER_CHECK = 25;
 
 function parseArgs(argv) {
   let outDir = null;
   let projectDir = null;
+  let configPath = null;
   let consumerPath = null;
+  let modulePrefix = null;
+  let nodeModulesDir = null;
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if ((arg === "--project" || arg === "--worktree") && i + 1 < argv.length) {
       projectDir = path.resolve(argv[++i]);
+    } else if (arg === "--config" && i + 1 < argv.length) {
+      configPath = path.resolve(argv[++i]);
     } else if (arg === "--consumer" && i + 1 < argv.length) {
       consumerPath = path.resolve(argv[++i]);
+    } else if (arg === "--module-prefix" && i + 1 < argv.length) {
+      modulePrefix = argv[++i];
+    } else if (arg === "--node-modules" && i + 1 < argv.length) {
+      nodeModulesDir = path.resolve(argv[++i]);
     } else if (!arg.startsWith("--") && outDir === null) {
       outDir = path.resolve(arg);
     } else {
@@ -49,22 +60,138 @@ function parseArgs(argv) {
 
   if (!outDir) {
     throw new Error(
-      "Usage: node verify/check_dts.mjs <out-dir> [--project <dir>] [--consumer <path>]",
+      "Usage: node verify/check_dts.mjs <out-dir> [--project <dir>] [--config <file>] [--consumer <path>] [--module-prefix <prefix>] [--node-modules <dir>]",
     );
   }
+  const resolvedProjectDir = projectDir ?? process.cwd();
   return {
     outDir,
-    projectDir: projectDir ?? process.cwd(),
-    explicitProjectDir: projectDir,
+    projectDir: resolvedProjectDir,
+    explicitNodeModulesDir: nodeModulesDir,
     consumerPath,
+    modulePrefix:
+      modulePrefix ?? detectModulePrefix(resolvedProjectDir, configPath),
   };
 }
 
-async function loadTypeScript7(explicitProjectDir, fallbackDirs) {
-  const explicitNmDir = explicitProjectDir
-    ? path.join(explicitProjectDir, "node_modules")
-    : null;
-  const info = resolveTypeScript7(explicitNmDir, fallbackDirs);
+function stripEdnComments(text) {
+  let out = "";
+  let inStr = false;
+  let esc = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (inStr) {
+      out += c;
+      if (esc) {
+        esc = false;
+      } else if (c === "\\") {
+        esc = true;
+      } else if (c === '"') {
+        inStr = false;
+      }
+      continue;
+    }
+    if (c === '"') {
+      inStr = true;
+      out += c;
+    } else if (c === ";") {
+      while (i < text.length && text[i] !== "\n") {
+        i++;
+      }
+      out += "\n";
+    } else {
+      out += c;
+    }
+  }
+  return out;
+}
+
+function extractModulePrefixFromEdn(rawText) {
+  const txt = stripEdnComments(rawText);
+  const strMatch = txt.match(/:module-prefix\s+"([^"]+)"/);
+  if (strMatch && strMatch[1]) {
+    return strMatch[1];
+  }
+  const kwMatch = txt.match(/:module-prefix\s+:?([A-Za-z0-9._/-]+)/);
+  if (kwMatch && kwMatch[1]) {
+    return kwMatch[1];
+  }
+  return null;
+}
+
+function detectModulePrefix(projectDir, explicitConfigPath) {
+  if (explicitConfigPath) {
+    if (!existsSync(explicitConfigPath)) {
+      throw new Error(`Cannot read --config file: ${explicitConfigPath}`);
+    }
+    const raw = readFileSync(explicitConfigPath, "utf8");
+    const found = extractModulePrefixFromEdn(raw);
+    if (found) {
+      return found;
+    }
+  }
+  const candidates = [
+    path.join(projectDir, "cljs-ts.edn"),
+    path.join(projectDir, "shadow-cljs.edn"),
+  ];
+  for (const p of candidates) {
+    if (!existsSync(p) || p === explicitConfigPath) {
+      continue;
+    }
+    try {
+      const found = extractModulePrefixFromEdn(readFileSync(p, "utf8"));
+      if (found) {
+        return found;
+      }
+    } catch {
+      // ignore unreadable implicit config
+    }
+  }
+  return "cljs";
+}
+
+function parseJsonc(text) {
+  let out = "";
+  let inStr = false;
+  let esc = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    const next = text[i + 1];
+    if (inStr) {
+      out += c;
+      if (esc) {
+        esc = false;
+      } else if (c === "\\") {
+        esc = true;
+      } else if (c === '"') {
+        inStr = false;
+      }
+      continue;
+    }
+    if (c === '"') {
+      inStr = true;
+      out += c;
+    } else if (c === "/" && next === "/") {
+      while (i < text.length && text[i] !== "\n") {
+        i++;
+      }
+      out += "\n";
+    } else if (c === "/" && next === "*") {
+      i += 2;
+      while (i < text.length && !(text[i] === "*" && text[i + 1] === "/")) {
+        i++;
+      }
+      i++;
+    } else {
+      out += c;
+    }
+  }
+  const withoutTrailingCommas = out.replace(/,\s*([}\]])/g, "$1");
+  return JSON.parse(withoutTrailingCommas);
+}
+
+async function loadTypeScript7(explicitNodeModulesDir, fallbackDirs) {
+  const info = resolveTypeScript7(explicitNodeModulesDir, fallbackDirs);
   const [syncMod, astMod, isMod, scanMod] = await Promise.all([
     importTs7Submodule(info.pkgDir, "dist/api/sync/api.js"),
     importTs7Submodule(info.pkgDir, "dist/ast/index.js"),
@@ -311,32 +438,57 @@ async function runStaticChecks(api, ts7, dtsFiles) {
   return allOk;
 }
 
-async function withTempTsconfig(projectDir, outDir, includeFiles, fn) {
+async function withTempTsconfig(projectDir, outDir, modulePrefix, includeFiles, fn) {
   const baseConfigPath = path.join(projectDir, "tsconfig.base.json");
   const tempDir = await mkdtemp(path.join(tmpdir(), "blood-cljs-dts-"));
   const configPath = path.join(tempDir, "tsconfig.json");
   try {
+    const mergedPaths = {};
+    if (existsSync(baseConfigPath)) {
+      try {
+        const baseCfg = parseJsonc(await readFile(baseConfigPath, "utf8"));
+        const baseUrlDir = path.resolve(
+          projectDir,
+          baseCfg?.compilerOptions?.baseUrl ?? ".",
+        );
+        const rawPaths = baseCfg?.compilerOptions?.paths ?? {};
+        for (const [pattern, targets] of Object.entries(rawPaths)) {
+          if (Array.isArray(targets)) {
+            mergedPaths[pattern] = targets.map((t) =>
+              path.isAbsolute(t) ? t : path.resolve(baseUrlDir, t),
+            );
+          }
+        }
+      } catch {
+        // leave mergedPaths empty if base tsconfig uses non-standard syntax; extends will report parse diagnostics
+      }
+    }
+    const cleanPrefix = modulePrefix.replace(/\/+$/, "");
+    mergedPaths[`${cleanPrefix}/*`] = [path.join(outDir, "*")];
+
+    const projectNodeModules = path.join(projectDir, "node_modules");
+    if (existsSync(projectNodeModules) && !mergedPaths["*"]) {
+      mergedPaths["*"] = [
+        path.join(projectNodeModules, "*"),
+        path.join(projectNodeModules, "@types/*"),
+      ];
+    }
+
     const tsconfig = {
       compilerOptions: {
         allowJs: false,
         incremental: false,
         noEmit: true,
-        paths: {
-          "cljs/*": [path.join(outDir, "*")],
-        },
+        paths: mergedPaths,
         exactOptionalPropertyTypes: true,
         skipLibCheck: false,
         strict: true,
       },
       include: includeFiles,
-      exclude: [path.join(projectDir, "node_modules")],
+      exclude: [projectNodeModules],
     };
     if (existsSync(baseConfigPath)) {
       tsconfig.extends = baseConfigPath;
-    }
-    const dayjsPath = path.join(projectDir, "node_modules/dayjs");
-    if (existsSync(dayjsPath)) {
-      tsconfig.compilerOptions.paths.dayjs = [dayjsPath];
     }
     await writeFile(configPath, JSON.stringify(tsconfig, null, 2));
     return await fn(configPath);
@@ -345,10 +497,11 @@ async function withTempTsconfig(projectDir, outDir, includeFiles, fn) {
   }
 }
 
-async function runTsc(tscBin, projectDir, outDir, includeFiles, label) {
+async function runTsc(tscBin, projectDir, outDir, modulePrefix, includeFiles, label) {
   return await withTempTsconfig(
     projectDir,
     outDir,
+    modulePrefix,
     includeFiles,
     async (configPath) => {
       const result = spawnSync(tscBin, ["-p", configPath], {
@@ -446,6 +599,7 @@ async function runConsumerCompilerApiCheck(
   ts7,
   worktree,
   outDir,
+  modulePrefix,
   consumerPath,
 ) {
   const consumerSource = await readFile(consumerPath, "utf8");
@@ -467,6 +621,7 @@ async function runConsumerCompilerApiCheck(
   return await withTempTsconfig(
     worktree,
     outDir,
+    modulePrefix,
     [path.join(outDir, "**/*.d.ts"), normalizedConsumer],
     async (configPath) => {
       let snapA = null;
@@ -564,12 +719,17 @@ async function runConsumerCompilerApiCheck(
 
 let exitCode = 0;
 try {
-  const { outDir, projectDir, explicitProjectDir, consumerPath } = parseArgs(
-    process.argv.slice(2),
-  );
-  const ts7 = await loadTypeScript7(explicitProjectDir, [
+  const {
+    outDir,
+    projectDir,
+    explicitNodeModulesDir,
+    consumerPath,
+    modulePrefix,
+  } = parseArgs(process.argv.slice(2));
+  const ts7 = await loadTypeScript7(explicitNodeModulesDir, [
     path.join(projectDir, "node_modules"),
     path.join(process.cwd(), "node_modules"),
+    path.resolve(SCRIPT_DIR, "../node_modules"),
   ]);
 
   const dtsFiles = await collectDtsFiles(outDir);
@@ -591,6 +751,7 @@ try {
         ts7,
         projectDir,
         outDir,
+        modulePrefix,
         consumerPath,
       );
     }
@@ -603,6 +764,7 @@ try {
     ts7.tscBin,
     projectDir,
     outDir,
+    modulePrefix,
     [path.join(outDir, "**/*.d.ts")],
     "tsc on <out-dir>/**/*.d.ts",
   );
@@ -612,6 +774,7 @@ try {
       ts7.tscBin,
       projectDir,
       outDir,
+      modulePrefix,
       [path.join(outDir, "**/*.d.ts"), consumerPath],
       `tsc on ${path.basename(consumerPath)}`,
     );

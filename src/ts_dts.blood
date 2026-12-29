@@ -610,11 +610,20 @@ priv fn compile_exported_def(
     let agg_brands: Set<str> = Set.new()
     let agg_diags: Vec<cljs_ts.ts_schema.SchemaDiag> = []
 
+    let dfq = "${ir.ns}/${d.name}"
     let imported_schema = if d.schema_form != cljs_ts.edn.NO_FORM {
-        cljs_ts.ts_schema.import_form(ir.pool, d.schema_form, ir.decl, ir.ns, ir.defined_vars, mut idx.pool)
+        let raw_s = match idx.def_schemas.lookup(dfq) {
+            .Some(pre_s) => pre_s
+            .None => cljs_ts.ts_schema.import_form(ir.pool, d.schema_form, ir.decl, ir.ns, ir.defined_vars, mut idx.pool)
+        }
+        cljs_ts.ts_schema.eval_schema_form(mut idx, raw_s, 0)
     } else { cljs_ts.edn.NO_FORM }
     let imported_overloads = if d.overloads_form != cljs_ts.edn.NO_FORM {
-        cljs_ts.ts_schema.import_form(ir.pool, d.overloads_form, ir.decl, ir.ns, ir.defined_vars, mut idx.pool)
+        let raw_o = match idx.def_schemas.lookup("${dfq}#overloads") {
+            .Some(pre_o) => pre_o
+            .None => cljs_ts.ts_schema.import_form(ir.pool, d.overloads_form, ir.decl, ir.ns, ir.defined_vars, mut idx.pool)
+        }
+        cljs_ts.ts_schema.eval_schema_form(mut idx, raw_o, 0)
     } else { cljs_ts.edn.NO_FORM }
     let preserves_kind = d.preserves_kind_form != cljs_ts.edn.NO_FORM
     let clj_to_js_ret = form_uses_plain_clj_to_js(ir.pool, d.init_form)
@@ -762,6 +771,40 @@ pub fn emit_all_dts(
     entries: Vec<str>,
     opts: DtsOptions,
 ) -> DtsBuildOutput {
+    let idx = cljs_ts.ts_schema.SchemaIndex.from_irs(irs)
+    for oi in 0..opts.extra_opaque.len() {
+        let _ = idx.opaque_schemas.insert(opts.extra_opaque[oi].clone())
+    }
+    emit_all_dts_from_index(move idx, irs, entries, opts)
+}
+
+/// Generates all `.d.ts` files with configured `:open-unions` and pure `.cljc` schema-builder evaluation.
+pub fn emit_all_dts_with_env(
+    irs: Vec<cljs_ts.ir.NsIr>,
+    entries: Vec<str>,
+    opts: DtsOptions,
+    open_unions: Vec<cljs_ts.project_config.OpenUnionRule>,
+    cp: cljs_ts.classpath.Classpath,
+    mut macro_env: cljs_ts.clj_eval.MacroEnv,
+) -> DtsBuildOutput needs { std.sys.Fs } {
+    if cp.files.len() == 0 && open_unions.is_empty() {
+        return emit_all_dts(irs, entries, opts)
+    }
+    let idx = cljs_ts.ts_schema.SchemaIndex.from_irs(irs)
+    for oi in 0..opts.extra_opaque.len() {
+        let _ = idx.opaque_schemas.insert(opts.extra_opaque[oi].clone())
+    }
+    idx.apply_open_unions(open_unions)
+    idx.expand_schema_builders(cp, mut macro_env)
+    emit_all_dts_from_index(move idx, irs, entries, opts)
+}
+
+priv fn emit_all_dts_from_index(
+    move idx: cljs_ts.ts_schema.SchemaIndex,
+    irs: Vec<cljs_ts.ir.NsIr>,
+    entries: Vec<str>,
+    opts: DtsOptions,
+) -> DtsBuildOutput {
     let readonly = opts.readonly
     let shared_file = if opts.shared_dts_name.is_empty() { "cljs.shared.d.ts" } else { opts.shared_dts_name.clone() }
     let shared_stem = if shared_file.ends_with(".d.ts") {
@@ -769,10 +812,6 @@ pub fn emit_all_dts(
         v.to_owned()
     } else {
         shared_file.clone()
-    }
-    let idx = cljs_ts.ts_schema.SchemaIndex.from_irs(irs)
-    for oi in 0..opts.extra_opaque.len() {
-        let _ = idx.opaque_schemas.insert(opts.extra_opaque[oi].clone())
     }
     let tp = cljs_ts.ts_type.TsPool.new()
     let fn_vars = build_fn_var_set(irs)

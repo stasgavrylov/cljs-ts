@@ -40,52 +40,36 @@ priv fn index_dir(
     }
 }
 
-/// Scores a `.cp` file's contents for CLJS compilation.
-/// Requires `src` (or `cljs/src`) and an existing `clojurescript` JAR; prefers `src`, `malli`, and `cljs/src`.
+/// Scores a `.cp` file's contents for ClojureScript compilation.
+/// Requires at least one non-resource local source directory and an existing `clojurescript` JAR;
+/// prefers fuller classpaths with more source roots and dependency JARs.
 priv fn score_cp_content(root_dir: str, content: str) -> Option<u64> needs { std.sys.Fs } {
     let norm_root = std.path.normalize(root_dir)
     let parts = content.trim().split(":")
-    let has_cljs_src = false
-    let has_src = false
+    let source_dirs: u64 = 0
+    let jar_count: u64 = 0
     let has_cljs_jar = false
-    let has_malli_jar = false
     for i in 0..parts.len() {
         let raw = parts[i].trim()
         if raw.is_empty() {
             continue
         }
-        if raw == "cljs/src" || raw.ends_with("/cljs/src") {
-            has_cljs_src = true
-        } else if raw == "src" || raw.ends_with("/src") {
-            has_src = true
-        } else if raw.ends_with(".jar") {
-            if !has_cljs_jar && raw.contains("clojurescript") {
-                let full = if raw.starts_with("/") { std.path.normalize(raw) } else { std.path.normalize(std.path.join(norm_root, raw)) }
-                if std.sys.Fs.exists(full) ?? false {
+        if raw.ends_with(".jar") {
+            let full = if raw.starts_with("/") { std.path.normalize(raw) } else { std.path.normalize(std.path.join(norm_root, raw)) }
+            if std.sys.Fs.exists(full) ?? false {
+                jar_count += 1
+                if !has_cljs_jar && raw.contains("clojurescript") {
                     has_cljs_jar = true
                 }
-            } else if !has_malli_jar && raw.contains("malli") {
-                let full = if raw.starts_with("/") { std.path.normalize(raw) } else { std.path.normalize(std.path.join(norm_root, raw)) }
-                if std.sys.Fs.exists(full) ?? false {
-                    has_malli_jar = true
-                }
             }
+        } else if raw != "resources" && !raw.ends_with("/resources") {
+            source_dirs += 1
         }
     }
-    if (!has_src && !has_cljs_src) || !has_cljs_jar {
+    if source_dirs == 0 || !has_cljs_jar {
         return .None
     }
-    let score: u64 = 1
-    if has_src {
-        score += 4
-    }
-    if has_malli_jar {
-        score += 2
-    }
-    if has_cljs_src {
-        score += 1
-    }
-    .Some(score)
+    .Some(source_dirs * 100 + jar_count)
 }
 
 /// Auto-discovers the best CLJS `.cp` file under `<project_dir>/.cpcache/`.
@@ -94,7 +78,7 @@ pub fn discover_cp_file(project_dir: str) -> str needs { std.sys.Fs } fails { Cp
     let entries = std.sys.Fs.list(cache_dir) catch {
         std.sys.IoError { .. } => {
             fail CpError {
-                message: "no .cpcache directory found in $project_dir; pass --cp FILE or run `(cd $project_dir && clojure -A:cljs -Spath) > /tmp/cljs.cp`",
+                message: "no .cpcache directory found in $project_dir; pass --cp FILE",
             }
         }
     }
@@ -133,7 +117,7 @@ pub fn discover_cp_file(project_dir: str) -> str needs { std.sys.Fs } fails { Cp
     }
     if !found {
         fail CpError {
-            message: "no CLJS classpath (.cp) with cljs/src and clojurescript.jar found in $cache_dir; pass --cp FILE or run `(cd $project_dir && clojure -A:cljs -Spath) > /tmp/cljs.cp`",
+            message: "no ClojureScript classpath (.cp) with source paths and clojurescript JAR found in $cache_dir; pass --cp FILE",
         }
     }
     best_path
@@ -1276,7 +1260,7 @@ pub fn Classpath.resolve_cljs(cp: Classpath, ns: str) -> Option<str> {
 }
 
 /// Resolves a macro namespace (`.clj`, then `.cljc`, with `clojure.* -> cljs.*` fallback) to its relative classpath path.
-priv fn Classpath.resolve_macros(cp: Classpath, ns: str) -> Option<str> {
+pub fn Classpath.resolve_macros(cp: Classpath, ns: str) -> Option<str> {
     let stem = cljs_ts.munge.ns_to_path_stem(ns)
     let p_clj = "$stem.clj"
     if cp.files.contains(p_clj) {
@@ -1393,15 +1377,15 @@ test "discover_cp_file selects best valid cljs classpath and rejects incomplete 
 
             std.sys.Fs.make_dir_all(cache)?
             let cljs_jar = std.path.join(root, "clojurescript-1.12.jar")
-            let malli_jar = std.path.join(root, "malli-0.20.jar")
+            let extra_jar = std.path.join(root, "extra-lib-0.20.jar")
             std.sys.Fs.write_atomic(cljs_jar, "")?
-            std.sys.Fs.write_atomic(malli_jar, "")?
+            std.sys.Fs.write_atomic(extra_jar, "")?
 
-            // Dev-only cp (no clojurescript jar), no-source cp, and stale deleted-jar cp are ignored
-            std.sys.Fs.write_atomic(std.path.join(cache, "100.cp"), "resources:$cljs_jar:$malli_jar")?
-            std.sys.Fs.write_atomic(std.path.join(cache, "200.cp"), "dev/src:cljs/src:src:$malli_jar")?
+            // Resource-only cp, no-clojurescript-jar cp, and stale deleted-jar cp are ignored
+            std.sys.Fs.write_atomic(std.path.join(cache, "100.cp"), "resources:$cljs_jar:$extra_jar")?
+            std.sys.Fs.write_atomic(std.path.join(cache, "200.cp"), "dev/src:frontend/cljs:app/main:$extra_jar")?
             let missing_jar = std.path.join(root, "clojurescript-deleted.jar")
-            std.sys.Fs.write_atomic(std.path.join(cache, "250.cp"), "cljs/src:src:$missing_jar:$malli_jar")?
+            std.sys.Fs.write_atomic(std.path.join(cache, "250.cp"), "frontend/cljs:app/main:$missing_jar:$extra_jar")?
             let none_valid = try {
                 let _ = discover_cp_file(root)?
                 true
@@ -1410,18 +1394,18 @@ test "discover_cp_file selects best valid cljs classpath and rejects incomplete 
             }
             assert !none_valid
 
-            // Minimal valid cp (cljs/src + existing clojurescript jar, missing src & malli)
-            std.sys.Fs.write_atomic(std.path.join(cache, "300.cp"), "cljs/src:$cljs_jar")?
+            // Minimal valid cp with arbitrary non-"src" source directory name (e.g. frontend/cljs)
+            std.sys.Fs.write_atomic(std.path.join(cache, "300.cp"), "frontend/cljs:$cljs_jar")?
             let p1 = discover_cp_file(root)?
             assert p1 == std.path.join(cache, "300.cp")
 
-            // Standard cp (src + clojurescript + malli, no cljs/src) beats cljs/src-only cp
-            std.sys.Fs.write_atomic(std.path.join(cache, "350.cp"), "src:$cljs_jar:$malli_jar")?
+            // Richer jar set beats minimal cp
+            std.sys.Fs.write_atomic(std.path.join(cache, "350.cp"), "app/main:$cljs_jar:$extra_jar")?
             let p2 = discover_cp_file(root)?
             assert p2 == std.path.join(cache, "350.cp")
 
-            // Complete cp (src + cljs/src + clojurescript + malli) beats standard cp
-            std.sys.Fs.write_atomic(std.path.join(cache, "400.cp"), "cljs/src:src:$cljs_jar:$malli_jar")?
+            // Multi-source-root + full jar set beats single-source-root cp
+            std.sys.Fs.write_atomic(std.path.join(cache, "400.cp"), "frontend/cljs:app/main:$cljs_jar:$extra_jar")?
             let p3 = discover_cp_file(root)?
             assert p3 == std.path.join(cache, "400.cp")
         }?

@@ -41,10 +41,14 @@ pub enum TsKind {
 
 pub struct TsPool {
     nodes: Vec<TsKind>
+    multi_default_tys: Set<u32>
 }
 
 pub fn TsPool.new() -> TsPool {
-    TsPool { nodes: Vec.with_capacity<TsKind>(1024) }
+    TsPool {
+        nodes: Vec.with_capacity<TsKind>(1024)
+        multi_default_tys: Set.new()
+    }
 }
 
 pub fn TsPool.add(mut p: TsPool, move k: TsKind) -> u32 {

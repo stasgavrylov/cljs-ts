@@ -69,21 +69,19 @@ pub struct SchemaIndex {
     schemas: Map<str, u32>
     /// Top-level `def` initializers (`"ns/name"` -> FormId in `pool`) for `.cljs`-local schemas & constants.
     var_defs: Map<str, u32>
-    /// Registered `:mbql.clause/*` tags synthesized into `:metabase.lib.schema.mbql-clause/clause` when present.
-    mbql_clauses: Vec<str>
+    /// Pre-imported exported `DefIr` `:schema` and `:ts/overloads` metadata forms (`"ns/name"` -> FormId in `pool`).
+    def_schemas: Map<str, u32>
     /// Schemas whose JS boundary representation is an opaque branded CLJS handle.
     opaque_schemas: Set<str>
 }
 
 pub fn SchemaIndex.new() -> SchemaIndex {
-    let opaque: Set<str> = Set.new()
-    let _ = opaque.insert("metabase.lib.schema/query")
     SchemaIndex {
         pool: cljs_ts.edn.FormPool.new()
         schemas: Map.new()
         var_defs: Map.new()
-        mbql_clauses: []
-        opaque_schemas: move opaque
+        def_schemas: Map.new()
+        opaque_schemas: Set.new()
     }
 }
 
@@ -176,18 +174,26 @@ pub fn import_form(
 /// Builds the global `SchemaIndex` from all analyzed `NsIr` units.
 pub fn SchemaIndex.from_irs(irs: Vec<cljs_ts.ir.NsIr>) -> SchemaIndex {
     let idx = SchemaIndex.new()
-    let clause_set: Set<str> = Set.new()
     for i in 0..irs.len() {
         let ir = irs[i]
-        // Import all top-level defs for `.cljs`-local schema resolution
+        // Import all top-level defs for `.cljs`-local schema resolution & exported `:schema` metadata
         for j in 0..ir.defs.len() {
             let d = ir.defs[j]
+            let dfq = "${ir.ns}/${d.name}"
             if d.init_form != cljs_ts.edn.NO_FORM {
                 let fid = import_form(ir.pool, d.init_form, ir.decl, ir.ns, ir.defined_vars, mut idx.pool)
-                idx.var_defs.insert("${ir.ns}/${d.name}", fid)
+                idx.var_defs.insert(dfq.clone(), fid)
+            }
+            if d.is_export && d.schema_form != cljs_ts.edn.NO_FORM {
+                let sfid = import_form(ir.pool, d.schema_form, ir.decl, ir.ns, ir.defined_vars, mut idx.pool)
+                idx.def_schemas.insert(dfq.clone(), sfid)
+            }
+            if d.is_export && d.overloads_form != cljs_ts.edn.NO_FORM {
+                let ofid = import_form(ir.pool, d.overloads_form, ir.decl, ir.ns, ir.defined_vars, mut idx.pool)
+                idx.def_schemas.insert("${dfq}#overloads", ofid)
             }
         }
-        // Import all registered Malli & clause-DSL schemas
+        // Import all registered Malli & `:schema-registrars` schemas
         for j in 0..ir.schema_defs.len() {
             let sd = ir.schema_defs[j]
             let key = if sd.key_ns.is_empty() { sd.key_name.clone() } else { "${sd.key_ns}/${sd.key_name}" }
@@ -199,32 +205,321 @@ pub fn SchemaIndex.from_irs(irs: Vec<cljs_ts.ir.NsIr>) -> SchemaIndex {
                     let _ = idx.opaque_schemas.insert(key)
                 }
             }
-            if sd.key_ns == "mbql.clause" && !clause_set.contains(sd.key_name) {
-                let _ = clause_set.insert(sd.key_name.clone())
-                idx.mbql_clauses.push(sd.key_name.clone())
+        }
+    }
+    idx
+}
+
+/// Synthesizes configured `:open-unions` rules from registered schemas in `member_ns`.
+pub fn SchemaIndex.apply_open_unions(
+    mut idx: SchemaIndex,
+    open_unions: Vec<cljs_ts.project_config.OpenUnionRule>,
+) {
+    let span = cljs_ts.span.Span.empty()
+    for ri in 0..open_unions.len() {
+        let rule = open_unions[ri]
+        let prefix = "${rule.member_ns}/"
+        let members: Vec<str> = []
+        let keys = idx.schemas.keys_view()
+        for ki in 0..keys.len() {
+            let k = keys[ki]
+            if k.starts_with(prefix) && k.len() > prefix.len() {
+                let mv: view str = k[prefix.len()..k.len()]
+                members.push(mv.to_owned())
+            }
+        }
+        members.sort()
+        if members.len() == 0 {
+            continue
+        }
+        let items: Vec<u32> = Vec.with_capacity<u32>(members.len() + 2)
+        items.push(idx.pool.kw("", "multi", span))
+        let disp_k = idx.pool.kw("", "dispatch", span)
+        let disp_v = if rule.dispatch_key.is_empty() {
+            idx.pool.sym("", "first", span)
+        } else {
+            let sl_opt: Option<u64> = try { .Some(rule.dispatch_key.find("/")?) } catch { NotFound { .. } => .None }
+            if sl_opt is .Some(sl) {
+                let dns: view str = rule.dispatch_key[0..sl]
+                let dnm: view str = rule.dispatch_key[(sl + 1)..rule.dispatch_key.len()]
+                idx.pool.kw(dns.to_owned(), dnm.to_owned(), span)
+            } else {
+                idx.pool.kw("", rule.dispatch_key, span)
+            }
+        }
+        items.push(idx.pool.map([disp_k, disp_v], span))
+        for mi in 0..members.len() {
+            let tag = members[mi]
+            let tag_kw = idx.pool.kw("", tag, span)
+            let ref_kw = idx.pool.kw("", "ref", span)
+            let member_kw = idx.pool.kw(rule.member_ns, tag, span)
+            let ref_v = idx.pool.vec([ref_kw, member_kw], span)
+            items.push(idx.pool.vec([tag_kw, ref_v], span))
+        }
+        let union_form = idx.pool.vec(move items, span)
+        idx.schemas.insert(rule.target.clone(), union_form)
+    }
+}
+
+priv fn is_schema_prop_key(pool: cljs_ts.edn.FormPool, k_id: u32) -> bool {
+    let .Some((ns, nm)) = form_kw_parts(pool, k_id) else { return false }
+    if ns == "ts" {
+        return nm == "object-of" || nm == "array-of" || nm == "ref" || nm == "promise-of" || nm == "predicate-of" || nm == "overloads"
+    }
+    if ns == "js" {
+        return nm == "object" || nm == "array" || nm == "promise" || nm == "value"
+    }
+    ns.is_empty() && nm == "registry"
+}
+
+priv fn form_may_need_builder_eval(idx: SchemaIndex, raw_id: u32, depth: u32) -> bool {
+    if raw_id == cljs_ts.edn.NO_FORM || depth > 24u32 { return false }
+    let nidx = raw_id.to_u64()
+    if nidx >= idx.pool.nodes.len() { return false }
+    match idx.pool.nodes[nidx].kind {
+        .Symbol { ns, name } => {
+            if ns.is_empty() {
+                idx.var_defs.contains(name)
+            } else {
+                idx.var_defs.contains("$ns/$name")
+            }
+        }
+        .List { items } => {
+            if items.len() == 0 { return false }
+            let h0 = items[0].to_u64()
+            if h0 < idx.pool.nodes.len() {
+                if idx.pool.nodes[h0].kind is .Symbol { name, .. } {
+                    if name == "syntax-quote" || name == "fn" || name == "fn*" {
+                        return false
+                    }
+                }
+            }
+            true
+        }
+        .Vector { items } => {
+            if items.len() == 0 { return false }
+            let is_fn_schema = idx.pool.is_kw(items[0], "", "fn")
+            for i in 0..items.len() {
+                if is_fn_schema && i + 1 == items.len() && i >= 1 {
+                    continue
+                }
+                if form_may_need_builder_eval(idx, items[i], depth + 1) {
+                    return true
+                }
+            }
+            false
+        }
+        .Map { entries } => {
+            let i: u64 = 0
+            while i + 1 < entries.len() {
+                let k = entries[i]
+                let v = entries[i + 1]
+                if is_schema_prop_key(idx.pool, k) {
+                    if idx.pool.is_kw(k, "", "registry") && form_is_map(idx.pool, v) {
+                        if idx.pool.nodes[v.to_u64()].kind is .Map { entries: r_entries } {
+                            let j: u64 = 0
+                            while j + 1 < r_entries.len() {
+                                if form_may_need_builder_eval(idx, r_entries[j + 1], depth + 1) {
+                                    return true
+                                }
+                                j += 2
+                            }
+                        }
+                    } else if form_may_need_builder_eval(idx, v, depth + 1) {
+                        return true
+                    }
+                }
+                i += 2
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn collect_referenced_schemas_into(
+    pool: cljs_ts.edn.FormPool,
+    schemas: Map<str, u32>,
+    id: u32,
+    mut out: Map<str, u32>,
+) {
+    let nidx = id.to_u64()
+    if id == cljs_ts.edn.NO_FORM || nidx >= pool.nodes.len() { return }
+    match pool.nodes[nidx].kind {
+        .Keyword { ns, name, .. } => {
+            if !ns.is_empty() {
+                let fq = "$ns/$name"
+                if !out.contains(fq) {
+                    if schemas.lookup(fq) is .Some(sf) {
+                        out.insert(fq, sf)
+                    }
+                }
+            }
+        }
+        .List { items } | .Vector { items } | .Set { items } => {
+            for i in 0..items.len() {
+                collect_referenced_schemas_into(pool, schemas, items[i], mut out)
+            }
+        }
+        .Map { entries } => {
+            for i in 0..entries.len() {
+                collect_referenced_schemas_into(pool, schemas, entries[i], mut out)
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn expand_form_builders(
+    mut idx: SchemaIndex,
+    cp: cljs_ts.classpath.Classpath,
+    mut macro_env: cljs_ts.clj_eval.MacroEnv,
+    raw_id: u32,
+    depth: u32,
+) -> u32 needs { std.sys.Fs } {
+    if raw_id == cljs_ts.edn.NO_FORM || depth > 16u32 || !form_may_need_builder_eval(idx, raw_id, 0) {
+        return raw_id
+    }
+    let cur = eval_schema_form(mut idx, raw_id, 0)
+    let nidx = cur.to_u64()
+    if nidx >= idx.pool.nodes.len() { return cur }
+    let span = idx.pool.nodes[nidx].span
+    match idx.pool.nodes[nidx].kind {
+        .List { items } => {
+            let xs = items.clone()
+            if xs.len() == 0 { return cur }
+            let (hns, hname) = match idx.pool.nodes[xs[0].to_u64()].kind {
+                .Symbol { ns, name } => (ns.clone(), name.clone())
+                _ => ("", "")
+            }
+            if hname == "quote" || hname == "syntax-quote" || hname == "fn" || hname == "fn*" {
+                return cur
+            }
+            let exp_args: Vec<u32> = Vec.with_capacity(xs.len() - 1)
+            let changed_arg = false
+            for i in 1..xs.len() {
+                let ea = expand_form_builders(mut idx, cp, mut macro_env, xs[i], depth + 1)
+                if ea != xs[i] { changed_arg = true }
+                exp_args.push(ea)
+            }
+            let rebuilt = if changed_arg {
+                let all: Vec<u32> = Vec.with_capacity(xs.len())
+                all.push(xs[0])
+                for i in 0..exp_args.len() { all.push(exp_args[i]) }
+                idx.pool.list(move all, span)
+            } else {
+                cur
+            }
+            let after_builtin = eval_schema_form(mut idx, rebuilt, 0)
+            if after_builtin != rebuilt {
+                return expand_form_builders(mut idx, cp, mut macro_env, after_builtin, depth + 1)
+            }
+            if !hns.is_empty() && hns != "cljs.core" && hns != "clojure.core" {
+                let matched_schemas: Map<str, u32> = Map.new()
+                for i in 0..exp_args.len() {
+                    collect_referenced_schemas_into(idx.pool, idx.schemas, exp_args[i], mut matched_schemas)
+                }
+                if macro_env.eval_schema_fn_call(cp, hns, hname, mut idx.pool, matched_schemas, exp_args, span) is .Some(res_id) {
+                    return expand_form_builders(mut idx, cp, mut macro_env, res_id, depth + 1)
+                }
+            }
+            rebuilt
+        }
+        .Vector { items } => {
+            let xs = items.clone()
+            if xs.len() == 0 { return cur }
+            let is_fn_schema = (form_kw_fq(idx.pool, xs[0]) ?? "") == "fn"
+            let out: Vec<u32> = Vec.with_capacity(xs.len())
+            let changed = false
+            for i in 0..xs.len() {
+                if is_fn_schema && i + 1 == xs.len() && i >= 1 {
+                    // Leave runtime validation predicate untouched
+                    out.push(xs[i])
+                    continue
+                }
+                let ev = expand_form_builders(mut idx, cp, mut macro_env, xs[i], depth + 1)
+                if ev != xs[i] { changed = true }
+                out.push(ev)
+            }
+            if changed { idx.pool.vec(move out, span) } else { cur }
+        }
+        .Map { entries } => {
+            let xs = entries.clone()
+            let out: Vec<u32> = Vec.with_capacity(xs.len())
+            let changed = false
+            let i: u64 = 0
+            while i + 1 < xs.len() {
+                let k = xs[i]
+                let v = xs[i + 1]
+                out.push(k)
+                if is_schema_prop_key(idx.pool, k) {
+                    let is_reg = idx.pool.is_kw(k, "", "registry") && form_is_map(idx.pool, v)
+                    let ev = if is_reg {
+                        let r_entries = form_map_entries(idx.pool, v)
+                        let r_out: Vec<u32> = Vec.with_capacity(r_entries.len())
+                        let r_changed = false
+                        let j: u64 = 0
+                        while j + 1 < r_entries.len() {
+                            r_out.push(r_entries[j])
+                            let rv = expand_form_builders(mut idx, cp, mut macro_env, r_entries[j + 1], depth + 1)
+                            if rv != r_entries[j + 1] { r_changed = true }
+                            r_out.push(rv)
+                            j += 2
+                        }
+                        if r_changed { idx.pool.map(move r_out, idx.pool.span_of(v)) } else { v }
+                    } else {
+                        expand_form_builders(mut idx, cp, mut macro_env, v, depth + 1)
+                    }
+                    if ev != v { changed = true }
+                    out.push(ev)
+                } else {
+                    out.push(v)
+                }
+                i += 2
+            }
+            if changed { idx.pool.map(move out, span) } else { cur }
+        }
+        _ => cur
+    }
+}
+
+/// Evaluates pure `.cljc`/`.cljs` schema-builder functions across all registered and exported schemas.
+pub fn SchemaIndex.expand_schema_builders(
+    mut idx: SchemaIndex,
+    cp: cljs_ts.classpath.Classpath,
+    mut macro_env: cljs_ts.clj_eval.MacroEnv,
+) needs { std.sys.Fs } {
+    let skeys: Vec<str> = []
+    let skv = idx.schemas.keys_view()
+    for i in 0..skv.len() { skeys.push(skv[i].clone()) }
+    for pass in 0..2 {
+        let any_changed = false
+        for i in 0..skeys.len() {
+            let k = skeys[i]
+            if idx.schemas.lookup(k) is .Some(fid) {
+                let ef = expand_form_builders(mut idx, cp, mut macro_env, fid, 0)
+                if ef != fid {
+                    idx.schemas.insert(k.clone(), ef)
+                    any_changed = true
+                }
+            }
+        }
+        if !any_changed || pass == 1 {
+            break
+        }
+    }
+    let dkeys: Vec<str> = []
+    let dkv = idx.def_schemas.keys_view()
+    for i in 0..dkv.len() { dkeys.push(dkv[i].clone()) }
+    for i in 0..dkeys.len() {
+        let k = dkeys[i]
+        if idx.def_schemas.lookup(k) is .Some(fid) {
+            let ef = expand_form_builders(mut idx, cp, mut macro_env, fid, 0)
+            if ef != fid {
+                idx.def_schemas.insert(k.clone(), ef)
             }
         }
     }
-    idx.mbql_clauses.sort()
-    if idx.mbql_clauses.len() > 0 {
-        let span = cljs_ts.span.Span.empty()
-        let items: Vec<u32> = Vec.with_capacity<u32>(idx.mbql_clauses.len() + 2)
-        items.push(idx.pool.kw("", "multi", span))
-        let disp_k = idx.pool.kw("", "dispatch", span)
-        let disp_v = idx.pool.sym("metabase.lib.schema.common", "mbql-clause-tag", span)
-        items.push(idx.pool.map([disp_k, disp_v], span))
-        for k in 0..idx.mbql_clauses.len() {
-            let tag = idx.mbql_clauses[k]
-            let tag_kw = idx.pool.kw("", tag.clone(), span)
-            let ref_kw = idx.pool.kw("", "ref", span)
-            let cls_kw = idx.pool.kw("mbql.clause", tag, span)
-            let ref_v = idx.pool.vec([ref_kw, cls_kw], span)
-            items.push(idx.pool.vec([tag_kw, ref_v], span))
-        }
-        let clause_form = idx.pool.vec(move items, span)
-        idx.schemas.insert("metabase.lib.schema.mbql-clause/clause", clause_form)
-    }
-    idx
 }
 
 /// Registers an EDN schema string directly into a `SchemaIndex` (used by unit tests).
@@ -400,92 +695,6 @@ pub fn eval_schema_form(mut idx: SchemaIndex, form_id: u32, depth: u32) -> u32 {
             }
             if hshort == "schema" && litems.len() >= 2 {
                 return eval_schema_form(mut idx, litems[1], depth + 1)
-            }
-            if hshort == "catn-clause-schema" && litems.len() >= 2 {
-                let tag_f = eval_schema_form(mut idx, litems[1], depth + 1)
-                let catn_items: Vec<u32> = [idx.pool.kw("", "catn", span)]
-                let eq_kw = idx.pool.kw("", "=", span)
-                let tag_eq = idx.pool.vec([eq_kw, tag_f], span)
-                let tag_k = idx.pool.kw("", "tag", span)
-                catn_items.push(idx.pool.vec([tag_k, tag_eq], span))
-                let ref_kw = idx.pool.kw("", "ref", span)
-                let opts_kw = idx.pool.kw("metabase.lib.schema.common", "options", span)
-                let ref_opts = idx.pool.vec([ref_kw, opts_kw], span)
-                let sch_kw = idx.pool.kw("", "schema", span)
-                let sch_opts = idx.pool.vec([sch_kw, ref_opts], span)
-                let opt_k = idx.pool.kw("", "options", span)
-                catn_items.push(idx.pool.vec([opt_k, sch_opts], span))
-                for k in 2..litems.len() { catn_items.push(litems[k]) }
-                let catn_v = idx.pool.vec(move catn_items, span)
-                let outer_sch = idx.pool.kw("", "schema", span)
-                return idx.pool.vec([outer_sch, catn_v], span)
-            }
-            if hshort == "tuple-clause-schema" && litems.len() >= 2 {
-                let tag_f = eval_schema_form(mut idx, litems[1], depth + 1)
-                let tup_items: Vec<u32> = [idx.pool.kw("", "tuple", span)]
-                let eq_kw = idx.pool.kw("", "=", span)
-                tup_items.push(idx.pool.vec([eq_kw, tag_f], span))
-                let ref_kw = idx.pool.kw("", "ref", span)
-                let opts_kw = idx.pool.kw("metabase.lib.schema.common", "options", span)
-                tup_items.push(idx.pool.vec([ref_kw, opts_kw], span))
-                for k in 2..litems.len() { tup_items.push(litems[k]) }
-                return idx.pool.vec(move tup_items, span)
-            }
-            if hshort == "never" {
-                let kw_any = idx.pool.kw("", "any", span)
-                let k_ts = idx.pool.kw("", "typescript", span)
-                let v_ts = idx.pool.add(cljs_ts.edn.FormKind.Str { val: "never" }, span)
-                let pm = idx.pool.map([k_ts, v_ts], span)
-                return idx.pool.vec([kw_any, pm], span)
-            }
-            if hshort == "expression-schema" {
-                let k_or = idx.pool.kw("", "or", span)
-                let k_ref1 = idx.pool.kw("", "ref", span)
-                let k_cls = idx.pool.kw("metabase.lib.schema.mbql-clause", "clause", span)
-                let r1 = idx.pool.vec([k_ref1, k_cls], span)
-                let k_ref2 = idx.pool.kw("", "ref", span)
-                let k_lit = idx.pool.kw("metabase.lib.schema.literal", "literal", span)
-                let r2 = idx.pool.vec([k_ref2, k_lit], span)
-                return idx.pool.vec([k_or, r1, r2], span)
-            }
-            if hshort == "js-filter-parts" && litems.len() >= 2 {
-                let inner = eval_schema_form(mut idx, litems[1], depth + 1)
-                let resolved = if form_kw_fq(idx.pool, inner) is .Some(kfq) {
-                    if idx.schemas.lookup(kfq) is .Some(s) { eval_schema_form(mut idx, s, depth + 1) } else { inner }
-                } else { inner }
-                let closed = make_map_closed(mut idx.pool, resolved, span)
-                let k_any = idx.pool.kw("", "any", span)
-                let k_obj = idx.pool.kw("ts", "object-of", span)
-                let k_kt = idx.pool.kw("ts", "key-transform", span)
-                let v_kt = idx.pool.kw("", "camelCase", span)
-                let pm = idx.pool.map([k_obj, closed, k_kt, v_kt], span)
-                return idx.pool.vec([k_any, pm], span)
-            }
-            if hshort == "source-node-schema" && litems.len() >= 2 {
-                let src_kw = eval_schema_form(mut idx, litems[1], depth + 1)
-                let k_map = idx.pool.kw("", "map", span)
-                let k_closed = idx.pool.kw("", "closed", span)
-                let v_true = idx.pool.add(cljs_ts.edn.FormKind.Bool { val: true }, span)
-                let pm = idx.pool.map([k_closed, v_true], span)
-                let k_type = idx.pool.kw("", "type", span)
-                let k_eq = idx.pool.kw("", "=", span)
-                let t_eq = idx.pool.vec([k_eq, src_kw], span)
-                let e1 = idx.pool.vec([k_type, t_eq], span)
-                let k_id = idx.pool.kw("", "id", span)
-                let k_int = idx.pool.kw("", "int", span)
-                let e2 = idx.pool.vec([k_id, k_int], span)
-                return idx.pool.vec([k_map, pm, e1, e2], span)
-            }
-            if hshort == "settings-map" && litems.len() >= 2 {
-                let out: Vec<u32> = [idx.pool.kw("", "map", span)]
-                for k in 2..litems.len() { out.push(litems[k]) }
-                return idx.pool.vec(move out, span)
-            }
-            if hshort == "disallowed-keys" {
-                return idx.pool.kw("", "any", span)
-            }
-            if hshort == "instance-of-class" {
-                return idx.pool.kw("", "any", span)
             }
             if hshort == "->" && litems.len() >= 2 {
                 let acc = litems[1]
@@ -989,6 +1198,9 @@ pub fn compile_schema(
         .Symbol { ns, name } => {
             let sname = name.clone()
             let sns = ns.clone()
+            if (sns.is_empty() || sns == "cljs.core" || sns == "clojure.core") && is_builtin_pred_sym(sname) {
+                return compile_primitive_name(mut tp, sname, opts.js_boundary)
+            }
             let fq = if sns.is_empty() { sname.clone() } else { "$sns/$sname" }
             if idx.var_defs.lookup(fq) is .Some(df) {
                 return compile_schema(mut idx, mut tp, df, next_opts)
@@ -1325,6 +1537,15 @@ priv fn compile_vector_schema(
         return r
     }
     if head_fq == "fn" {
+        if prop_get_kw(idx.pool, props, "", "json-schema") is .Some(js_id) {
+            if form_is_map(idx.pool, js_id) {
+                if prop_get_kw(idx.pool, js_id, "", "not") is .Some(not_id) {
+                    if form_is_map(idx.pool, not_id) && form_map_entries(idx.pool, not_id).len() == 0 {
+                        return CompileResult.simple(tp.never())
+                    }
+                }
+            }
+        }
         if prop_get_kw(idx.pool, props, "ts", "predicate-of") is .Some(pv) {
             let (_, target_s) = parse_predicate_of(idx.pool, pv)
             if target_s != cljs_ts.edn.NO_FORM {
@@ -1970,6 +2191,9 @@ priv fn compile_multi_schema(
 
         let br = compile_schema(mut idx, mut tp, bschema, opts)
         merge_meta(mut out, br)
+        if is_default && children.len() > 1 {
+            let _ = tp.multi_default_tys.insert(br.ty)
+        }
 
         let lit_opt: Option<u32> = if is_default { .None } else { compile_literal(idx.pool, mut tp, dval) }
         if !is_default && lit_opt.is_none() { all_literal = false }

@@ -11,6 +11,7 @@ priv struct AnalyzeCtx {
     npm_alias_map: Map<str, (str, str)>
     diagnostics: Vec<cljs_ts.span.Diagnostic>
     gen_id: u64
+    already_pre_expanded: bool = false
 }
 
 priv fn AnalyzeCtx.fresh_local(mut a: AnalyzeCtx, prefix: str) -> str {
@@ -637,6 +638,29 @@ priv fn extract_arglists_from_meta(pool: cljs_ts.edn.FormPool, meta_id: u32) -> 
     out
 }
 
+priv fn normalize_special_head(raw_head_sym: str, locals: Map<str, str>) -> str {
+    if raw_head_sym.starts_with("cljs.core/") || raw_head_sym.starts_with("clojure.core/") {
+        let sl = raw_head_sym.find("/") catch { NotFound { .. } => 0u64 }
+        let sv: view str = raw_head_sym[(sl + 1)..raw_head_sym.len()]
+        let short = sv.to_owned()
+        match short {
+            "ns" | "defmacro" | "exists?" | "quote" | "var" | "do" | "if" |
+            "let*" | "let" | "loop*" | "loop" | "recur" | "fn*" | "fn" | "letfn" | "letfn*" |
+            "def" | "set!" | "throw" | "try" | "case" | "new" | "." |
+            "defmulti" | "defmethod" | "defprotocol" | "deftype" | "defrecord" | "reify" |
+            "extend-type" | "extend-protocol" | "binding" | "with-redefs" => return short
+            _ => return raw_head_sym.clone()
+        }
+    }
+    if !raw_head_sym.contains("/") && locals.contains(raw_head_sym) {
+        match raw_head_sym {
+            "let" | "loop" | "fn" | "case" => return ""
+            _ => ()
+        }
+    }
+    raw_head_sym.clone()
+}
+
 priv fn analyze_expr(
     mut a: AnalyzeCtx,
     mut pool: cljs_ts.edn.FormPool,
@@ -644,16 +668,18 @@ priv fn analyze_expr(
     locals: Map<str, str>,
 ) -> u32 {
     // Do NOT macroexpand a list call whose head is shadowed by a lexical local (e.g. `(let [{:keys [fn]} m] (fn a b))`)
-    let shadowed_head = if is_list(pool, raw_form_id) {
-        let li = list_items(pool, raw_form_id)
-        if li.len() > 0 {
-            match pool.nodes[li[0].to_u64()].kind {
+    let form_id = if a.already_pre_expanded {
+        raw_form_id
+    } else {
+        let shadowed_head = if pool.list_len(raw_form_id) > 0 {
+            let h0 = pool.list_nth(raw_form_id, 0)
+            match pool.nodes[h0.to_u64()].kind {
                 .Symbol { ns, name } => ns.is_empty() && locals.contains(name)
                 _ => false
             }
         } else { false }
-    } else { false }
-    let form_id = if shadowed_head { raw_form_id } else { cljs_ts.macro_expand.macroexpand(mut a.exp, mut pool, raw_form_id) }
+        if shadowed_head { raw_form_id } else { cljs_ts.macro_expand.macroexpand(mut a.exp, mut pool, raw_form_id) }
+    }
     let idx = form_id.to_u64()
     if idx >= pool.nodes.len() {
         return a.exprs.add(cljs_ts.ir.ExprKind.Nil, cljs_ts.span.Span.empty())
@@ -768,7 +794,8 @@ priv fn analyze_expr(
                 return a.exprs.add(cljs_ts.ir.ExprKind.ListLit { items: [] }, span)
             }
             let head = litems[0]
-            let head_sym = pool.sym_full_name(head) ?? ""
+            let raw_head_sym = pool.sym_full_name(head) ?? ""
+            let head_sym = normalize_special_head(raw_head_sym, locals)
 
             // Special forms
             if head_sym == "ns" || head_sym == "defmacro" {
@@ -956,10 +983,10 @@ priv fn analyze_expr(
                 let finally_forms: Vec<u32> = []
                 for i in 1..litems.len() {
                     let sub = list_items(pool, litems[i])
-                    if sub.len() >= 3 && pool.is_sym(sub[0], "catch") {
+                    if sub.len() >= 3 && (pool.is_sym(sub[0], "catch") || pool.is_sym(sub[0], "cljs.core/catch") || pool.is_sym(sub[0], "clojure.core/catch")) {
                         catch_var = pool.sym_full_name(sub[2]) ?? "e"
                         for j in 3..sub.len() { catch_forms.push(sub[j]) }
-                    } else if sub.len() >= 1 && pool.is_sym(sub[0], "finally") {
+                    } else if sub.len() >= 1 && (pool.is_sym(sub[0], "finally") || pool.is_sym(sub[0], "cljs.core/finally") || pool.is_sym(sub[0], "clojure.core/finally")) {
                         for j in 1..sub.len() { finally_forms.push(sub[j]) }
                     } else {
                         body_forms.push(litems[i])
@@ -977,7 +1004,7 @@ priv fn analyze_expr(
                 } else { cljs_ts.ir.NO_EXPR }
                 return a.exprs.add(cljs_ts.ir.ExprKind.Try { body: body_e, catch_var: catch_unique, catch_body: catch_e, finally_body: fin_e }, span)
             }
-            if ((head_sym == "case" && !locals.contains("case")) || head_sym == "cljs.core/case" || head_sym == "clojure.core/case") && litems.len() >= 2 {
+            if head_sym == "case" && litems.len() >= 2 {
                 let expr_e = analyze_expr(mut a, mut pool, litems[1], locals)
                 let clauses: Vec<cljs_ts.ir.CaseClause> = []
                 let default_e = cljs_ts.ir.NO_EXPR
@@ -1190,7 +1217,7 @@ priv fn analyze_expr(
                 return a.exprs.add(cljs_ts.ir.ExprKind.Binding { pairs: move pairs, body: body_e }, span)
             }
 
-            // Record `(malli.registry/register! :ns/name schema)` (or custom `*.malli.registry/register!`) into shared `schema_defs`!
+            // Record `(malli.registry/register! :ns/name schema)` (and configured `:malli {:registry-namespaces ...}`) into shared `schema_defs`!
             if litems.len() >= 3 {
                 let .Some((hns, hname)) = cljs_ts.macro_expand.resolve_head(a.exp, pool, head) else {
                     // non-symbol callee (e.g. keyword, map, fn expression)
@@ -1199,7 +1226,7 @@ priv fn analyze_expr(
                     for i in 1..litems.len() { args.push(analyze_expr(mut a, mut pool, litems[i], locals)) }
                     return a.exprs.add(cljs_ts.ir.ExprKind.Call { callee, args: move args }, span)
                 }
-                if (hns == "malli.registry" || hns.ends_with(".malli.registry")) && hname == "register!" {
+                if a.exp.malli_registry_ns.contains(hns) && hname == "register!" {
                     let kidx = litems[1].to_u64()
                     if kidx < pool.nodes.len() {
                         match pool.nodes[kidx].kind {
@@ -1272,29 +1299,575 @@ priv fn subst_form_sym(mut pool: cljs_ts.edn.FormPool, form_id: u32, env: Map<st
     res
 }
 
-/// Scans top-level forms for `define-*-clause` schema registrations (including inside `doseq` and `do`)
-/// so clause-DSL schemas are captured into `NsIr.schema_defs` without invoking a JVM.
-priv fn scan_clause_registrations(
+priv fn collect_pat_syms(pool: cljs_ts.edn.FormPool, pat_id: u32, mut locals: Set<str>) {
+    let idx = pat_id.to_u64()
+    if idx >= pool.nodes.len() { return }
+    match pool.nodes[idx].kind {
+        .Symbol { ns, name } => {
+            if ns.is_empty() && name != "_" && name != "&" {
+                let _ = locals.insert(name.clone())
+            }
+        }
+        .Vector { items } => {
+            for i in 0..items.len() {
+                if !pool.is_kw(items[i], "", "as") {
+                    collect_pat_syms(pool, items[i], mut locals)
+                }
+            }
+        }
+        .Map { entries } => {
+            let i: u64 = 0
+            while i + 1 < entries.len() {
+                let k = entries[i]
+                let v = entries[i + 1]
+                let kname = match pool.nodes[k.to_u64()].kind {
+                    .Keyword { name, .. } => name.clone()
+                    _ => ""
+                }
+                if kname == "keys" || kname == "strs" || kname == "syms" {
+                    let ks = vec_items(pool, v)
+                    for j in 0..ks.len() {
+                        let nm = match pool.nodes[ks[j].to_u64()].kind {
+                            .Symbol { name, .. } => name.clone()
+                            .Keyword { name, .. } => name.clone()
+                            _ => ""
+                        }
+                        if !nm.is_empty() {
+                            let _ = locals.insert(nm)
+                        }
+                    }
+                } else if kname == "as" {
+                    collect_pat_syms(pool, v, mut locals)
+                } else if kname != "or" {
+                    collect_pat_syms(pool, k, mut locals)
+                }
+                i += 2
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn pre_expand_pat(
+    mut exp: cljs_ts.macro_expand.ExpandCtx,
+    mut pool: cljs_ts.edn.FormPool,
+    pat_id: u32,
+    locals: Set<str>,
+    cp: cljs_ts.classpath.Classpath,
+    mut macro_env: cljs_ts.clj_eval.MacroEnv,
+) -> u32 needs { std.sys.Fs } {
+    let idx = pat_id.to_u64()
+    if idx >= pool.nodes.len() { return pat_id }
+    let span = pool.nodes[idx].span
+    let m = pool.nodes[idx].meta
+    let rebuilt = match pool.nodes[idx].kind {
+        .Vector { items } => {
+            let xs = items.clone()
+            let cl = locals.clone()
+            let out: Vec<u32> = Vec.with_capacity(xs.len())
+            let changed = false
+            for i in 0..xs.len() {
+                if pool.is_kw(xs[i], "", "as") || pool.is_sym(xs[i], "&") {
+                    out.push(xs[i])
+                } else {
+                    let ep = pre_expand_pat(mut exp, mut pool, xs[i], cl, cp, mut macro_env)
+                    if ep != xs[i] { changed = true }
+                    out.push(ep)
+                    collect_pat_syms(pool, ep, mut cl)
+                }
+            }
+            if !changed { return pat_id }
+            pool.vec(move out, span)
+        }
+        .Map { entries } => {
+            let es = entries.clone()
+            let cl = locals.clone()
+            // 1. `:as` binds first (mirroring `desugar_destructure`)
+            let i_as: u64 = 0
+            while i_as + 1 < es.len() {
+                let kname = match pool.nodes[es[i_as].to_u64()].kind {
+                    .Keyword { name, .. } => name.clone()
+                    _ => ""
+                }
+                if kname == "as" {
+                    collect_pat_syms(pool, es[i_as + 1], mut cl)
+                }
+                i_as += 2
+            }
+            // 2. Non-`:or`, non-`:as` entries bind in order; record lexical scope active at each key's `:or` default
+            let or_scopes: Map<str, Set<str>> = Map.new()
+            let expanded_pairs: Vec<(u32, u32, bool)> = Vec.with_capacity(es.len() / 2)
+            let changed = false
+            let i: u64 = 0
+            while i + 1 < es.len() {
+                let k = es[i]
+                let v = es[i + 1]
+                let kname = match pool.nodes[k.to_u64()].kind {
+                    .Keyword { name, .. } => name.clone()
+                    _ => ""
+                }
+                if kname == "or" {
+                    expanded_pairs.push((k, v, true))
+                } else if kname == "as" {
+                    expanded_pairs.push((k, v, false))
+                } else if kname == "keys" || kname == "strs" || kname == "syms" {
+                    let ks = vec_items(pool, v)
+                    for j in 0..ks.len() {
+                        let nm = match pool.nodes[ks[j].to_u64()].kind {
+                            .Symbol { name, .. } => name.clone()
+                            .Keyword { name, .. } => name.clone()
+                            _ => ""
+                        }
+                        if !nm.is_empty() {
+                            or_scopes.insert(nm.clone(), cl.clone())
+                            let _ = cl.insert(nm)
+                        }
+                    }
+                    expanded_pairs.push((k, v, false))
+                } else {
+                    if pool.sym_full_name(k) is .Some(snm) {
+                        or_scopes.insert(snm, cl.clone())
+                    }
+                    let ev = pre_expand_form(mut exp, mut pool, v, cl, cp, mut macro_env)
+                    let ek = pre_expand_pat(mut exp, mut pool, k, cl, cp, mut macro_env)
+                    if ev != v || ek != k { changed = true }
+                    collect_pat_syms(pool, ek, mut cl)
+                    expanded_pairs.push((ek, ev, false))
+                }
+                i += 2
+            }
+            // 3. Rebuild map entries, expanding `:or` defaults in their corresponding binding-point scope
+            let out: Vec<u32> = Vec.with_capacity(es.len())
+            for pi in 0..expanded_pairs.len() {
+                let (pk, pv, is_or) = expanded_pairs[pi]
+                if is_or {
+                    let oes = map_entries(pool, pv)
+                    let n_or: Vec<u32> = Vec.with_capacity(oes.len())
+                    let or_changed = false
+                    let j: u64 = 0
+                    while j + 1 < oes.len() {
+                        let dname = pool.sym_full_name(oes[j]) ?? ""
+                        let dscope = or_scopes.lookup(dname) ?? cl.clone()
+                        let edef = pre_expand_form(mut exp, mut pool, oes[j + 1], dscope, cp, mut macro_env)
+                        if edef != oes[j + 1] { or_changed = true }
+                        n_or.push(oes[j])
+                        n_or.push(edef)
+                        j += 2
+                    }
+                    out.push(pk)
+                    if or_changed {
+                        changed = true
+                        out.push(pool.map(move n_or, pool.span_of(pv)))
+                    } else {
+                        out.push(pv)
+                    }
+                } else {
+                    out.push(pk)
+                    out.push(pv)
+                }
+            }
+            if !changed { return pat_id }
+            pool.map(move out, span)
+        }
+        _ => return pat_id
+    }
+    if m != cljs_ts.edn.NO_FORM {
+        pool.set_meta(rebuilt, m)
+    }
+    rebuilt
+}
+
+priv fn pre_expand_arity(
+    mut exp: cljs_ts.macro_expand.ExpandCtx,
+    mut pool: cljs_ts.edn.FormPool,
+    pvec_id: u32,
+    body_forms: Vec<u32>,
+    base_locals: Set<str>,
+    cp: cljs_ts.classpath.Classpath,
+    mut macro_env: cljs_ts.clj_eval.MacroEnv,
+) -> (u32, Vec<u32>) needs { std.sys.Fs } {
+    let al = base_locals.clone()
+    let pitems = vec_items(pool, pvec_id)
+    let npitems: Vec<u32> = Vec.with_capacity(pitems.len())
+    let pvec_changed = false
+    for i in 0..pitems.len() {
+        if pool.is_sym(pitems[i], "&") {
+            npitems.push(pitems[i])
+        } else {
+            let ep_p = pre_expand_pat(mut exp, mut pool, pitems[i], al, cp, mut macro_env)
+            if ep_p != pitems[i] { pvec_changed = true }
+            npitems.push(ep_p)
+            collect_pat_syms(pool, ep_p, mut al)
+        }
+    }
+    let new_pvec = if pvec_changed {
+        let nv = pool.vec(move npitems, pool.span_of(pvec_id))
+        let pm = if pvec_id.to_u64() < pool.nodes.len() { pool.nodes[pvec_id.to_u64()].meta } else { cljs_ts.edn.NO_FORM }
+        if pm != cljs_ts.edn.NO_FORM {
+            pool.set_meta(nv, pm)
+        }
+        nv
+    } else {
+        pvec_id
+    }
+    let out: Vec<u32> = Vec.with_capacity(body_forms.len())
+    for i in 0..body_forms.len() {
+        out.push(pre_expand_form(mut exp, mut pool, body_forms[i], al, cp, mut macro_env))
+    }
+    (new_pvec, move out)
+}
+
+priv fn pre_expand_multi_arities(
+    mut exp: cljs_ts.macro_expand.ExpandCtx,
+    mut pool: cljs_ts.edn.FormPool,
+    items: Vec<u32>,
+    start_idx: u64,
+    base_locals: Set<str>,
+    cp: cljs_ts.classpath.Classpath,
+    mut macro_env: cljs_ts.clj_eval.MacroEnv,
+    mut out: Vec<u32>,
+) needs { std.sys.Fs } {
+    for k in start_idx..items.len() {
+        if is_list(pool, items[k]) {
+            let ai = list_items(pool, items[k])
+            if ai.len() >= 1 && is_vec(pool, ai[0]) {
+                let body: Vec<u32> = []
+                for j in 1..ai.len() { body.push(ai[j]) }
+                let (ep_pvec, eb) = pre_expand_arity(mut exp, mut pool, ai[0], body, base_locals, cp, mut macro_env)
+                let na: Vec<u32> = [ep_pvec]
+                for j in 0..eb.len() { na.push(eb[j]) }
+                out.push(pool.list(move na, pool.span_of(items[k])))
+                continue
+            }
+        }
+        out.push(items[k])
+    }
+}
+
+priv fn pre_expand_form(
+    mut exp: cljs_ts.macro_expand.ExpandCtx,
+    mut pool: cljs_ts.edn.FormPool,
+    raw_id: u32,
+    locals: Set<str>,
+    cp: cljs_ts.classpath.Classpath,
+    mut macro_env: cljs_ts.clj_eval.MacroEnv,
+) -> u32 needs { std.sys.Fs } {
+    let idx0 = raw_id.to_u64()
+    if idx0 >= pool.nodes.len() { return raw_id }
+    let cur = if pool.list_len(raw_id) > 0 {
+        let h0_id = pool.list_nth(raw_id, 0)
+        let (shadowed, h0) = match pool.nodes[h0_id.to_u64()].kind {
+            .Symbol { ns, name } => {
+                if ns.is_empty() {
+                    (locals.contains(name), name.clone())
+                } else {
+                    (false, "$ns/$name")
+                }
+            }
+            _ => (false, "")
+        }
+        if shadowed {
+            raw_id
+        } else if h0 == "quote" || h0 == "syntax-quote" || h0 == "ns" || h0 == "defmacro" {
+            return raw_id
+        } else {
+            cljs_ts.macro_expand.macroexpand_with_env(mut exp, mut pool, raw_id, cp, mut macro_env)
+        }
+    } else {
+        raw_id
+    }
+
+    let idx = cur.to_u64()
+    if idx >= pool.nodes.len() { return cur }
+    let span = pool.nodes[idx].span
+    let m = pool.nodes[idx].meta
+    let rebuilt = match pool.nodes[idx].kind {
+        .Vector { items } => {
+            let xs = items.clone()
+            let out: Vec<u32> = Vec.with_capacity(xs.len())
+            let changed = false
+            for i in 0..xs.len() {
+                let ei = pre_expand_form(mut exp, mut pool, xs[i], locals, cp, mut macro_env)
+                if ei != xs[i] { changed = true }
+                out.push(ei)
+            }
+            if !changed { return cur }
+            pool.vec(move out, span)
+        }
+        .Map { entries } => {
+            let xs = entries.clone()
+            let out: Vec<u32> = Vec.with_capacity(xs.len())
+            let changed = false
+            for i in 0..xs.len() {
+                let ei = pre_expand_form(mut exp, mut pool, xs[i], locals, cp, mut macro_env)
+                if ei != xs[i] { changed = true }
+                out.push(ei)
+            }
+            if !changed { return cur }
+            pool.map(move out, span)
+        }
+        .Set { items } => {
+            let xs = items.clone()
+            let out: Vec<u32> = Vec.with_capacity(xs.len())
+            let changed = false
+            for i in 0..xs.len() {
+                let ei = pre_expand_form(mut exp, mut pool, xs[i], locals, cp, mut macro_env)
+                if ei != xs[i] { changed = true }
+                out.push(ei)
+            }
+            if !changed { return cur }
+            pool.add(cljs_ts.edn.FormKind.Set { items: move out }, span)
+        }
+        .Tagged { tag, val } => {
+            let t = tag.clone()
+            let v = pre_expand_form(mut exp, mut pool, val, locals, cp, mut macro_env)
+            if v == val { return cur }
+            pool.add(cljs_ts.edn.FormKind.Tagged { tag: t, val: v }, span)
+        }
+        .List { items } => {
+            let xs = items.clone()
+            if xs.len() == 0 { return cur }
+            let raw_h = pool.sym_full_name(xs[0]) ?? ""
+            let short_h = if raw_h.starts_with("cljs.core/") || raw_h.starts_with("clojure.core/") {
+                let sl = raw_h.find("/") catch { NotFound { .. } => 0u64 }
+                let sv: view str = raw_h[(sl + 1)..raw_h.len()]
+                sv.to_owned()
+            } else if !raw_h.contains("/") && !locals.contains(raw_h) {
+                raw_h.clone()
+            } else {
+                ""
+            }
+
+            if short_h == "quote" || short_h == "syntax-quote" || short_h == "ns" || short_h == "defmacro" || short_h == "var" {
+                return cur
+            }
+            if (short_h == "let*" || short_h == "let" || short_h == "loop*" || short_h == "loop") && xs.len() >= 2 && is_vec(pool, xs[1]) {
+                let bvec = vec_items(pool, xs[1])
+                let nb: Vec<u32> = Vec.with_capacity(bvec.len())
+                let cl = locals.clone()
+                let bi: u64 = 0
+                while bi + 1 < bvec.len() {
+                    let ep_pat = pre_expand_pat(mut exp, mut pool, bvec[bi], cl, cp, mut macro_env)
+                    let ep_init = pre_expand_form(mut exp, mut pool, bvec[bi + 1], cl, cp, mut macro_env)
+                    nb.push(ep_pat)
+                    nb.push(ep_init)
+                    collect_pat_syms(pool, ep_pat, mut cl)
+                    bi += 2
+                }
+                let out: Vec<u32> = Vec.with_capacity(xs.len())
+                out.push(xs[0])
+                out.push(pool.vec(move nb, pool.span_of(xs[1])))
+                for i in 2..xs.len() {
+                    out.push(pre_expand_form(mut exp, mut pool, xs[i], cl, cp, mut macro_env))
+                }
+                pool.list(move out, span)
+            } else if short_h == "fn*" || short_h == "fn" {
+                let out: Vec<u32> = [xs[0]]
+                let fl = locals.clone()
+                let pos: u64 = 1
+                if pos < xs.len() && is_sym(pool, xs[pos]) {
+                    let fnm = pool.sym_full_name(xs[pos]) ?? ""
+                    if !fnm.is_empty() { let _ = fl.insert(fnm) }
+                    out.push(xs[pos])
+                    pos += 1
+                }
+                if pos < xs.len() && is_vec(pool, xs[pos]) {
+                    let body: Vec<u32> = []
+                    for k in (pos + 1)..xs.len() { body.push(xs[k]) }
+                    let (ep_pvec, eb) = pre_expand_arity(mut exp, mut pool, xs[pos], body, fl, cp, mut macro_env)
+                    out.push(ep_pvec)
+                    for k in 0..eb.len() { out.push(eb[k]) }
+                } else {
+                    pre_expand_multi_arities(mut exp, mut pool, xs, pos, fl, cp, mut macro_env, mut out)
+                }
+                pool.list(move out, span)
+            } else if (short_h == "letfn" || short_h == "letfn*") && xs.len() >= 2 && is_vec(pool, xs[1]) {
+                let specs = vec_items(pool, xs[1])
+                let lfl = locals.clone()
+                for i in 0..specs.len() {
+                    let si = list_items(pool, specs[i])
+                    if si.len() >= 1 && is_sym(pool, si[0]) {
+                        let fnm = pool.sym_full_name(si[0]) ?? ""
+                        if !fnm.is_empty() { let _ = lfl.insert(fnm) }
+                    }
+                }
+                let nspecs: Vec<u32> = Vec.with_capacity(specs.len())
+                for i in 0..specs.len() {
+                    let si = list_items(pool, specs[i])
+                    if si.len() >= 2 && is_vec(pool, si[1]) {
+                        let body: Vec<u32> = []
+                        for j in 2..si.len() { body.push(si[j]) }
+                        let (ep_pvec, eb) = pre_expand_arity(mut exp, mut pool, si[1], body, lfl, cp, mut macro_env)
+                        let ns_items: Vec<u32> = [si[0], ep_pvec]
+                        for j in 0..eb.len() { ns_items.push(eb[j]) }
+                        nspecs.push(pool.list(move ns_items, pool.span_of(specs[i])))
+                    } else if si.len() >= 2 {
+                        let ns_items: Vec<u32> = [si[0]]
+                        pre_expand_multi_arities(mut exp, mut pool, si, 1, lfl, cp, mut macro_env, mut ns_items)
+                        nspecs.push(pool.list(move ns_items, pool.span_of(specs[i])))
+                    } else {
+                        nspecs.push(specs[i])
+                    }
+                }
+                let out: Vec<u32> = [xs[0], pool.vec(move nspecs, pool.span_of(xs[1]))]
+                for i in 2..xs.len() {
+                    out.push(pre_expand_form(mut exp, mut pool, xs[i], lfl, cp, mut macro_env))
+                }
+                pool.list(move out, span)
+            } else if short_h == "case" && xs.len() >= 2 {
+                let out: Vec<u32> = [xs[0], pre_expand_form(mut exp, mut pool, xs[1], locals, cp, mut macro_env)]
+                let i: u64 = 2
+                while i < xs.len() {
+                    if i + 1 == xs.len() {
+                        out.push(pre_expand_form(mut exp, mut pool, xs[i], locals, cp, mut macro_env))
+                        break
+                    }
+                    // Leave test-constant forms unexpanded!
+                    out.push(xs[i])
+                    out.push(pre_expand_form(mut exp, mut pool, xs[i + 1], locals, cp, mut macro_env))
+                    i += 2
+                }
+                pool.list(move out, span)
+            } else if short_h == "try" {
+                let out: Vec<u32> = [xs[0]]
+                for i in 1..xs.len() {
+                    let sub = list_items(pool, xs[i])
+                    if sub.len() >= 3 && (pool.is_sym(sub[0], "catch") || pool.is_sym(sub[0], "cljs.core/catch") || pool.is_sym(sub[0], "clojure.core/catch")) {
+                        let cl = locals.clone()
+                        let cvar = pool.sym_full_name(sub[2]) ?? ""
+                        if !cvar.is_empty() { let _ = cl.insert(cvar) }
+                        let cs: Vec<u32> = [sub[0], sub[1], sub[2]]
+                        for j in 3..sub.len() {
+                            cs.push(pre_expand_form(mut exp, mut pool, sub[j], cl, cp, mut macro_env))
+                        }
+                        out.push(pool.list(move cs, pool.span_of(xs[i])))
+                    } else if sub.len() >= 1 && (pool.is_sym(sub[0], "finally") || pool.is_sym(sub[0], "cljs.core/finally") || pool.is_sym(sub[0], "clojure.core/finally")) {
+                        let fs: Vec<u32> = [sub[0]]
+                        for j in 1..sub.len() {
+                            fs.push(pre_expand_form(mut exp, mut pool, sub[j], locals, cp, mut macro_env))
+                        }
+                        out.push(pool.list(move fs, pool.span_of(xs[i])))
+                    } else {
+                        out.push(pre_expand_form(mut exp, mut pool, xs[i], locals, cp, mut macro_env))
+                    }
+                }
+                pool.list(move out, span)
+            } else if (short_h == "deftype" || short_h == "defrecord" || short_h == "reify" || short_h == "extend-type" || short_h == "extend-protocol") {
+                let start_idx: u64 = if short_h == "reify" { 1 } else if short_h == "extend-type" || short_h == "extend-protocol" { 2 } else { 3 }
+                let out: Vec<u32> = []
+                let fl = locals.clone()
+                if (short_h == "deftype" || short_h == "defrecord") && xs.len() >= 3 && is_vec(pool, xs[2]) {
+                    let flds = vec_items(pool, xs[2])
+                    for k in 0..flds.len() { collect_pat_syms(pool, flds[k], mut fl) }
+                }
+                for k in 0..xs.len() {
+                    if k < start_idx {
+                        out.push(xs[k])
+                    } else if is_list(pool, xs[k]) {
+                        let mi = list_items(pool, xs[k])
+                        if mi.len() >= 2 && is_sym(pool, mi[0]) && is_vec(pool, mi[1]) {
+                            let body: Vec<u32> = []
+                            for j in 2..mi.len() { body.push(mi[j]) }
+                            let (ep_pvec, eb) = pre_expand_arity(mut exp, mut pool, mi[1], body, fl, cp, mut macro_env)
+                            let nm: Vec<u32> = [mi[0], ep_pvec]
+                            for j in 0..eb.len() { nm.push(eb[j]) }
+                            out.push(pool.list(move nm, pool.span_of(xs[k])))
+                        } else {
+                            out.push(xs[k])
+                        }
+                    } else {
+                        out.push(xs[k])
+                    }
+                }
+                pool.list(move out, span)
+            } else if (short_h == "binding" || short_h == "with-redefs") && xs.len() >= 2 && is_vec(pool, xs[1]) {
+                let bvec = vec_items(pool, xs[1])
+                let nb: Vec<u32> = Vec.with_capacity(bvec.len())
+                let bi: u64 = 0
+                while bi + 1 < bvec.len() {
+                    nb.push(bvec[bi])
+                    nb.push(pre_expand_form(mut exp, mut pool, bvec[bi + 1], locals, cp, mut macro_env))
+                    bi += 2
+                }
+                let out: Vec<u32> = [xs[0], pool.vec(move nb, pool.span_of(xs[1]))]
+                for i in 2..xs.len() {
+                    out.push(pre_expand_form(mut exp, mut pool, xs[i], locals, cp, mut macro_env))
+                }
+                pool.list(move out, span)
+            } else if short_h == "defmethod" && xs.len() >= 4 {
+                let out: Vec<u32> = [
+                    xs[0],
+                    pre_expand_form(mut exp, mut pool, xs[1], locals, cp, mut macro_env),
+                    pre_expand_form(mut exp, mut pool, xs[2], locals, cp, mut macro_env),
+                ]
+                if is_vec(pool, xs[3]) {
+                    let body: Vec<u32> = []
+                    for j in 4..xs.len() { body.push(xs[j]) }
+                    let (ep_pvec, eb) = pre_expand_arity(mut exp, mut pool, xs[3], body, locals, cp, mut macro_env)
+                    out.push(ep_pvec)
+                    for j in 0..eb.len() { out.push(eb[j]) }
+                } else {
+                    pre_expand_multi_arities(mut exp, mut pool, xs, 3, locals, cp, mut macro_env, mut out)
+                }
+                pool.list(move out, span)
+            } else if short_h == "def" && xs.len() >= 2 {
+                let out: Vec<u32> = [xs[0], xs[1]]
+                let changed = false
+                for i in 2..xs.len() {
+                    let ei = pre_expand_form(mut exp, mut pool, xs[i], locals, cp, mut macro_env)
+                    if ei != xs[i] { changed = true }
+                    out.push(ei)
+                }
+                if !changed { return cur }
+                pool.list(move out, span)
+            } else {
+                let out: Vec<u32> = Vec.with_capacity(xs.len())
+                let changed = false
+                for i in 0..xs.len() {
+                    let ei = pre_expand_form(mut exp, mut pool, xs[i], locals, cp, mut macro_env)
+                    if ei != xs[i] { changed = true }
+                    out.push(ei)
+                }
+                if !changed { return cur }
+                pool.list(move out, span)
+            }
+        }
+        _ => return cur
+    }
+    if m != cljs_ts.edn.NO_FORM {
+        pool.set_meta(rebuilt, m)
+    }
+    rebuilt
+}
+
+/// Scans top-level forms for configured `:schema-registrars` calls (including inside `doseq`, `do`, and macros)
+/// so runtime schema-registration DSLs are captured into `NsIr.schema_defs` generically without a JVM.
+priv fn scan_registrar_calls(
     mut a: AnalyzeCtx,
     mut pool: cljs_ts.edn.FormPool,
     form_id: u32,
     env: Map<str, u32>,
-) {
+    schema_registrars: Set<str>,
+    cp: cljs_ts.classpath.Classpath,
+    mut macro_env: cljs_ts.clj_eval.MacroEnv,
+    depth: u32,
+) needs { std.sys.Fs } {
+    if schema_registrars.len() == 0 || depth > 16u32 { return }
     let idx = form_id.to_u64()
-    if idx >= pool.nodes.len() { return }
+    if idx >= pool.nodes.len() || !is_list(pool, form_id) { return }
     let span = pool.nodes[idx].span
     let litems = list_items(pool, form_id)
-    if litems.len() < 2 { return }
+    if litems.len() == 0 { return }
     let .Some((hns, hname)) = cljs_ts.macro_expand.resolve_head(a.exp, pool, litems[0]) else {
         return
     }
-    if hname == "do" {
+    if hname == "do" && (hns == "cljs.core" || hns == "clojure.core" || hns == "") {
         for i in 1..litems.len() {
-            scan_clause_registrations(mut a, mut pool, litems[i], env)
+            scan_registrar_calls(mut a, mut pool, litems[i], env, schema_registrars, cp, mut macro_env, depth + 1)
         }
         return
     }
-    if (hname == "doseq") && litems.len() >= 3 {
+    if hname == "doseq" && litems.len() >= 3 {
         let bv = vec_items(pool, litems[1])
         if bv.len() == 2 {
             if pool.sym_full_name(bv[0]) is .Some(bname) {
@@ -1308,7 +1881,7 @@ priv fn scan_clause_registrations(
                         let sub_env = env.clone()
                         sub_env.insert(bname.clone(), vals[vi])
                         for bi in 2..litems.len() {
-                            scan_clause_registrations(mut a, mut pool, litems[bi], sub_env)
+                            scan_registrar_calls(mut a, mut pool, litems[bi], sub_env, schema_registrars, cp, mut macro_env, depth + 1)
                         }
                     }
                 }
@@ -1316,75 +1889,138 @@ priv fn scan_clause_registrations(
         }
         return
     }
-    if hns == "metabase.lib.schema.mbql-clause" &&
-       (hname == "define-mbql-clause" || hname == "define-tuple-mbql-clause" ||
-        hname == "define-catn-mbql-clause" || hname == "define-mbql-clause-with-schema-fn") {
-        let tag_pos: u64 = if hname == "define-mbql-clause-with-schema-fn" { 2 } else { 1 }
-        if tag_pos >= litems.len() { return }
-        let tag_form = subst_form_sym(mut pool, litems[tag_pos], env)
-        let tidx = tag_form.to_u64()
-        if tidx >= pool.nodes.len() { return }
-        let (kns, kname) = match pool.nodes[tidx].kind {
-            .Keyword { ns, name, .. } => {
-                if ns.is_empty() { ("mbql.clause", name.clone()) } else { (ns.clone(), name.clone()) }
-            }
-            _ => return
+    let fq = "$hns/$hname"
+    let self_fq = "${a.ns}/$hname"
+    let (eff_ns, eff_fq) = if !schema_registrars.contains(fq) && hns == "cljs.core" && schema_registrars.contains(self_fq) {
+        (a.ns.clone(), self_fq)
+    } else {
+        (hns.clone(), fq)
+    }
+    if schema_registrars.contains(eff_fq) {
+        let arg_forms: Vec<u32> = Vec.with_capacity(litems.len() - 1)
+        for i in 1..litems.len() {
+            arg_forms.push(subst_form_sym(mut pool, litems[i], env))
         }
-        let body_start = tag_pos + 1
-        if body_start + 1 < litems.len() && pool.is_kw(litems[body_start], "", "-") {
-            body_start += 2
-        }
-        if body_start >= litems.len() && hname == "define-mbql-clause" { return }
-        let schema_form = if hname == "define-mbql-clause" {
-            subst_form_sym(mut pool, litems[body_start], env)
-        } else if hname == "define-catn-mbql-clause" {
-            let catn_items: Vec<u32> = []
-            catn_items.push(pool.kw("", "catn", span))
-            let eq_kw = pool.kw("", "=", span)
-            let tag_eq = pool.vec([eq_kw, tag_form], span)
-            let tag_k = pool.kw("", "tag", span)
-            catn_items.push(pool.vec([tag_k, tag_eq], span))
-            let ref_kw = pool.kw("", "ref", span)
-            let opts_kw = pool.kw("metabase.lib.schema.common", "options", span)
-            let ref_opts = pool.vec([ref_kw, opts_kw], span)
-            let sch_kw = pool.kw("", "schema", span)
-            let sch_opts = pool.vec([sch_kw, ref_opts], span)
-            let opt_k = pool.kw("", "options", span)
-            catn_items.push(pool.vec([opt_k, sch_opts], span))
-            for k in body_start..litems.len() {
-                catn_items.push(subst_form_sym(mut pool, litems[k], env))
+        let captured_opt: Option<Vec<cljs_ts.clj_eval.CapturedSchemaDef>> = try {
+            .Some(macro_env.capture_registrar_call_in_ns(cp, a.ns, eff_ns, hname, mut pool, arg_forms, span)?)
+        } catch {
+            cljs_ts.clj_eval.MacroEvalError { macro_fq, offending, message } => {
+                a.exp.diagnostics.push(cljs_ts.span.Diagnostic {
+                    severity: cljs_ts.span.Severity.Error
+                    phase: cljs_ts.span.Phase.MacroExpand
+                    ns: a.ns.clone()
+                    construct: macro_fq
+                    message
+                    context: offending
+                    span
+                })
+                .None
             }
-            let catn_v = pool.vec(move catn_items, span)
-            let outer_sch = pool.kw("", "schema", span)
-            pool.vec([outer_sch, catn_v], span)
-        } else {
-            let tup_items: Vec<u32> = []
-            tup_items.push(pool.kw("", "tuple", span))
-            let eq_kw = pool.kw("", "=", span)
-            tup_items.push(pool.vec([eq_kw, tag_form], span))
-            let ref_kw = pool.kw("", "ref", span)
-            let opts_kw = pool.kw("metabase.lib.schema.common", "options", span)
-            tup_items.push(pool.vec([ref_kw, opts_kw], span))
-            for k in body_start..litems.len() {
-                tup_items.push(subst_form_sym(mut pool, litems[k], env))
-            }
-            pool.vec(move tup_items, span)
         }
-        a.schema_defs.push(cljs_ts.ir.SchemaDefIr {
-            key_ns: kns
-            key_name: kname
-            doc: ""
-            schema_form
-            span
-        })
+        if captured_opt is .Some(captured) {
+            for i in 0..captured.len() {
+                let cap = captured[i]
+                a.schema_defs.push(cljs_ts.ir.SchemaDefIr {
+                    key_ns: cap.key_ns.clone()
+                    key_name: cap.key_name.clone()
+                    doc: cap.doc.clone()
+                    schema_form: cap.schema_form
+                    span
+                })
+            }
+        }
+        return
+    }
+    if macro_env.has_macro(cp, hns, hname) {
+        let sub_form = subst_form_sym(mut pool, form_id, env)
+        let (exp_id, changed) = cljs_ts.macro_expand.macroexpand_1_with_env(mut a.exp, mut pool, sub_form, cp, mut macro_env)
+        if changed && exp_id != form_id {
+            scan_registrar_calls(mut a, mut pool, exp_id, Map.new(), schema_registrars, cp, mut macro_env, depth + 1)
+        }
     }
 }
 
-/// Analyzes a single parsed namespace unit into a shared `NsIr`.
-pub fn analyze_unit(move unit: cljs_ts.ns_graph.ParsedUnit) -> cljs_ts.ir.NsIr {
+priv fn prescan_defined_vars_form(
+    exp: cljs_ts.macro_expand.ExpandCtx,
+    pool: cljs_ts.edn.FormPool,
+    form_id: u32,
+    ns_name: str,
+    mut defined_vars: Set<str>,
+) {
+    if !is_list(pool, form_id) { return }
+    let items = list_items(pool, form_id)
+    if items.len() == 0 { return }
+    let raw_h = pool.sym_full_name(items[0]) ?? ""
+    let short_h = if raw_h.starts_with("cljs.core/") || raw_h.starts_with("clojure.core/") {
+        let sl = raw_h.find("/") catch { NotFound { .. } => 0u64 }
+        let sv: view str = raw_h[(sl + 1)..raw_h.len()]
+        sv.to_owned()
+    } else {
+        raw_h.clone()
+    }
+    if short_h == "do" {
+        for i in 1..items.len() {
+            prescan_defined_vars_form(exp, pool, items[i], ns_name, mut defined_vars)
+        }
+        return
+    }
+    if items.len() >= 2 {
+        if short_h == "def" || short_h == "defn" || short_h == "defn-" || short_h == "defonce" ||
+           short_h == "defmulti" || short_h == "deftype" || short_h == "defrecord" {
+            if pool.sym_full_name(items[1]) is .Some(vnm) {
+                let _ = defined_vars.insert(vnm.clone())
+                if short_h == "deftype" || short_h == "defrecord" {
+                    let _ = defined_vars.insert("->$vnm")
+                    if short_h == "defrecord" {
+                        let _ = defined_vars.insert("map->$vnm")
+                    }
+                    if (ns_name == "cljs.pprint" || ns_name == "clojure.pprint") && short_h == "deftype" {
+                        let _ = defined_vars.insert("make-$vnm")
+                        let _ = defined_vars.insert("${vnm}?")
+                    }
+                }
+            }
+            return
+        }
+        if short_h == "defprotocol" {
+            if pool.sym_full_name(items[1]) is .Some(pnm) {
+                let _ = defined_vars.insert(pnm)
+            }
+            for k in 2..items.len() {
+                if is_list(pool, items[k]) {
+                    let mi = list_items(pool, items[k])
+                    if mi.len() >= 1 {
+                        if pool.sym_full_name(mi[0]) is .Some(mnm) {
+                            let _ = defined_vars.insert(mnm)
+                        }
+                    }
+                }
+            }
+            return
+        }
+        if short_h == "declare" {
+            for j in 1..items.len() {
+                if pool.sym_full_name(items[j]) is .Some(vnm) {
+                    let _ = defined_vars.insert(vnm)
+                }
+            }
+            return
+        }
+        if cljs_ts.macro_expand.resolve_head(exp, pool, items[0]) is .Some((hns, hname)) {
+            if (exp.malli_defn_ns.contains(hns) && (hname == "defn" || hname == "defn-")) ||
+               ((hns == "cljs.test" || hns == "clojure.test") && hname == "deftest") {
+                if pool.sym_full_name(items[1]) is .Some(vnm) {
+                    let _ = defined_vars.insert(vnm)
+                }
+            }
+        }
+    }
+}
+
+priv fn build_npm_alias_map(decl: cljs_ts.ns_graph.NsDecl) -> Map<str, (str, str)> {
     let npm_alias_map: Map<str, (str, str)> = Map.new()
-    for i in 0..unit.decl.npm_requires.len() {
-        let nr = unit.decl.npm_requires[i]
+    for i in 0..decl.npm_requires.len() {
+        let nr = decl.npm_requires[i]
         let pkg_var = "__npm_${i}"
         let def_var = "__npm_${i}_def"
         if !nr.alias.is_empty() {
@@ -1409,18 +2045,75 @@ pub fn analyze_unit(move unit: cljs_ts.ns_graph.ParsedUnit) -> cljs_ts.ir.NsIr {
             }
         }
     }
+    npm_alias_map
+}
 
+priv struct UnitHeader {
+    ns: str
+    rel_path: str
+    disk_dir: str
+    source_path: str
+    source_text: str
+    source_hash: u64
+    decl: cljs_ts.ns_graph.NsDecl
+}
+
+priv fn finish_analyze_unit(
+    move hdr: UnitHeader,
+    move pool: cljs_ts.edn.FormPool,
+    forms: Vec<u32>,
+    move a: AnalyzeCtx,
+) -> cljs_ts.ir.NsIr {
+    for i in 0..forms.len() {
+        prescan_defined_vars_form(a.exp, pool, forms[i], a.ns, mut a.defined_vars)
+    }
+
+    let top_exprs: Vec<u32> = Vec.with_capacity<u32>(forms.len())
+    let empty_locals: Map<str, str> = Map.new()
+    for i in 0..forms.len() {
+        let expr_id = analyze_expr(mut a, mut pool, forms[i], empty_locals)
+        top_exprs.push(expr_id)
+    }
+
+    for d in move a.exp.diagnostics {
+        a.diagnostics.push(move d)
+    }
+
+    cljs_ts.ir.NsIr {
+        ns: move hdr.ns
+        rel_path: move hdr.rel_path
+        disk_dir: move hdr.disk_dir
+        source_path: move hdr.source_path
+        source_text: move hdr.source_text
+        source_hash: hdr.source_hash
+        decl: move hdr.decl
+        pool: move pool
+        exprs: move a.exprs
+        top_exprs: move top_exprs
+        defs: move a.defs
+        schema_defs: move a.schema_defs
+        defined_vars: move a.defined_vars
+        diagnostics: move a.diagnostics
+    }
+}
+
+/// Analyzes a single parsed namespace unit into a shared `NsIr` (zero-config pure entry point).
+pub fn analyze_unit(move unit: cljs_ts.ns_graph.ParsedUnit) -> cljs_ts.ir.NsIr {
+    let npm_alias_map = build_npm_alias_map(unit.decl)
     let ns_name = unit.ns.clone()
-    let rel_path = unit.rel_path.clone()
-    let disk_dir = move unit.disk_dir
-    let source_path = move unit.source_path
-    let source_text = move unit.source_text
-    let source_hash = unit.source_hash
     let pool = move unit.pool
     let forms = move unit.forms
     let inlined_res = move unit.inlined_resources
     let decl_for_exp = unit.decl.clone()
-    let decl = move unit.decl
+    let hdr = UnitHeader {
+        ns: move unit.ns
+        rel_path: move unit.rel_path
+        disk_dir: move unit.disk_dir
+        source_path: move unit.source_path
+        source_text: move unit.source_text
+        source_hash: unit.source_hash
+        decl: move unit.decl
+    }
 
     let exp_ctx = if inlined_res.is_empty() {
         cljs_ts.macro_expand.ExpandCtx.new(ns_name, move decl_for_exp)
@@ -1428,8 +2121,59 @@ pub fn analyze_unit(move unit: cljs_ts.ns_graph.ParsedUnit) -> cljs_ts.ir.NsIr {
         cljs_ts.macro_expand.ExpandCtx.with_resources(ns_name, move decl_for_exp, inlined_res)
     }
     let a = AnalyzeCtx {
-        ns: ns_name.clone()
-        decl: decl.clone()
+        ns: ns_name
+        decl: hdr.decl.clone()
+        exp: move exp_ctx
+        exprs: cljs_ts.ir.ExprPool.new()
+        defs: []
+        schema_defs: []
+        defined_vars: Set.new()
+        npm_alias_map: move npm_alias_map
+        diagnostics: []
+        gen_id: 0
+    }
+    finish_analyze_unit(move hdr, move pool, forms, move a)
+}
+
+/// Analyzes a single parsed namespace unit with `ProjectConfig` and classpath `MacroEnv`.
+pub fn analyze_unit_with_env(
+    move unit: cljs_ts.ns_graph.ParsedUnit,
+    cfg: cljs_ts.project_config.ProjectConfig,
+    cp: cljs_ts.classpath.Classpath,
+    mut macro_env: cljs_ts.clj_eval.MacroEnv,
+) -> cljs_ts.ir.NsIr needs { std.sys.Fs } {
+    if cp.files.len() == 0 && cfg.schema_registrars.len() == 0 &&
+       cfg.malli_defn_ns.len() <= 1 && cfg.malli_registry_ns.len() <= 1 {
+        return analyze_unit(move unit)
+    }
+    let npm_alias_map = build_npm_alias_map(unit.decl)
+    let ns_name = unit.ns.clone()
+    let pool = move unit.pool
+    let forms = move unit.forms
+    let inlined_res = move unit.inlined_resources
+    let decl_for_exp = unit.decl.clone()
+    let hdr = UnitHeader {
+        ns: move unit.ns
+        rel_path: move unit.rel_path
+        disk_dir: move unit.disk_dir
+        source_path: move unit.source_path
+        source_text: move unit.source_text
+        source_hash: unit.source_hash
+        decl: move unit.decl
+    }
+
+    let self_macros = macro_env.macro_names_in_ns(cp, ns_name)
+    let exp_ctx = cljs_ts.macro_expand.ExpandCtx.with_project_config(
+        ns_name,
+        move decl_for_exp,
+        inlined_res,
+        cfg.malli_defn_ns,
+        cfg.malli_registry_ns,
+        self_macros,
+    )
+    let a = AnalyzeCtx {
+        ns: ns_name
+        decl: hdr.decl.clone()
         exp: move exp_ctx
         exprs: cljs_ts.ir.ExprPool.new()
         defs: []
@@ -1440,64 +2184,21 @@ pub fn analyze_unit(move unit: cljs_ts.ns_graph.ParsedUnit) -> cljs_ts.ir.NsIr {
         gen_id: 0
     }
 
-    // Pre-scan top-level `def`/`defn`/`mx/defn`/`defmulti`/`defprotocol`/`deftype`/`defrecord`/`declare`/`defonce` names
-    // so forward references within the same namespace resolve to `a.ns`, not `cljs.core`!
+    // 1. Capture any configured `:schema-registrars` calls before `doseq` is lowered into `loop*`
     for i in 0..forms.len() {
-        let items = list_items(pool, forms[i])
-        if items.len() >= 2 {
-            let h = pool.sym_full_name(items[0]) ?? ""
-            if h == "def" || h == "defn" || h == "defn-" || h == "defonce" || h == "defmulti" ||
-               h == "defprotocol" || h == "deftype" || h == "defrecord" || h == "deftest" || h == "ct/deftest" ||
-               h == "t/deftest" || h == "cljs.test/deftest" || h == "clojure.test/deftest" ||
-               h == "mx/defn" || h == "mx/defn-" || h == "malli.experimental/defn" ||
-               h == "malli.experimental/defn-" || h == "mu/defn" || h == "mu/defn-" ||
-               h.ends_with(".malli/defn") || h.ends_with(".malli/defn-") ||
-               h.ends_with("/defop") || h == "defop" {
-                if pool.sym_full_name(items[1]) is .Some(vnm) {
-                    let _ = a.defined_vars.insert(vnm.clone())
-                    if (a.ns == "cljs.pprint" || a.ns == "clojure.pprint") && h == "deftype" {
-                        let _ = a.defined_vars.insert("make-$vnm")
-                        let _ = a.defined_vars.insert("${vnm}?")
-                    }
-                }
-            } else if h == "declare" {
-                for j in 1..items.len() {
-                    if pool.sym_full_name(items[j]) is .Some(vnm) {
-                        let _ = a.defined_vars.insert(vnm)
-                    }
-                }
-            }
-        }
+        scan_registrar_calls(mut a, mut pool, forms[i], Map.new(), cfg.schema_registrars, cp, mut macro_env, 0)
     }
 
-    let top_exprs: Vec<u32> = Vec.with_capacity<u32>(forms.len())
-    let empty_locals: Map<str, str> = Map.new()
+    // 2. Pre-expand all classpath & built-in macros lexically so top-level macro defs (`defop`, `import-fns`, etc.)
+    //    are visible in `defined_vars` before forward-referencing functions are analyzed.
+    let expanded_forms: Vec<u32> = Vec.with_capacity<u32>(forms.len())
+    let empty_set: Set<str> = Set.new()
     for i in 0..forms.len() {
-        scan_clause_registrations(mut a, mut pool, forms[i], Map.new())
-        let expr_id = analyze_expr(mut a, mut pool, forms[i], empty_locals)
-        top_exprs.push(expr_id)
+        expanded_forms.push(pre_expand_form(mut a.exp, mut pool, forms[i], empty_set, cp, mut macro_env))
     }
+    a.already_pre_expanded = true
 
-    for d in move a.exp.diagnostics {
-        a.diagnostics.push(move d)
-    }
-
-    cljs_ts.ir.NsIr {
-        ns: ns_name
-        rel_path
-        disk_dir: move disk_dir
-        source_path: move source_path
-        source_text: move source_text
-        source_hash
-        decl: move decl
-        pool: move pool
-        exprs: move a.exprs
-        top_exprs: move top_exprs
-        defs: move a.defs
-        schema_defs: move a.schema_defs
-        defined_vars: move a.defined_vars
-        diagnostics: move a.diagnostics
-    }
+    finish_analyze_unit(move hdr, move pool, expanded_forms, move a)
 }
 
 test "analyze multi-namespace project with schemas, protocols, and exports into shared IR" {
@@ -1530,5 +2231,177 @@ test "analyze multi-namespace project with schemas, protocols, and exports into 
             assert total_schemas == 1
             assert total_exports == 2
         }?
+    }
+}
+
+test "analyze_unit_with_env pre-expands classpath macros for forward refs, handles cljs.core-qualified special forms, and captures :schema-registrars inside macros and doseq" {
+    provide { std.sys.MemFs } {
+        let root = "/proj_an1"
+        std.sys.Fs.make_dir_all("$root/src/acme")?
+        std.sys.Fs.write_atomic(
+            "$root/src/acme/macros.cljc",
+            """
+            (ns acme.macros (:require [acme.malli :as am] [acme.reg :as ar]))
+            #?(:clj
+               (defmacro defop [op-name arg]
+                 `(am/defn ^:export ~op-name :- :string [~arg :- :int]
+                    (let [f# (fn [v#] (str v#))]
+                      (f# ~arg)))))
+            #?(:clj
+               (defmacro import-fns [& specs]
+                 `(do ~@(for [[tns & fs] specs, f fs]
+                          `(def ~f ~(symbol (name tns) (name f)))))))
+            #?(:clj
+               (defmacro defclause [cname s]
+                 `(acme.macros/register-clause! ~(keyword cname) ~s)))
+            (defn register-clause! [tag s]
+              (ar/def (keyword "acme.clause" (name tag)) [:tuple [:= tag] s]))
+            (defn register-with-fn! [schema-fn tag s]
+              (register-clause! tag (schema-fn s)))
+            """,
+        )?
+        std.sys.Fs.write_atomic(
+            "$root/src/acme/helper.cljs",
+            "(ns acme.helper)\n(defn base-fn [x] x)\n",
+        )?
+        std.sys.Fs.write_atomic(
+            "$root/src/acme/core.cljs",
+            """
+            (ns acme.core
+              (:require [acme.macros :as m]
+                        [acme.helper]))
+            (defn- wrap-maybe [s] [:maybe s])
+            (defn caller [x] (later-op x))
+            (m/defop later-op n)
+            (m/import-fns [acme.helper base-fn])
+            (m/defclause eq :string)
+            (doseq [op [:lt :gt]]
+              (m/register-with-fn! (fn [s] (wrap-maybe s)) op :int))
+            """,
+        )?
+
+        let cp = cljs_ts.classpath.Classpath.from_entries(root, ["src"])
+        let cfg = cljs_ts.project_config.ProjectConfig.default()
+        let _ = cfg.malli_defn_ns.insert("acme.malli")
+        let _ = cfg.malli_registry_ns.insert("acme.reg")
+        let _ = cfg.schema_registrars.insert("acme.macros/register-clause!")
+        let _ = cfg.schema_registrars.insert("acme.macros/register-with-fn!")
+        let env = cljs_ts.clj_eval.MacroEnv.with_malli_namespaces(root, [], cfg.malli_defn_ns, cfg.malli_registry_ns)
+
+        let units = cljs_ts.ns_graph.load_reachable_graph(cp, ["acme.core"], ["cljs", "cljs-release"])?
+        let found_core = false
+        for u in move units {
+            if u.ns == "acme.core" {
+                found_core = true
+                let ir = analyze_unit_with_env(move u, cfg, cp, mut env)
+                assert ir.diagnostics.len() == 0
+                assert ir.defined_vars.contains("later-op")
+                assert ir.defined_vars.contains("base-fn")
+
+                let saw_export_op = false
+                for i in 0..ir.defs.len() {
+                    if ir.defs[i].name == "later-op" {
+                        saw_export_op = true
+                        assert ir.defs[i].is_export
+                        assert ir.defs[i].is_fn
+                        assert ir.defs[i].schema_form != cljs_ts.edn.NO_FORM
+                    }
+                }
+                assert saw_export_op
+
+                // Forward reference `(later-op x)` inside `caller` must resolve to `acme.core/later-op`, not `cljs.core/later-op`!
+                let resolved_to_self = false
+                for i in 0..ir.exprs.nodes.len() {
+                    if ir.exprs.nodes[i].kind is .VarRef { ns, name } {
+                        if name == "later-op" {
+                            assert ns == "acme.core"
+                            resolved_to_self = true
+                        }
+                        // `cljs.core/let` and `cljs.core/fn` must NOT become runtime VarRef calls!
+                        assert !(ns == "cljs.core" && (name == "let" || name == "fn"))
+                    }
+                }
+                assert resolved_to_self
+
+                assert ir.schema_defs.len() == 3
+                let keys: Set<str> = Set.new()
+                for i in 0..ir.schema_defs.len() {
+                    let sd = ir.schema_defs[i]
+                    let _ = keys.insert("${sd.key_ns}/${sd.key_name}")
+                }
+                assert keys.contains("acme.clause/eq")
+                assert keys.contains("acme.clause/lt")
+                assert keys.contains("acme.clause/gt")
+            }
+        }
+        assert found_core
+    }
+}
+
+test "analyzer: pre-expands classpath macros in destructuring :or defaults and multi-arity letfn, and discards partial failing registrars" {
+    provide { std.sys.MemFs } {
+        let root = "/proj_an_rev"
+        std.sys.Fs.make_dir_all("$root/src/acme")?
+        std.sys.Fs.write_atomic(
+            "$root/src/acme/reg.cljc",
+            "(ns acme.reg)\n(defn register! [_k _s] nil)\n#?(:clj (defmacro def [k s] `(register! ~k ~s)))\n",
+        )?
+        std.sys.Fs.write_atomic(
+            "$root/src/acme/m.cljc",
+            """
+            (ns acme.m (:require [acme.reg :as reg]))
+            #?(:clj (defmacro default-num [] 77))
+            (defn partial-bad-reg! [tag]
+              (reg/def (keyword "acme.c" (name tag)) :int)
+              (StringBuilder. "boom"))
+            """,
+        )?
+        let app_src = """
+        (ns acme.app (:require [acme.m :as m :refer [default-num]]))
+        (defn ^:export compute [{:keys [a] :or {a (m/default-num)}}]
+          (let [{:as default-num :acme/keys [b] :or {b (default-num :fallback)}} {:fallback 10}]
+            (letfn [(helper ([x] (+ x (m/default-num)))
+                            ([x y] (+ x y (m/default-num))))]
+              (helper a b))))
+        """
+        std.sys.Fs.write_atomic("$root/src/acme/app.cljs", app_src)?
+
+        let cp = cljs_ts.classpath.Classpath.from_entries(root, ["src"])
+        let cfg = cljs_ts.project_config.ProjectConfig.default()
+        let _ = cfg.malli_registry_ns.insert("acme.reg")
+        let _ = cfg.schema_registrars.insert("acme.m/partial-bad-reg!")
+        let _ = cfg.schema_registrars.insert("acme.m/nonexistent-reg!")
+        let env = cljs_ts.clj_eval.MacroEnv.with_malli_namespaces(root, [], cfg.malli_defn_ns, cfg.malli_registry_ns)
+
+        let units = cljs_ts.ns_graph.load_reachable_graph(cp, ["acme.app"], ["cljs", "cljs-release"])?
+        for u in move units {
+            if u.ns == "acme.app" {
+                let ir = analyze_unit_with_env(move u, cfg, cp, mut env)
+                assert ir.diagnostics.len() == 0
+                // Ensure `acme.m/default-num` was expanded everywhere and never leaked as a runtime VarRef
+                for i in 0..ir.exprs.nodes.len() {
+                    if ir.exprs.nodes[i].kind is .VarRef { ns, name } {
+                        assert !(ns == "acme.m" && name == "default-num")
+                    }
+                }
+            }
+        }
+
+        // Now test partial failing registrar + missing configured registrar: must discard partial schema_defs and record Phase.MacroExpand errors
+        std.sys.Fs.write_atomic(
+            "$root/src/acme/bad_reg_app.cljs",
+            "(ns acme.bad-reg-app (:require [acme.m :as m]))\n(m/partial-bad-reg! :broken)\n(m/nonexistent-reg! :missing)\n",
+        )?
+        let cp2 = cljs_ts.classpath.Classpath.from_entries(root, ["src"])
+        let units2 = cljs_ts.ns_graph.load_reachable_graph(cp2, ["acme.bad-reg-app"], ["cljs", "cljs-release"])?
+        for u2 in move units2 {
+            if u2.ns == "acme.bad-reg-app" {
+                let ir2 = analyze_unit_with_env(move u2, cfg, cp2, mut env)
+                assert ir2.schema_defs.len() == 0
+                assert ir2.diagnostics.len() == 2
+                assert ir2.diagnostics[0].severity == cljs_ts.span.Severity.Error
+                assert ir2.diagnostics[1].severity == cljs_ts.span.Severity.Error
+            }
+        }
     }
 }

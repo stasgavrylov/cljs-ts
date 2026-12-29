@@ -47,8 +47,9 @@ Add or tighten Malli schemas on `^:export` ClojureScript definitions so `cljs_ts
    node <cljs-ts-repo>/verify/check_exports.mjs <out-dir> --node-modules <project-dir>/node_modules
    node <cljs-ts-repo>/verify/check_dts.mjs <out-dir> --project <project-dir>
    ```
-   If the target project runs runtime Malli instrumentation (`malli.experimental/defn` or custom `*.malli/defn`) or frontend `tsc` / unit tests, run the affected tests to confirm runtime validation accepts real values.
+   If the target project runs runtime Malli instrumentation (`malli.experimental/defn` or custom `:malli {:defn-namespaces [...]}` wrappers) or frontend `tsc` / unit tests, run the affected tests to confirm runtime validation accepts real values.
 
-## Full syntax reference
+## Project setup and full syntax reference
 
-See [`../../docs/malli-typescript.md`](../../docs/malli-typescript.md) (or [`docs/malli-typescript.md`](https://github.com/stasgavrylov/cljs-ts/blob/main/docs/malli-typescript.md) when this skill is installed standalone) for the complete table of supported Malli primitives, bare predicates, sequence expressions (`:cat`, `:catn`, `:?`, `:*`), `:merge` overrides, `Input_*` nullable parameter aliases, and compiler flags.
+- For initial `cljs_ts` project setup, `cljs-ts.edn` configuration (`:malli`, `:macro-paths`, `:schema-registrars`, `:open-unions`, `:opaque`), and host-JVM macro shimming, see [`../cljs-ts-integrate/SKILL.md`](../cljs-ts-integrate/SKILL.md).
+- See [`../../docs/malli-typescript.md`](../../docs/malli-typescript.md) (or [`docs/malli-typescript.md`](https://github.com/stasgavrylov/cljs-ts/blob/main/docs/malli-typescript.md) when this skill is installed standalone) for the complete table of supported Malli primitives, bare predicates, sequence expressions (`:cat`, `:catn`, `:?`, `:*`), `:merge` overrides, `Input_*` nullable parameter aliases, and compiler flags.

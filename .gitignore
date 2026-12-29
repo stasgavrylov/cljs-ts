@@ -1,5 +1,6 @@
 # Blood compiler store and build outputs
 .blood/
+.worktrees/
 cljs_ts
 out/
 

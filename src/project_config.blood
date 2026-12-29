@@ -1,0 +1,326 @@
+namespace cljs_ts.project_config
+
+pub struct ConfigError {
+    message: str
+}
+
+pub struct OpenUnionRule {
+    target: str
+    member_ns: str
+    dispatch_key: str = ""
+}
+
+pub struct ProjectConfig {
+    macro_paths: Vec<str> = []
+    malli_defn_ns: Set<str> = Set.new()
+    malli_registry_ns: Set<str> = Set.new()
+    schema_registrars: Set<str> = Set.new()
+    open_unions: Vec<OpenUnionRule> = []
+    opaque_schemas: Vec<str> = []
+    module_prefix: str = "cljs"
+    shared_dts_name: str = "cljs.shared.d.ts"
+    readonly_dts: Option<bool> = .None
+    emit_source_maps: Option<bool> = .None
+}
+
+pub fn ProjectConfig.default() -> ProjectConfig {
+    let defn_ns: Set<str> = Set.new()
+    let _ = defn_ns.insert("malli.experimental")
+    let reg_ns: Set<str> = Set.new()
+    let _ = reg_ns.insert("malli.registry")
+    ProjectConfig {
+        malli_defn_ns: move defn_ns
+        malli_registry_ns: move reg_ns
+    }
+}
+
+priv fn push_unique_str(mut xs: Vec<str>, val: str) {
+    if val.is_empty() { return }
+    for i in 0..xs.len() {
+        if xs[i] == val { return }
+    }
+    xs.push(val.clone())
+}
+
+priv fn form_ident_str(pool: cljs_ts.edn.FormPool, id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx >= pool.nodes.len() { return .None }
+    match pool.nodes[idx].kind {
+        .Keyword { ns, name, .. } => {
+            if ns.is_empty() { .Some(name.clone()) } else { .Some("$ns/$name") }
+        }
+        .Symbol { ns, name } => {
+            if ns.is_empty() { .Some(name.clone()) } else { .Some("$ns/$name") }
+        }
+        .Str { val } => .Some(val.clone())
+        _ => .None
+    }
+}
+
+priv fn form_coll_items(pool: cljs_ts.edn.FormPool, id: u32) -> Vec<u32> {
+    let idx = id.to_u64()
+    if idx >= pool.nodes.len() { return [] }
+    match pool.nodes[idx].kind {
+        .Vector { items } | .List { items } | .Set { items } => items.clone()
+        _ => []
+    }
+}
+
+priv fn apply_config_map(
+    pool: cljs_ts.edn.FormPool,
+    map_id: u32,
+    mut cfg: ProjectConfig,
+) fails { ConfigError } {
+    let idx = map_id.to_u64()
+    if idx >= pool.nodes.len() || !(pool.nodes[idx].kind is .Map { .. }) {
+        fail ConfigError { message: "cljs-ts configuration root must be an EDN map" }
+    }
+    if pool.map_get_kw(map_id, "", "macro-paths") is .Some(mp_id) {
+        let items = form_coll_items(pool, mp_id)
+        for i in 0..items.len() {
+            if pool.str_val(items[i]) is .Some(p) {
+                push_unique_str(mut cfg.macro_paths, p)
+            }
+        }
+    }
+    if pool.map_get_kw(map_id, "", "malli") is .Some(malli_id) {
+        if pool.map_get_kw(malli_id, "", "defn-namespaces") is .Some(dn_id) {
+            let items = form_coll_items(pool, dn_id)
+            for i in 0..items.len() {
+                if form_ident_str(pool, items[i]) is .Some(ns) {
+                    let _ = cfg.malli_defn_ns.insert(ns)
+                }
+            }
+        }
+        if pool.map_get_kw(malli_id, "", "registry-namespaces") is .Some(rn_id) {
+            let items = form_coll_items(pool, rn_id)
+            for i in 0..items.len() {
+                if form_ident_str(pool, items[i]) is .Some(ns) {
+                    let _ = cfg.malli_registry_ns.insert(ns)
+                }
+            }
+        }
+    }
+    if pool.map_get_kw(map_id, "", "schema-registrars") is .Some(sr_id) {
+        let items = form_coll_items(pool, sr_id)
+        for i in 0..items.len() {
+            if form_ident_str(pool, items[i]) is .Some(fq) {
+                let _ = cfg.schema_registrars.insert(fq)
+            }
+        }
+    }
+    if pool.map_get_kw(map_id, "", "open-unions") is .Some(ou_id) {
+        let items = form_coll_items(pool, ou_id)
+        for i in 0..items.len() {
+            let rule_id = items[i]
+            let target = if pool.map_get_kw(rule_id, "", "target") is .Some(tid) {
+                form_ident_str(pool, tid) ?? ""
+            } else { "" }
+            let member_ns = if pool.map_get_kw(rule_id, "", "member-ns") is .Some(mid) {
+                form_ident_str(pool, mid) ?? ""
+            } else { "" }
+            let dispatch_key = if pool.map_get_kw(rule_id, "", "dispatch-key") is .Some(did) {
+                form_ident_str(pool, did) ?? ""
+            } else { "" }
+            if !target.is_empty() && !member_ns.is_empty() {
+                cfg.open_unions.push(OpenUnionRule { target, member_ns, dispatch_key })
+            }
+        }
+    }
+    if pool.map_get_kw(map_id, "", "opaque") is .Some(op_id) {
+        let items = form_coll_items(pool, op_id)
+        for i in 0..items.len() {
+            if form_ident_str(pool, items[i]) is .Some(fq) {
+                push_unique_str(mut cfg.opaque_schemas, fq)
+            }
+        }
+    }
+    if pool.map_get_kw(map_id, "", "dts") is .Some(dts_id) {
+        if pool.map_get_kw(dts_id, "", "module-prefix") is .Some(mp_id) {
+            if form_ident_str(pool, mp_id) is .Some(mp) {
+                cfg.module_prefix = mp
+            }
+        }
+        if pool.map_get_kw(dts_id, "", "shared-dts") is .Some(sd_id) {
+            let .Some(sd) = pool.str_val(sd_id) else {
+                fail ConfigError { message: ":dts :shared-dts must be a non-empty filename string" }
+            }
+            if !cljs_ts.incremental.is_safe_shared_dts_filename(sd) {
+                fail ConfigError {
+                    message: "invalid :shared-dts filename '$sd': must be a plain .d.ts filename without path separators, '..', or control characters"
+                }
+            }
+            cfg.shared_dts_name = sd
+        }
+        if pool.map_get_kw(dts_id, "", "readonly") is .Some(ro_id) {
+            if ro_id.to_u64() < pool.nodes.len() {
+                if pool.nodes[ro_id.to_u64()].kind is .Bool { val } {
+                    cfg.readonly_dts = .Some(val)
+                }
+            }
+        }
+    }
+    if pool.map_get_kw(map_id, "", "source-map") is .Some(sm_id) {
+        if sm_id.to_u64() < pool.nodes.len() {
+            if pool.nodes[sm_id.to_u64()].kind is .Bool { val } {
+                cfg.emit_source_maps = .Some(val)
+            }
+        }
+    }
+}
+
+pub fn load_project_config(
+    project_dir: str,
+    explicit_config_path: str,
+    shadow_txt: str,
+) -> ProjectConfig needs { std.sys.Fs } fails { ConfigError } {
+    let cfg = ProjectConfig.default()
+
+    if !shadow_txt.trim().is_empty() {
+        let pool = cljs_ts.edn.FormPool.new()
+        let sforms_opt: Option<Vec<u32>> = try {
+            .Some(cljs_ts.reader.read_all(shadow_txt, 0, ["clj"], mut pool)?)
+        } catch {
+            cljs_ts.reader.ReadError { .. } => .None
+        }
+        if sforms_opt is .Some(sforms) && sforms.len() > 0 {
+            if pool.map_get_kw(sforms[0], "", "cljs-ts") is .Some(sub_id) {
+                apply_config_map(pool, sub_id, mut cfg)?
+            }
+        }
+    }
+
+    let cfg_path = if !explicit_config_path.is_empty() {
+        explicit_config_path.clone()
+    } else {
+        std.path.join(project_dir, "cljs-ts.edn")
+    }
+    let has_cfg = if !explicit_config_path.is_empty() {
+        true
+    } else {
+        std.sys.Fs.exists(cfg_path) ?? false
+    }
+    if has_cfg {
+        let txt = std.sys.Fs.read_text(cfg_path) catch {
+            std.sys.IoError { .. } => {
+                fail ConfigError { message: "cannot read $cfg_path" }
+            }
+            Malformed { .. } => {
+                fail ConfigError { message: "invalid UTF-8 in $cfg_path" }
+            }
+        }
+        let pool = cljs_ts.edn.FormPool.new()
+        let forms = cljs_ts.reader.read_all(txt, 0, ["clj"], mut pool) catch {
+            cljs_ts.reader.ReadError { message, span } => {
+                fail ConfigError {
+                    message: "parse error in $cfg_path:${span.line}:${span.col}: $message"
+                }
+            }
+        }
+        if forms.len() > 0 {
+            apply_config_map(pool, forms[0], mut cfg)?
+        }
+    }
+    cfg
+}
+
+test "ProjectConfig defaults include standard malli namespaces and zero project-specific rules" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proj")?
+        let cfg = load_project_config("/proj", "", "{:builds {:app {:entries [acme.core]}}}")?
+        assert cfg.malli_defn_ns.contains("malli.experimental")
+        assert cfg.malli_registry_ns.contains("malli.registry")
+        assert cfg.malli_defn_ns.len() == 1
+        assert cfg.malli_registry_ns.len() == 1
+        assert cfg.opaque_schemas.len() == 0
+        assert cfg.open_unions.len() == 0
+        assert cfg.schema_registrars.len() == 0
+        assert cfg.module_prefix == "cljs"
+        assert cfg.shared_dts_name == "cljs.shared.d.ts"
+    }
+}
+
+test "load_project_config merges shadow-cljs.edn :cljs-ts with cljs-ts.edn overrides" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proj")?
+        let shadow_txt = """
+        {:builds {:app {:entries [acme.core]}}
+         :cljs-ts {:opaque [acme.schema/base-handle]
+                   :dts {:shared-dts "shadow.shared.d.ts"
+                         :readonly true}}}
+        """
+        let edn_txt = """
+        {:macro-paths ["dev/macro-shims"]
+         :malli {:defn-namespaces [acme.util.malli]
+                 :registry-namespaces [acme.util.malli.registry]}
+         :schema-registrars [acme.clause/define-clause acme.clause/define-tuple-clause]
+         :open-unions [{:target :acme.schema/clause
+                        :member-ns "acme.clause"
+                        :dispatch-key :kind}]
+         :opaque [acme.schema/query]
+         :dts {:module-prefix "compiled/cljs"
+               :shared-dts "acme.shared.d.ts"}
+         :source-map true}
+        """
+        std.sys.Fs.write_atomic("/proj/cljs-ts.edn", edn_txt)?
+        let cfg = load_project_config("/proj", "", shadow_txt)?
+        assert cfg.macro_paths.len() == 1 && cfg.macro_paths[0] == "dev/macro-shims"
+        assert cfg.malli_defn_ns.contains("malli.experimental")
+        assert cfg.malli_defn_ns.contains("acme.util.malli")
+        assert cfg.malli_registry_ns.contains("malli.registry")
+        assert cfg.malli_registry_ns.contains("acme.util.malli.registry")
+        assert cfg.schema_registrars.contains("acme.clause/define-clause")
+        assert cfg.schema_registrars.contains("acme.clause/define-tuple-clause")
+        assert cfg.open_unions.len() == 1
+        assert cfg.open_unions[0].target == "acme.schema/clause"
+        assert cfg.open_unions[0].member_ns == "acme.clause"
+        assert cfg.open_unions[0].dispatch_key == "kind"
+        assert cfg.opaque_schemas.len() == 2
+        assert cfg.opaque_schemas[0] == "acme.schema/base-handle"
+        assert cfg.opaque_schemas[1] == "acme.schema/query"
+        assert cfg.module_prefix == "compiled/cljs"
+        assert cfg.shared_dts_name == "acme.shared.d.ts"
+        assert cfg.readonly_dts == .Some(true)
+        assert cfg.emit_source_maps == .Some(true)
+    }
+}
+
+test "load_project_config fails cleanly on missing explicit --config or malformed cljs-ts.edn" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proj")?
+        let missing_err = try {
+            let _ = load_project_config("/proj", "/proj/missing.edn", "")?
+            ""
+        } catch {
+            ConfigError { message } => message
+        }
+        assert missing_err.contains("cannot read") && missing_err.contains("missing.edn")
+
+        std.sys.Fs.write_atomic("/proj/cljs-ts.edn", "{:opaque [unclosed")?
+        let parse_err = try {
+            let _ = load_project_config("/proj", "", "")?
+            ""
+        } catch {
+            ConfigError { message } => message
+        }
+        assert parse_err.contains("cljs-ts.edn")
+
+        std.sys.Fs.write_atomic("/proj/cljs-ts.edn", "{:dts {:shared-dts \"../escape.d.ts\"}}")?
+        let trav_err = try {
+            let _ = load_project_config("/proj", "", "")?
+            ""
+        } catch {
+            ConfigError { message } => message
+        }
+        assert trav_err.contains("shared-dts")
+
+        std.sys.Fs.write_atomic("/proj/cljs-ts.edn", "{:dts {:shared-dts \"/tmp/escape.d.ts\"}}")?
+        let abs_err = try {
+            let _ = load_project_config("/proj", "", "")?
+            ""
+        } catch {
+            ConfigError { message } => message
+        }
+        assert abs_err.contains("shared-dts")
+    }
+}
