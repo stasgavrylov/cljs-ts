@@ -76,11 +76,18 @@ blood build --release --opt 3 -o ./cljs_ts
 ## Usage
 
 ```bash
+# One-shot compile (defaults to --mode release)
 ./cljs_ts compile \
   --project /path/to/cljs-project \
   --out /path/to/output-dir \
   --source-map \
   --timings
+
+# Incremental watch mode (defaults to --mode dev; keeps classpath/JARs and IRs warm in memory)
+./cljs_ts watch \
+  --project /path/to/cljs-project \
+  --out /path/to/output-dir \
+  --source-map
 ```
 
 ### CLI flags
@@ -89,7 +96,7 @@ blood build --release --opt 3 -o ./cljs_ts
 |---|---|---|
 | `--project DIR` | `.` | Project root containing `shadow-cljs.edn` (and optional `deps.edn`). Aliases: `--root`, `--worktree`. |
 | `--build ID` | `:app` or sole build | Select a build from `:builds` in `shadow-cljs.edn`. Supports `:entries`, `:main`, `:init-fn`, `:exports`, `:exports-var`, `:modules`, and `:node-test` (which discovers matching test namespaces and emits `node-test-runner.js`). |
-| `--mode MODE` | `release` | Build mode (`release` or `dev`). Merges `:release` or `:dev` `:reader-features` and `:closure-defines` overlays from `shadow-cljs.edn`, sets default `goog.DEBUG` (`false` in `release`, `true` in `dev`), and sets `:shadow.build/mode` in macro `&env`. `.d.ts` emission stays enabled by default in both modes. |
+| `--mode MODE` | `release` (`dev` in `watch`) | Build mode (`release` or `dev`). Merges `:release` or `:dev` `:reader-features` and `:closure-defines` overlays from `shadow-cljs.edn`, sets default `goog.DEBUG` (`false` in `release`, `true` in `dev`), and sets `:shadow.build/mode` in macro `&env`. `.d.ts` emission stays enabled by default in both modes. |
 | `--features LIST` | from build/mode | Comma-separated reader conditional features (for example, `cljs-dev` or `cljs-dev,cljs-test`), overriding `:reader-features` from `shadow-cljs.edn` and `cljs-ts.edn`. `:cljs` is always included. |
 | `--define KEY=VAL` | from build/mode | Override a `:closure-defines` / `goog-define` value (for example, `goog.debug.LOGGING_ENABLED=true` or `acme.app/BANNER="dev"`). Repeatable. |
 | `--entry NS` | none | Compile explicit entry namespace(s) instead of reading entries from a build target. Repeatable. |
@@ -103,6 +110,9 @@ blood build --release --opt 3 -o ./cljs_ts
 | `--readonly-dts` | off | Emit `readonly` arrays and `Readonly<...>` objects in `.d.ts` files. Also enabled when `CLJS_TS_READONLY=1` is set. |
 | `--source-map`, `--no-source-map` | off | Enable or disable `<module>.js.map` Source Map v3 files and `//# sourceMappingURL=...` trailers. Disabling removes stale `.js.map` files tracked in `.cljs-ts-manifest.txt`. |
 | `--timings` | off | Print namespace counts, written/skipped/stale file counts, and per-phase millisecond timings. |
+| `--poll-ms MS` | `150` | Watch polling interval in milliseconds (`watch` subcommand only). |
+| `--debounce-ms MS` | `50` | Debounce window in milliseconds for coalescing rapid saves (`watch` subcommand only). |
+| `--max-cycles N` | unlimited | Exit cleanly after `N` rebuild cycles (`watch` subcommand only; `0` runs only the initial build). |
 | `--skill [TOPIC]` | `integrate` | Top-level command (`cljs_ts --skill [integrate\|schemas]`). Print the built-in Markdown agent skill for project setup (`integrate`) or Malli schema authoring (`schemas`) and exit. |
 | `--help`, `-h` | — | Print the CLI usage summary (including `compile` options and `--skill` topics) and exit. |
 | `--version`, `-V` | — | Print the `cljs_ts` version and exit. |

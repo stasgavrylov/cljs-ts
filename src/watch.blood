@@ -1,0 +1,1938 @@
+namespace cljs_ts.watch
+
+@derive(Copy, Eq)
+pub struct FileStamp {
+    modified_ns: i64
+    len: u64
+    inode: u64
+}
+
+pub struct WatchSnapshot {
+    config_files: Map<str, FileStamp>
+    macro_files: Map<str, FileStamp>
+    source_files: Map<str, FileStamp>
+}
+
+pub enum WatchDiff {
+    Unchanged
+    ConfigChanged { paths: Vec<str> }
+    MacroOrTopologyChanged { paths: Vec<str> }
+    SourcesModified { paths: Vec<str> }
+}
+
+pub struct WatchOptions {
+    compile_opts: cljs_ts.CompileOptions = cljs_ts.CompileOptions {}
+    poll_ms: u64 = 150
+    debounce_ms: u64 = 50
+    max_cycles: Option<u64> = .None
+}
+
+pub struct WatchCycleStats {
+    ok: bool
+    kind: str
+    rebuilt_ns: u64
+    total_ns: u64
+    js_written: u64
+    dts_written: u64
+    map_written: u64
+    stale_removed: u64
+    elapsed_ms: u64
+}
+
+pub struct WatchSession {
+    project_dir_raw: str
+    cp_file_raw: str
+    out_dir_raw: str
+    opts: cljs_ts.CompileOptions
+    norm_project_dir: str
+    norm_cp_file: str
+    norm_out_dir: str
+    norm_dts_dir: str
+    norm_cfg_file: str
+    eff_mode: str
+    eff_source_maps: bool
+    eff_emit_dts: bool
+    eff_shared_dts: str
+    readonly_dts: bool
+    is_test_target: bool
+    selected_plan_opt: Option<cljs_ts.shadow_config.BuildPlan>
+    proj_cfg: cljs_ts.project_config.ProjectConfig
+    merged_opaque: Vec<str>
+    merged_defines: Map<str, cljs_ts.project_config.DefineVal>
+    eff_features: Vec<str>
+    base_entries: Vec<str>
+    entries: Vec<str>
+    test_namespaces: Vec<str>
+    cp: cljs_ts.classpath.Classpath
+    macro_env: cljs_ts.clj_eval.MacroEnv
+    irs: Vec<cljs_ts.ir.NsIr>
+    ns_to_idx: Map<str, u64>
+    ns_to_rel_path: Map<str, str>
+    ns_to_disk_path: Map<str, str>
+    disk_path_to_ns: Map<str, str>
+    ns_to_dep_sig: Map<str, str>
+    ns_had_defmacro: Set<str>
+    macro_disk_paths: Set<str>
+    available_ns: Set<str>
+    js_plan: cljs_ts.local_js.LocalJsPlan
+    goog_defines_sorted: Vec<(str, cljs_ts.project_config.DefineVal)>
+    inlined_resource_paths: Set<str>
+    initial_pre_snap: WatchSnapshot
+    dirty_nss: Set<str>
+    needs_full_rebuild: bool
+    needs_config_reload: bool
+    next_file_id: u32
+    config_paths: Vec<str>
+    macro_dirs: Vec<str>
+    source_dirs: Vec<str>
+    exclude_dirs: Vec<str>
+}
+
+priv fn push_unique_str(mut xs: Vec<str>, s: str) {
+    if s.is_empty() { return }
+    for i in 0..xs.len() {
+        if xs[i] == s { return }
+    }
+    xs.push(s.clone())
+}
+
+priv fn resolve_against_pwd(p: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if p.starts_with("/") {
+        return std.path.normalize(p)
+    }
+    let pwd = std.sys.Env.var("PWD") ?? ""
+    if pwd.starts_with("/") {
+        return std.path.normalize(std.path.join(pwd, p))
+    }
+    let fs_cwd = std.sys.Fs.resolve(".") ?? ""
+    if fs_cwd.starts_with("/") {
+        return std.path.normalize(std.path.join(fs_cwd, p))
+    }
+    std.path.normalize(p)
+}
+
+priv fn dirs_share_physical_id(dir_a: str, dir_b: str) -> bool needs { std.sys.Fs } {
+    if dir_a == dir_b { return true }
+    let ra = std.sys.Fs.resolve(dir_a) catch { std.sys.IoError { .. } => dir_a.clone() }
+    let rb = std.sys.Fs.resolve(dir_b) catch { std.sys.IoError { .. } => dir_b.clone() }
+    ra == rb
+}
+
+priv fn insert_define_canonical(
+    mut m: Map<str, cljs_ts.project_config.DefineVal>,
+    k: str,
+    dv: cljs_ts.project_config.DefineVal,
+) {
+    let ck = cljs_ts.project_config.canonicalize_define_key(k)
+    m.insert(ck, dv.clone())
+}
+
+priv fn write_stdout_line(s: str) needs { std.sys.Stdio } {
+    let line = "$s\n"
+    let _ = try {
+        std.sys.Stdio.write_out_no_sigpipe(line)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn stat_file_stamp(path: str) -> Option<FileStamp> needs { std.sys.Fs } {
+    let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(path)?) } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(st) = st_opt else { return .None }
+    if !(st.kind is .File) {
+        return .None
+    }
+    .Some(FileStamp {
+        modified_ns: st.modified.ns
+        len: st.len
+        inode: st.inode
+    })
+}
+
+priv fn path_is_excluded(path: str, exclude_dirs: Vec<str>) -> bool {
+    let norm = std.path.normalize(path)
+    for i in 0..exclude_dirs.len() {
+        let ex = exclude_dirs[i]
+        if ex.is_empty() { continue }
+        if norm == ex { return true }
+        let prefix = if ex.ends_with("/") { ex.clone() } else { "$ex/" }
+        if norm.starts_with(prefix) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_watched_macro_ext(name: str) -> bool {
+    name.ends_with(".clj") || name.ends_with(".cljc") || name.ends_with(".cljs") || name.ends_with(".edn")
+}
+
+priv fn is_watched_source_ext(name: str) -> bool {
+    name.ends_with(".cljs") || name.ends_with(".cljc") ||
+    name.ends_with(".js") || name.ends_with(".mjs") || name.ends_with(".cjs")
+}
+
+priv fn scan_dir_recursive(
+    dir: str,
+    is_macro_dir: bool,
+    exclude_dirs: Vec<str>,
+    mut macro_files: Map<str, FileStamp>,
+    mut source_files: Map<str, FileStamp>,
+) needs { std.sys.Fs } {
+    let norm_dir = std.path.normalize(dir)
+    if path_is_excluded(norm_dir, exclude_dirs) {
+        return
+    }
+    let entries = try { std.sys.Fs.list(norm_dir)? } catch {
+        std.sys.IoError { .. } => return
+    }
+    for i in 0..entries.len() {
+        let name = entries[i].name.clone()
+        if name.starts_with(".") || name == "node_modules" || name == ".shadow-cljs" {
+            continue
+        }
+        let full = std.path.normalize(std.path.join(norm_dir, name))
+        if path_is_excluded(full, exclude_dirs) {
+            continue
+        }
+        if entries[i].kind is .Dir {
+            scan_dir_recursive(full, is_macro_dir, exclude_dirs, mut macro_files, mut source_files)
+        } else if is_macro_dir {
+            if is_watched_macro_ext(name) {
+                if stat_file_stamp(full) is .Some(st) {
+                    macro_files.insert(full, st)
+                }
+            }
+        } else if name.ends_with(".clj") {
+            if stat_file_stamp(full) is .Some(st) {
+                macro_files.insert(full, st)
+            }
+        } else if is_watched_source_ext(name) {
+            if stat_file_stamp(full) is .Some(st) {
+                source_files.insert(full, st)
+            }
+        }
+    }
+}
+
+pub fn scan_watch_snapshot(
+    config_paths: Vec<str>,
+    macro_dirs: Vec<str>,
+    source_dirs: Vec<str>,
+    exclude_dirs: Vec<str>,
+) -> WatchSnapshot needs { std.sys.Fs } {
+    let norm_excludes: Vec<str> = []
+    for i in 0..exclude_dirs.len() {
+        if !exclude_dirs[i].is_empty() {
+            push_unique_str(mut norm_excludes, std.path.normalize(exclude_dirs[i]))
+        }
+    }
+    let config_files: Map<str, FileStamp> = Map.new()
+    for i in 0..config_paths.len() {
+        let raw = config_paths[i]
+        if raw.is_empty() { continue }
+        let p = std.path.normalize(raw)
+        if p.ends_with(".cpcache") {
+            let cp_entries = try { std.sys.Fs.list(p)? } catch { std.sys.IoError { .. } => [] }
+            for ci in 0..cp_entries.len() {
+                if cp_entries[ci].name.ends_with(".cp") {
+                    let full = std.path.normalize(std.path.join(p, cp_entries[ci].name))
+                    if stat_file_stamp(full) is .Some(st) {
+                        config_files.insert(full, st)
+                    }
+                }
+            }
+        } else if stat_file_stamp(p) is .Some(st) {
+            config_files.insert(p, st)
+        }
+    }
+
+    let macro_files: Map<str, FileStamp> = Map.new()
+    let source_files: Map<str, FileStamp> = Map.new()
+    for i in 0..macro_dirs.len() {
+        if !macro_dirs[i].is_empty() {
+            scan_dir_recursive(macro_dirs[i], true, norm_excludes, mut macro_files, mut source_files)
+        }
+    }
+    for i in 0..source_dirs.len() {
+        if !source_dirs[i].is_empty() {
+            scan_dir_recursive(source_dirs[i], false, norm_excludes, mut macro_files, mut source_files)
+        }
+    }
+    WatchSnapshot { config_files, macro_files, source_files }
+}
+
+priv fn diff_stamp_maps(
+    prev: Map<str, FileStamp>,
+    next: Map<str, FileStamp>,
+) -> (Vec<str>, bool) {
+    let changed: Vec<str> = []
+    let topology_changed = false
+    let next_keys = next.keys_view()
+    for i in 0..next_keys.len() {
+        let k = next_keys[i]
+        let nst_opt = next.lookup(k)
+        let pst_opt = prev.lookup(k)
+        match (pst_opt, nst_opt) {
+            (.None, .Some(_)) => {
+                topology_changed = true
+                changed.push(k.clone())
+            }
+            (.Some(pst), .Some(nst)) => {
+                if pst != nst {
+                    changed.push(k.clone())
+                }
+            }
+            _ => ()
+        }
+    }
+    let prev_keys = prev.keys_view()
+    for i in 0..prev_keys.len() {
+        let k = prev_keys[i]
+        if !next.contains(k) {
+            topology_changed = true
+            changed.push(k.clone())
+        }
+    }
+    changed.sort()
+    (changed, topology_changed)
+}
+
+pub fn diff_watch_snapshots(prev: WatchSnapshot, next: WatchSnapshot) -> WatchDiff {
+    let (cfg_changed, _) = diff_stamp_maps(prev.config_files, next.config_files)
+    if cfg_changed.len() > 0 {
+        return WatchDiff.ConfigChanged { paths: cfg_changed }
+    }
+    let (mac_changed, _) = diff_stamp_maps(prev.macro_files, next.macro_files)
+    if mac_changed.len() > 0 {
+        return WatchDiff.MacroOrTopologyChanged { paths: mac_changed }
+    }
+    let (src_changed, src_topo) = diff_stamp_maps(prev.source_files, next.source_files)
+    if src_changed.len() > 0 {
+        if src_topo {
+            return WatchDiff.MacroOrTopologyChanged { paths: src_changed }
+        }
+        return WatchDiff.SourcesModified { paths: src_changed }
+    }
+    WatchDiff.Unchanged
+}
+
+priv fn compute_dep_signature(
+    decl: cljs_ts.ns_graph.NsDecl,
+    inlined_resources: Vec<(str, str)>,
+) -> str {
+    let b = std.bytes.Bytes.with_capacity(256)
+    let reqs = decl.req_ns.clone()
+    reqs.sort()
+    for i in 0..reqs.len() {
+        b.push_str("r:")
+        b.push_str(reqs[i])
+        b.push_byte('\n')
+    }
+    let mreqs = decl.require_macros.clone()
+    mreqs.sort()
+    for i in 0..mreqs.len() {
+        b.push_str("m:")
+        b.push_str(mreqs[i])
+        b.push_byte('\n')
+    }
+    let nreqs: Vec<str> = []
+    for i in 0..decl.npm_requires.len() {
+        nreqs.push(decl.npm_requires[i].pkg.clone())
+    }
+    nreqs.sort()
+    for i in 0..nreqs.len() {
+        b.push_str("n:")
+        b.push_str(nreqs[i])
+        b.push_byte('\n')
+    }
+    let res_keys: Vec<str> = []
+    for i in 0..inlined_resources.len() {
+        res_keys.push(inlined_resources[i].0.clone())
+    }
+    res_keys.sort()
+    for i in 0..res_keys.len() {
+        b.push_str("i:")
+        b.push_str(res_keys[i])
+        b.push_byte('\n')
+    }
+    b.to_str() ?? ""
+}
+
+priv fn empty_fail_stats(kind: str, elapsed_ms: u64, total_ns: u64) -> WatchCycleStats {
+    WatchCycleStats {
+        ok: false
+        kind: kind.clone()
+        rebuilt_ns: 0
+        total_ns
+        js_written: 0
+        dts_written: 0
+        map_written: 0
+        stale_removed: 0
+        elapsed_ms
+    }
+}
+
+priv struct WatchRootPaths {
+    project_dir: str
+    cp_file: str
+    cfg_file: str
+    out_dir: str
+    dts_dir: str
+}
+
+priv fn build_watch_roots(
+    paths: WatchRootPaths,
+    proj_cfg: cljs_ts.project_config.ProjectConfig,
+    cp: cljs_ts.classpath.Classpath,
+) -> (Vec<str>, Vec<str>, Vec<str>, Vec<str>) {
+    let config_paths: Vec<str> = []
+    push_unique_str(mut config_paths, std.path.join(paths.project_dir, "shadow-cljs.edn"))
+    push_unique_str(mut config_paths, std.path.join(paths.project_dir, "cljs-ts.edn"))
+    push_unique_str(mut config_paths, std.path.join(paths.project_dir, "deps.edn"))
+    push_unique_str(mut config_paths, std.path.join(paths.project_dir, "project.clj"))
+    if !paths.cfg_file.is_empty() {
+        push_unique_str(mut config_paths, paths.cfg_file)
+    }
+    if !paths.cp_file.is_empty() {
+        push_unique_str(mut config_paths, paths.cp_file)
+    } else {
+        push_unique_str(mut config_paths, std.path.join(paths.project_dir, ".cpcache"))
+    }
+
+    let macro_dirs: Vec<str> = []
+    for i in 0..proj_cfg.macro_paths.len() {
+        let raw = proj_cfg.macro_paths[i].trim()
+        if raw.is_empty() { continue }
+        let full = if raw.starts_with("/") {
+            std.path.normalize(raw)
+        } else {
+            std.path.normalize(std.path.join(paths.project_dir, raw))
+        }
+        push_unique_str(mut macro_dirs, full)
+    }
+
+    let source_dirs: Vec<str> = []
+    for i in 0..cp.disk_roots.len() {
+        push_unique_str(mut source_dirs, cp.disk_roots[i])
+    }
+
+    let exclude_dirs: Vec<str> = []
+    push_unique_str(mut exclude_dirs, paths.out_dir)
+    push_unique_str(mut exclude_dirs, paths.dts_dir)
+    (config_paths, macro_dirs, source_dirs, exclude_dirs)
+}
+
+priv fn load_session_config(
+    project_dir: str,
+    cp_file: str,
+    out_dir: str,
+    opts: cljs_ts.CompileOptions,
+) -> Option<WatchSession> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let raw_mode = opts.mode.trim()
+    let stripped_mode = if raw_mode.starts_with(":") {
+        let v: view str = raw_mode[1..raw_mode.len()]
+        v.to_owned()
+    } else {
+        raw_mode
+    }
+    let eff_mode = if stripped_mode.is_empty() { "dev" } else { stripped_mode }
+    if eff_mode != "release" && eff_mode != "dev" {
+        std.sys.Stdio.eprintln("error: invalid --mode '$eff_mode' (expected 'release' or 'dev')")
+        return .None
+    }
+
+    let norm_project_dir = resolve_against_pwd(project_dir)
+    let norm_out_dir = resolve_against_pwd(out_dir)
+    let norm_cp_file = if cp_file.is_empty() { "" } else { resolve_against_pwd(cp_file) }
+    let norm_cfg_file = if opts.config_file.is_empty() { "" } else { resolve_against_pwd(opts.config_file) }
+
+    let shadow_path = std.path.join(norm_project_dir, "shadow-cljs.edn")
+    let has_shadow = std.sys.Fs.exists(shadow_path) ?? false
+    let shadow_txt = if has_shadow {
+        std.sys.Fs.read_text(shadow_path) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("error: cannot read $shadow_path")
+                return .None
+            }
+            Malformed { .. } => {
+                std.sys.Stdio.eprintln("error: invalid UTF-8 in $shadow_path")
+                return .None
+            }
+        }
+    } else if opts.explicit_entries.is_empty() {
+        std.sys.Stdio.eprintln("error: cannot read $shadow_path")
+        return .None
+    } else {
+        ""
+    }
+
+    let proj_cfg = cljs_ts.project_config.load_project_config(norm_project_dir, norm_cfg_file, shadow_txt) catch {
+        cljs_ts.project_config.ConfigError { message } => {
+            std.sys.Stdio.eprintln("error in cljs-ts configuration: $message")
+            return .None
+        }
+    }
+
+    let eff_source_maps = match opts.source_maps_override {
+        .Some(v) => v
+        .None => if opts.emit_source_maps { true } else { proj_cfg.emit_source_maps ?? false }
+    }
+    let eff_emit_dts = match opts.dts_enabled_override {
+        .Some(v) => v
+        .None => proj_cfg.emit_dts ?? true
+    }
+    let norm_dts_dir = if !opts.dts_out_dir.is_empty() {
+        resolve_against_pwd(opts.dts_out_dir)
+    } else if !proj_cfg.dts_out_dir.is_empty() {
+        if proj_cfg.dts_out_dir.starts_with("/") {
+            std.path.normalize(proj_cfg.dts_out_dir)
+        } else {
+            std.path.normalize(std.path.join(norm_project_dir, proj_cfg.dts_out_dir))
+        }
+    } else {
+        norm_out_dir.clone()
+    }
+    let eff_shared_dts = if !opts.shared_dts_name.is_empty() {
+        if !cljs_ts.incremental.is_safe_shared_dts_filename(opts.shared_dts_name) {
+            std.sys.Stdio.eprintln("error: invalid --shared-dts filename '${opts.shared_dts_name}': must be a plain .d.ts filename without path separators, '..', or control characters")
+            return .None
+        }
+        opts.shared_dts_name.clone()
+    } else {
+        proj_cfg.shared_dts_name.clone()
+    }
+    let merged_opaque: Vec<str> = proj_cfg.opaque_schemas.clone()
+    for oi in 0..opts.extra_opaque.len() {
+        push_unique_str(mut merged_opaque, opts.extra_opaque[oi])
+    }
+
+    let is_test_target = false
+    let extra_paths: Vec<str> = []
+    let base_entries: Vec<str> = []
+    let selected_plan_opt: Option<cljs_ts.shadow_config.BuildPlan> = if !opts.explicit_entries.is_empty() {
+        for i in 0..opts.explicit_entries.len() {
+            push_unique_str(mut base_entries, opts.explicit_entries[i])
+        }
+        .None
+    } else {
+        let plan = if eff_mode == "release" {
+            cljs_ts.shadow_config.resolve_build_plan(shadow_txt, opts.build_id) catch {
+                cljs_ts.shadow_config.ConfigError { message } => {
+                    std.sys.Stdio.eprintln("error in shadow-cljs.edn: $message")
+                    return .None
+                }
+            }
+        } else {
+            cljs_ts.shadow_config.resolve_build_plan_for_mode(shadow_txt, opts.build_id, eff_mode) catch {
+                cljs_ts.shadow_config.ConfigError { message } => {
+                    std.sys.Stdio.eprintln("error in shadow-cljs.edn: $message")
+                    return .None
+                }
+            }
+        }
+        is_test_target = plan.is_test_target
+        for i in 0..plan.extra_paths.len() {
+            extra_paths.push(plan.extra_paths[i].clone())
+        }
+        for i in 0..plan.entries.len() {
+            push_unique_str(mut base_entries, plan.entries[i])
+        }
+        .Some(plan)
+    }
+
+    if eff_emit_dts {
+        for ei in 0..base_entries.len() {
+            let entry_dts = "${cljs_ts.munge.munge_ns(base_entries[ei])}.d.ts"
+            if eff_shared_dts == entry_dts {
+                std.sys.Stdio.eprintln("error: --shared-dts filename '$eff_shared_dts' collides with entry declaration file '$entry_dts'")
+                return .None
+            }
+        }
+    }
+
+    let aliases: Vec<str> = if shadow_txt.is_empty() {
+        let fb: Vec<str> = ["cljs"]
+        fb
+    } else {
+        cljs_ts.ns_graph.read_shadow_aliases(shadow_txt) catch {
+            cljs_ts.reader.ReadError { .. } => {
+                let fallback: Vec<str> = ["cljs"]
+                fallback
+            }
+        }
+    }
+
+    let cp = if norm_cp_file.is_empty() {
+        cljs_ts.classpath.Classpath.auto_resolve_with_shadow(norm_project_dir, aliases, shadow_txt, extra_paths) catch {
+            cljs_ts.classpath.CpError { message } => {
+                std.sys.Stdio.eprintln("error resolving classpath: $message")
+                return .None
+            }
+        }
+    } else {
+        cljs_ts.classpath.Classpath.from_cp_file(norm_project_dir, norm_cp_file) catch {
+            cljs_ts.classpath.CpError { message } => {
+                std.sys.Stdio.eprintln("error indexing classpath: $message")
+                return .None
+            }
+        }
+    }
+
+    let entries = base_entries.clone()
+    let test_namespaces: Vec<str> = []
+
+    let eff_features: Vec<str> = ["cljs"]
+    if opts.has_explicit_features || opts.explicit_features.len() > 0 {
+        for fi in 0..opts.explicit_features.len() {
+            push_unique_str(mut eff_features, opts.explicit_features[fi])
+        }
+    } else if proj_cfg.has_features || proj_cfg.features.len() > 0 {
+        for fi in 0..proj_cfg.features.len() {
+            push_unique_str(mut eff_features, proj_cfg.features[fi])
+        }
+    } else if (selected_plan_opt is .Some(plan_f)) && (plan_f.has_reader_features || plan_f.reader_features.len() > 0) {
+        for fi in 0..plan_f.reader_features.len() {
+            push_unique_str(mut eff_features, plan_f.reader_features[fi])
+        }
+    } else if eff_mode == "dev" {
+        push_unique_str(mut eff_features, "cljs-dev")
+    } else {
+        push_unique_str(mut eff_features, "cljs-release")
+    }
+
+    let merged_defines: Map<str, cljs_ts.project_config.DefineVal> = Map.new()
+    if eff_mode == "dev" {
+        insert_define_canonical(mut merged_defines, "goog.DEBUG", cljs_ts.project_config.DefineVal.Bool { val: true })
+    }
+    if selected_plan_opt is .Some(plan_d) {
+        let pkeys = plan_d.closure_defines.keys_view()
+        for di in 0..pkeys.len() {
+            let dk = pkeys[di].clone()
+            if plan_d.closure_defines.lookup(dk) is .Some(dv) {
+                insert_define_canonical(mut merged_defines, dk, dv)
+            }
+        }
+    }
+    let ckeys = proj_cfg.closure_defines.keys_view()
+    for di in 0..ckeys.len() {
+        let dk = ckeys[di].clone()
+        if proj_cfg.closure_defines.lookup(dk) is .Some(dv) {
+            insert_define_canonical(mut merged_defines, dk, dv)
+        }
+    }
+    for di in 0..opts.cli_defines.len() {
+        insert_define_canonical(mut merged_defines, opts.cli_defines[di].0.clone(), opts.cli_defines[di].1.clone())
+    }
+
+    let goog_define_keys: Vec<str> = []
+    let md_keys = merged_defines.keys_view()
+    for di in 0..md_keys.len() {
+        if md_keys[di].starts_with("goog.") {
+            goog_define_keys.push(md_keys[di].clone())
+        }
+    }
+    goog_define_keys.sort()
+    let goog_defines_sorted: Vec<(str, cljs_ts.project_config.DefineVal)> = []
+    for di in 0..goog_define_keys.len() {
+        let gk = goog_define_keys[di].clone()
+        if merged_defines.lookup(gk) is .Some(gv) {
+            goog_defines_sorted.push((gk, gv))
+        }
+    }
+
+    let readonly_dts = opts.readonly_dts || (proj_cfg.readonly_dts ?? false) || (std.sys.Env.var("CLJS_TS_READONLY") ?? "") != ""
+    let (config_paths, macro_dirs, source_dirs, exclude_dirs) = build_watch_roots(
+        WatchRootPaths {
+            project_dir: norm_project_dir.clone()
+            cp_file: norm_cp_file.clone()
+            cfg_file: norm_cfg_file.clone()
+            out_dir: norm_out_dir.clone()
+            dts_dir: norm_dts_dir.clone()
+        },
+        proj_cfg,
+        cp,
+    )
+    let macro_env = cljs_ts.clj_eval.MacroEnv.with_malli_namespaces(
+        norm_project_dir,
+        proj_cfg.macro_paths,
+        proj_cfg.malli_defn_ns,
+        proj_cfg.malli_registry_ns,
+    )
+    macro_env.set_build_mode_dev(eff_mode == "dev")
+    macro_env.set_cljs_features(eff_features)
+
+    .Some(WatchSession {
+        project_dir_raw: project_dir.clone()
+        cp_file_raw: cp_file.clone()
+        out_dir_raw: out_dir.clone()
+        opts: opts.clone()
+        norm_project_dir
+        norm_cp_file
+        norm_out_dir
+        norm_dts_dir
+        norm_cfg_file
+        eff_mode
+        eff_source_maps
+        eff_emit_dts
+        eff_shared_dts
+        readonly_dts
+        is_test_target
+        selected_plan_opt
+        proj_cfg
+        merged_opaque
+        merged_defines
+        eff_features
+        base_entries
+        entries
+        test_namespaces
+        cp
+        macro_env
+        irs: []
+        ns_to_idx: Map.new()
+        ns_to_rel_path: Map.new()
+        ns_to_disk_path: Map.new()
+        disk_path_to_ns: Map.new()
+        ns_to_dep_sig: Map.new()
+        ns_had_defmacro: Set.new()
+        macro_disk_paths: Set.new()
+        available_ns: Set.new()
+        js_plan: cljs_ts.local_js.LocalJsPlan {
+            resolved_specs: Map.new()
+            emitted_files: []
+            goog_namespaces: []
+        }
+        goog_defines_sorted
+        inlined_resource_paths: Set.new()
+        initial_pre_snap: WatchSnapshot {
+            config_files: Map.new()
+            macro_files: Map.new()
+            source_files: Map.new()
+        }
+        dirty_nss: Set.new()
+        needs_full_rebuild: true
+        needs_config_reload: false
+        next_file_id: 1
+        config_paths
+        macro_dirs
+        source_dirs
+        exclude_dirs
+    })
+}
+
+priv fn emit_dts_and_cleanup(
+    mut sess: WatchSession,
+    current_js: Set<str>,
+    current_js_list: Vec<str>,
+    current_maps: Set<str>,
+    current_maps_list: Vec<str>,
+    mut prev_manifest: cljs_ts.incremental.BuildManifest,
+) -> Option<(u64, u64)> needs { std.sys.Fs, std.sys.Stdio } {
+    if sess.eff_emit_dts && sess.norm_dts_dir != sess.norm_out_dir {
+        let _ = try { std.sys.Fs.make_dir_all(sess.norm_dts_dir)? } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("error creating dts output directory: ${sess.norm_dts_dir}")
+                return .None
+            }
+        }
+    }
+    let separate_dts_dir = sess.norm_dts_dir != sess.norm_out_dir && !dirs_share_physical_id(sess.norm_out_dir, sess.norm_dts_dir)
+    let prev_sep_dts = if separate_dts_dir && (std.sys.Fs.exists(sess.norm_dts_dir) ?? false) {
+        cljs_ts.incremental.load_dts_only_manifest(sess.norm_dts_dir)
+    } else {
+        []
+    }
+    let current_dts: Set<str> = Set.new()
+    let current_dts_list: Vec<str> = []
+    let dts_written: u64 = 0
+    if sess.eff_emit_dts {
+        let dts_out = cljs_ts.ts_dts.emit_all_dts_with_env(
+            sess.irs,
+            sess.entries,
+            cljs_ts.ts_dts.DtsOptions {
+                readonly: sess.readonly_dts
+                shared_dts_name: sess.eff_shared_dts.clone()
+                extra_opaque: sess.merged_opaque.clone()
+            },
+            sess.proj_cfg.open_unions,
+            sess.cp,
+            mut sess.macro_env,
+        )
+        for i in 0..dts_out.files.len() {
+            let f = dts_out.files[i]
+            let p = std.path.join(sess.norm_dts_dir, f.filename)
+            let wrote = try { cljs_ts.incremental.write_if_changed(p, f.content)? } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("error: failed to write $p")
+                    return .None
+                }
+            }
+            if wrote { dts_written += 1 }
+            let _ = current_dts.insert(f.filename.clone())
+            current_dts_list.push(f.filename.clone())
+        }
+        let manifest_path = std.path.join(sess.norm_dts_dir, "cljs-dts-modules.txt")
+        let m_wrote = try { cljs_ts.incremental.write_if_changed(manifest_path, dts_out.manifest_txt)? } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("error: failed to write $manifest_path")
+                return .None
+            }
+        }
+        if m_wrote { dts_written += 1 }
+    }
+
+    let stale_removed = if separate_dts_dir {
+        let r_out = cljs_ts.incremental.cleanup_stale(
+            sess.norm_out_dir,
+            prev_manifest,
+            current_js,
+            Set.new(),
+            current_maps,
+        )
+        cljs_ts.incremental.save_manifest(sess.norm_out_dir, current_js_list, [], current_maps_list)
+        let r_dts = if sess.eff_emit_dts || prev_sep_dts.len() > 0 {
+            let rd = cljs_ts.incremental.cleanup_stale_dts_only(sess.norm_dts_dir, prev_sep_dts, current_dts)
+            cljs_ts.incremental.save_dts_only_manifest(sess.norm_dts_dir, current_dts_list)
+            rd
+        } else {
+            0u64
+        }
+        r_out + r_dts
+    } else {
+        let orphan_dts = cljs_ts.incremental.load_dts_only_manifest(sess.norm_out_dir)
+        for oi in 0..orphan_dts.len() {
+            push_unique_str(mut prev_manifest.dts_files, orphan_dts[oi])
+        }
+        let r = cljs_ts.incremental.cleanup_stale(
+            sess.norm_out_dir,
+            prev_manifest,
+            current_js,
+            current_dts,
+            current_maps,
+        )
+        cljs_ts.incremental.save_manifest(sess.norm_out_dir, current_js_list, current_dts_list, current_maps_list)
+        cljs_ts.incremental.remove_dts_only_manifest(sess.norm_out_dir)
+        r
+    }
+    .Some((dts_written, stale_removed))
+}
+
+priv fn add_macro_ns_disk_path(
+    cp: cljs_ts.classpath.Classpath,
+    macro_ns: str,
+    mut out: Set<str>,
+) {
+    if cp.resolve_macros(macro_ns) is .Some(mrel) {
+        let mfull = cp.full_disk_path_of(mrel)
+        if !mfull.is_empty() {
+            let _ = out.insert(std.path.normalize(mfull))
+        }
+    }
+}
+
+priv fn refresh_macro_disk_paths(mut sess: WatchSession) {
+    let macro_disk_paths: Set<str> = Set.new()
+    let loaded_mns = sess.macro_env.loaded_macro_namespaces()
+    for mi in 0..loaded_mns.len() {
+        add_macro_ns_disk_path(sess.cp, loaded_mns[mi], mut macro_disk_paths)
+    }
+    for i in 0..sess.irs.len() {
+        for ri in 0..sess.irs[i].decl.require_macros.len() {
+            add_macro_ns_disk_path(sess.cp, sess.irs[i].decl.require_macros[ri], mut macro_disk_paths)
+        }
+    }
+    sess.macro_disk_paths = move macro_disk_paths
+}
+
+priv fn run_full_build(
+    mut sess: WatchSession,
+    kind: str,
+) -> WatchCycleStats needs { std.sys.Fs, std.sys.Stdio } {
+    let t0 = std.perf.now_ns()
+
+    // Reset entries to base entries (re-discover test namespaces on disk if this is a test target)
+    let entries = sess.base_entries.clone()
+    let test_namespaces: Vec<str> = []
+    if sess.selected_plan_opt is .Some(plan) && plan.is_test_target {
+        let disk_nss = sess.cp.discover_disk_namespaces()
+        let picked_tests = cljs_ts.shadow_config.select_test_namespaces(plan, disk_nss)
+        push_unique_str(mut entries, "cljs.test")
+        for i in 0..picked_tests.len() {
+            test_namespaces.push(picked_tests[i].clone())
+            push_unique_str(mut entries, picked_tests[i])
+        }
+    }
+    sess.test_namespaces = move test_namespaces
+
+    let units = cljs_ts.ns_graph.load_reachable_graph(sess.cp, entries, sess.eff_features) catch {
+        cljs_ts.ns_graph.GraphError { message } => {
+            std.sys.Stdio.eprintln("error loading namespace graph: $message")
+            sess.needs_full_rebuild = true
+            return empty_fail_stats(kind, (std.perf.now_ns() - t0) / 1_000_000, sess.irs.len())
+        }
+    }
+
+    let js_plan = cljs_ts.local_js.LocalJsPlan {
+        resolved_specs: Map.new()
+        emitted_files: []
+        goog_namespaces: []
+    }
+    for step in 0..17 {
+        let js_reqs: Vec<(str, str)> = []
+        let existing_set: Set<str> = Set.new()
+        for ui in 0..units.len() {
+            let _ = existing_set.insert(units[ui].ns.clone())
+            for ni in 0..units[ui].decl.npm_requires.len() {
+                let (base_pkg, _) = cljs_ts.local_js.split_npm_spec(units[ui].decl.npm_requires[ni].pkg)
+                if cljs_ts.local_js.is_relative_js_spec(base_pkg) {
+                    js_reqs.push((units[ui].disk_dir.clone(), base_pkg))
+                }
+            }
+        }
+        js_plan = cljs_ts.local_js.plan_local_js_modules(js_reqs, sess.norm_project_dir, sess.norm_out_dir)
+        if step == 16 || js_plan.goog_namespaces.len() == 0 {
+            break
+        }
+        let added_goog = false
+        for gi in 0..js_plan.goog_namespaces.len() {
+            let canon_gns = cljs_ts.ns_graph.canonicalize_cljs_ns(js_plan.goog_namespaces[gi])
+            if !canon_gns.is_empty() && !existing_set.contains(canon_gns) {
+                push_unique_str(mut entries, canon_gns)
+                added_goog = true
+            }
+        }
+        if !added_goog {
+            break
+        }
+        units = cljs_ts.ns_graph.load_reachable_graph(sess.cp, entries, sess.eff_features) catch {
+            cljs_ts.ns_graph.GraphError { message } => {
+                std.sys.Stdio.eprintln("error loading namespace graph: $message")
+                sess.needs_full_rebuild = true
+                return empty_fail_stats(kind, (std.perf.now_ns() - t0) / 1_000_000, sess.irs.len())
+            }
+        }
+    }
+
+    let available_ns: Set<str> = Set.new()
+    let ns_to_rel_path: Map<str, str> = Map.new()
+    let ns_to_disk_path: Map<str, str> = Map.new()
+    let disk_path_to_ns: Map<str, str> = Map.new()
+    let ns_to_dep_sig: Map<str, str> = Map.new()
+    let ns_had_defmacro: Set<str> = Set.new()
+    let inlined_resource_paths: Set<str> = Set.new()
+
+    let macro_env = cljs_ts.clj_eval.MacroEnv.with_malli_namespaces(
+        sess.norm_project_dir,
+        sess.proj_cfg.macro_paths,
+        sess.proj_cfg.malli_defn_ns,
+        sess.proj_cfg.malli_registry_ns,
+    )
+    macro_env.set_build_mode_dev(sess.eff_mode == "dev")
+    macro_env.set_cljs_features(sess.eff_features)
+
+    for ui in 0..units.len() {
+        let uns = units[ui].ns.clone()
+        let _ = available_ns.insert(uns.clone())
+        ns_to_rel_path.insert(uns.clone(), units[ui].rel_path.clone())
+        let full_disk = sess.cp.full_disk_path_of(units[ui].rel_path)
+        if !full_disk.is_empty() {
+            let norm_fp = std.path.normalize(full_disk)
+            ns_to_disk_path.insert(uns.clone(), norm_fp.clone())
+            disk_path_to_ns.insert(norm_fp, uns.clone())
+        }
+        ns_to_dep_sig.insert(uns.clone(), compute_dep_signature(units[ui].decl, units[ui].inlined_resources))
+        if units[ui].source_text.contains("defmacro") {
+            let _ = ns_had_defmacro.insert(uns.clone())
+        }
+        for ri in 0..units[ui].inlined_resources.len() {
+            let base_dir = if !units[ui].disk_dir.is_empty() { units[ui].disk_dir } else { sess.norm_project_dir }
+            let raw_res = units[ui].inlined_resources[ri].0
+            let full_res = if raw_res.starts_with("/") {
+                std.path.normalize(raw_res)
+            } else {
+                std.path.normalize(std.path.join(base_dir, raw_res))
+            }
+            let _ = inlined_resource_paths.insert(full_res)
+        }
+        if !units[ui].is_closure_js {
+            macro_env.preload_source(units[ui].rel_path, units[ui].source_text)
+        }
+    }
+
+    let unit_count = units.len()
+    let irs: Vec<cljs_ts.ir.NsIr> = Vec.with_capacity(unit_count)
+    let has_errors = false
+    for u in move units {
+        let ir = if sess.merged_defines.len() == 0 {
+            cljs_ts.analyzer.analyze_unit_with_env(move u, sess.proj_cfg, sess.cp, mut macro_env)
+        } else {
+            cljs_ts.analyzer.analyze_unit_with_env_and_defines(move u, sess.proj_cfg, sess.merged_defines, sess.cp, mut macro_env)
+        }
+        for di in 0..ir.diagnostics.len() {
+            let d = ir.diagnostics[di]
+            std.sys.Stdio.eprintln(d.format())
+            if d.severity == cljs_ts.span.Severity.Error {
+                has_errors = true
+            }
+        }
+        irs.push(move ir)
+    }
+    if has_errors {
+        sess.needs_full_rebuild = true
+        return empty_fail_stats(kind, (std.perf.now_ns() - t0) / 1_000_000, sess.irs.len())
+    }
+
+    let _ = try { std.sys.Fs.make_dir_all(sess.norm_out_dir)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("error creating output directory: ${sess.norm_out_dir}")
+            return empty_fail_stats(kind, (std.perf.now_ns() - t0) / 1_000_000, sess.irs.len())
+        }
+    }
+
+    let prev_manifest = cljs_ts.incremental.load_manifest(sess.norm_out_dir)
+    let js_written: u64 = 0
+    let map_written: u64 = 0
+    let current_js: Set<str> = Set.new()
+    let current_js_list: Vec<str> = []
+    let current_maps: Set<str> = Set.new()
+    let current_maps_list: Vec<str> = []
+
+    let rt_path = std.path.join(sess.norm_out_dir, "cljs_rt.js")
+    let rt_js = if sess.goog_defines_sorted.len() == 0 {
+        cljs_ts.cljs_rt_js.emit_runtime_js()
+    } else {
+        cljs_ts.cljs_rt_js.emit_runtime_js_with_defines(sess.goog_defines_sorted)
+    }
+    let rt_wrote = try { cljs_ts.incremental.write_if_changed(rt_path, rt_js)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("error: failed to write $rt_path")
+            return empty_fail_stats(kind, (std.perf.now_ns() - t0) / 1_000_000, sess.irs.len())
+        }
+    }
+    if rt_wrote { js_written += 1 }
+    let _ = current_js.insert("cljs_rt.js")
+    current_js_list.push("cljs_rt.js")
+
+    for li in 0..js_plan.emitted_files.len() {
+        let lf = js_plan.emitted_files[li]
+        let lpath = std.path.join(sess.norm_out_dir, lf.filename)
+        let lwrote = try { cljs_ts.incremental.write_if_changed(lpath, lf.content)? } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("error: failed to write $lpath")
+                return empty_fail_stats(kind, (std.perf.now_ns() - t0) / 1_000_000, sess.irs.len())
+            }
+        }
+        if lwrote { js_written += 1 }
+        let _ = current_js.insert(lf.filename.clone())
+        current_js_list.push(lf.filename.clone())
+    }
+
+    let ns_to_idx: Map<str, u64> = Map.new()
+    for i in 0..irs.len() {
+        ns_to_idx.insert(irs[i].ns.clone(), i)
+        let mfile = cljs_ts.munge.munge_ns(irs[i].ns)
+        let js_name = "$mfile.js"
+        let js_path = std.path.join(sess.norm_out_dir, js_name)
+        let emitted = if js_plan.resolved_specs.len() == 0 {
+            cljs_ts.js_codegen.emit_module_js(irs[i], available_ns, js_name, sess.eff_source_maps)
+        } else {
+            cljs_ts.js_codegen.emit_module_js_with_local_map(
+                irs[i],
+                available_ns,
+                js_plan.resolved_specs,
+                js_name,
+                sess.eff_source_maps,
+            )
+        }
+        let wrote = try { cljs_ts.incremental.write_if_changed(js_path, emitted.js)? } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("error: failed to write $js_path")
+                return empty_fail_stats(kind, (std.perf.now_ns() - t0) / 1_000_000, sess.irs.len())
+            }
+        }
+        if wrote { js_written += 1 }
+        let _ = current_js.insert(js_name.clone())
+        current_js_list.push(js_name.clone())
+
+        if emitted.source_map is .Some(map_json) {
+            let map_name = "${js_name}.map"
+            let map_path = std.path.join(sess.norm_out_dir, map_name)
+            let mwrote = try { cljs_ts.incremental.write_if_changed(map_path, map_json)? } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("error: failed to write $map_path")
+                    return empty_fail_stats(kind, (std.perf.now_ns() - t0) / 1_000_000, sess.irs.len())
+                }
+            }
+            if mwrote { map_written += 1 }
+            let _ = current_maps.insert(map_name.clone())
+            current_maps_list.push(map_name)
+        }
+    }
+
+    if sess.is_test_target {
+        let runner_name = "node-test-runner.js"
+        let runner_path = std.path.join(sess.norm_out_dir, runner_name)
+        let runner_js = cljs_ts.shadow_config.emit_node_test_runner_js(".", sess.test_namespaces)
+        let rwrote = try { cljs_ts.incremental.write_if_changed(runner_path, runner_js)? } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("error: failed to write $runner_path")
+                return empty_fail_stats(kind, (std.perf.now_ns() - t0) / 1_000_000, sess.irs.len())
+            }
+        }
+        if rwrote { js_written += 1 }
+        let _ = current_js.insert(runner_name.clone())
+        current_js_list.push(runner_name)
+    }
+
+    sess.entries = move entries
+    sess.macro_env = move macro_env
+    sess.irs = move irs
+    sess.ns_to_idx = move ns_to_idx
+    sess.ns_to_rel_path = move ns_to_rel_path
+    sess.ns_to_disk_path = move ns_to_disk_path
+    sess.disk_path_to_ns = move disk_path_to_ns
+    sess.ns_to_dep_sig = move ns_to_dep_sig
+    sess.ns_had_defmacro = move ns_had_defmacro
+    sess.available_ns = move available_ns
+    sess.js_plan = move js_plan
+    sess.inlined_resource_paths = move inlined_resource_paths
+    sess.dirty_nss = Set.new()
+    sess.needs_full_rebuild = false
+    sess.needs_config_reload = false
+    sess.next_file_id = (unit_count + 1).to_u32()
+
+    let .Some((dts_written, stale_removed)) = emit_dts_and_cleanup(
+        mut sess,
+        current_js,
+        current_js_list,
+        current_maps,
+        current_maps_list,
+        mut prev_manifest,
+    ) else {
+        refresh_macro_disk_paths(mut sess)
+        return empty_fail_stats(kind, (std.perf.now_ns() - t0) / 1_000_000, sess.irs.len())
+    }
+    refresh_macro_disk_paths(mut sess)
+
+    let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000
+    WatchCycleStats {
+        ok: true
+        kind: kind.clone()
+        rebuilt_ns: sess.irs.len()
+        total_ns: sess.irs.len()
+        js_written
+        dts_written
+        map_written
+        stale_removed
+        elapsed_ms
+    }
+}
+
+pub fn WatchSession.start(
+    project_dir: str,
+    cp_file: str,
+    out_dir: str,
+    opts: cljs_ts.CompileOptions,
+) -> (Option<WatchSession>, WatchCycleStats) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let .Some(sess) = load_session_config(project_dir, cp_file, out_dir, opts) else {
+        return (.None, empty_fail_stats("config-error", 0, 0))
+    }
+    // Capture baseline before reading/compiling sources so edits or creations during compilation
+    // inside already-watched roots are never swallowed.
+    sess.initial_pre_snap = sess.take_snapshot()
+    let st = run_full_build(mut sess, "initial")
+    // Only seed newly discovered inlined resource paths (not files created under existing roots).
+    reconcile_inlined_resources(mut sess.initial_pre_snap, sess)
+    (.Some(move sess), st)
+}
+
+priv fn reconcile_inlined_resources(mut baseline: WatchSnapshot, sess: WatchSession) needs { std.sys.Fs } {
+    let res_paths = sess.inlined_resource_paths.items_view()
+    for i in 0..res_paths.len() {
+        let p = res_paths[i]
+        if !baseline.source_files.contains(p) && !path_is_excluded(p, sess.exclude_dirs) {
+            if stat_file_stamp(p) is .Some(st) {
+                baseline.source_files.insert(p.clone(), st)
+            }
+        }
+    }
+}
+
+pub fn WatchSession.take_snapshot(sess: WatchSession) -> WatchSnapshot needs { std.sys.Fs } {
+    let snap = scan_watch_snapshot(sess.config_paths, sess.macro_dirs, sess.source_dirs, sess.exclude_dirs)
+    let res_paths = sess.inlined_resource_paths.items_view()
+    for i in 0..res_paths.len() {
+        let p = res_paths[i]
+        if !path_is_excluded(p, sess.exclude_dirs) {
+            if stat_file_stamp(p) is .Some(st) {
+                snap.source_files.insert(p.clone(), st)
+            }
+        }
+    }
+    snap
+}
+
+pub fn WatchSession.apply_diff(
+    mut sess: WatchSession,
+    diff: WatchDiff,
+) -> WatchCycleStats needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let t0 = std.perf.now_ns()
+    match diff {
+        .Unchanged => {
+            return WatchCycleStats {
+                ok: true
+                kind: "unchanged"
+                rebuilt_ns: 0
+                total_ns: sess.irs.len()
+                js_written: 0
+                dts_written: 0
+                map_written: 0
+                stale_removed: 0
+                elapsed_ms: 0
+            }
+        }
+        .ConfigChanged { .. } => {
+            let .Some(reloaded) = load_session_config(
+                sess.project_dir_raw,
+                sess.cp_file_raw,
+                sess.out_dir_raw,
+                sess.opts,
+            ) else {
+                sess.needs_config_reload = true
+                return empty_fail_stats("config-reload", (std.perf.now_ns() - t0) / 1_000_000, sess.irs.len())
+            }
+            sess = move reloaded
+            return run_full_build(mut sess, "config-reload")
+        }
+        .MacroOrTopologyChanged { .. } => {
+            if sess.needs_config_reload {
+                let .Some(reloaded) = load_session_config(
+                    sess.project_dir_raw,
+                    sess.cp_file_raw,
+                    sess.out_dir_raw,
+                    sess.opts,
+                ) else {
+                    return empty_fail_stats("config-reload", (std.perf.now_ns() - t0) / 1_000_000, sess.irs.len())
+                }
+                sess = move reloaded
+                return run_full_build(mut sess, "config-reload")
+            }
+            sess.cp.refresh_disk_entries()
+            return run_full_build(mut sess, "macro-or-topology")
+        }
+        .SourcesModified { paths } => {
+            if sess.needs_config_reload {
+                let .Some(reloaded) = load_session_config(
+                    sess.project_dir_raw,
+                    sess.cp_file_raw,
+                    sess.out_dir_raw,
+                    sess.opts,
+                ) else {
+                    return empty_fail_stats("config-reload", (std.perf.now_ns() - t0) / 1_000_000, sess.irs.len())
+                }
+                sess = move reloaded
+                return run_full_build(mut sess, "config-reload")
+            }
+            if sess.needs_full_rebuild {
+                sess.cp.refresh_disk_entries()
+                return run_full_build(mut sess, "full-recovery")
+            }
+
+            let target_nss: Vec<str> = []
+            let escalate_full = for i in 0..paths.len() {
+                let norm_p = std.path.normalize(paths[i])
+                if norm_p.ends_with(".js") || norm_p.ends_with(".mjs") || norm_p.ends_with(".cjs") ||
+                   sess.inlined_resource_paths.contains(norm_p) ||
+                   sess.macro_disk_paths.contains(norm_p) {
+                    break true
+                }
+                if sess.disk_path_to_ns.lookup(norm_p) is .Some(ns) {
+                    push_unique_str(mut target_nss, ns)
+                }
+            } else {
+                false
+            }
+            if escalate_full {
+                return run_full_build(mut sess, "local-js")
+            }
+
+            // Include any previously errored namespaces so they are retried
+            let prev_dirty = sess.dirty_nss.items_view()
+            for i in 0..prev_dirty.len() {
+                push_unique_str(mut target_nss, prev_dirty[i])
+            }
+            if target_nss.len() == 0 {
+                return WatchCycleStats {
+                    ok: true
+                    kind: "noop"
+                    rebuilt_ns: 0
+                    total_ns: sess.irs.len()
+                    js_written: 0
+                    dts_written: 0
+                    map_written: 0
+                    stale_removed: 0
+                    elapsed_ms: (std.perf.now_ns() - t0) / 1_000_000
+                }
+            }
+
+            // Parse changed namespaces and check whether any macro or dependency edge changed
+            let parsed_units: Vec<cljs_ts.ns_graph.ParsedUnit> = []
+            let parsed_sources: Vec<(str, str)> = []
+            let parse_failed = false
+            for ti in 0..target_nss.len() {
+                let ns = target_nss[ti]
+                let .Some(rel_path) = sess.ns_to_rel_path.lookup(ns) else {
+                    escalate_full = true
+                    break
+                }
+                let .Some(disk_path) = sess.ns_to_disk_path.lookup(ns) else {
+                    escalate_full = true
+                    break
+                }
+                let new_src = std.sys.Fs.read_text(disk_path) catch {
+                    std.sys.IoError { .. } => {
+                        escalate_full = true
+                        break
+                    }
+                    Malformed { .. } => {
+                        std.sys.Stdio.eprintln("error: invalid UTF-8 in $disk_path")
+                        let _ = sess.dirty_nss.insert(ns.clone())
+                        parse_failed = true
+                        continue
+                    }
+                }
+                if sess.macro_env.has_loaded_ns(ns) ||
+                   sess.ns_had_defmacro.contains(ns) ||
+                   new_src.contains("defmacro") {
+                    escalate_full = true
+                    break
+                }
+                let fid = sess.next_file_id
+                sess.next_file_id += 1
+                let unit = cljs_ts.ns_graph.parse_single_unit(
+                    sess.cp,
+                    ns,
+                    rel_path,
+                    new_src,
+                    sess.eff_features,
+                    fid,
+                ) catch {
+                    cljs_ts.ns_graph.GraphError { message } => {
+                        std.sys.Stdio.eprintln("error: $message")
+                        let _ = sess.dirty_nss.insert(ns.clone())
+                        parse_failed = true
+                        continue
+                    }
+                }
+                let new_sig = compute_dep_signature(unit.decl, unit.inlined_resources)
+                let sig_changed = match sess.ns_to_dep_sig.get_view(ns) {
+                    .Some(old_sig) => new_sig != old_sig
+                    .None => !new_sig.is_empty()
+                }
+                if sig_changed {
+                    escalate_full = true
+                    break
+                }
+                parsed_sources.push((rel_path, new_src))
+                parsed_units.push(move unit)
+            }
+
+            if escalate_full {
+                return run_full_build(mut sess, "topology-or-macro")
+            }
+            if parse_failed {
+                // Keep EVERY uncommitted namespace in the batch dirty until a build succeeds.
+                for ti in 0..target_nss.len() {
+                    let _ = sess.dirty_nss.insert(target_nss[ti].clone())
+                }
+                return empty_fail_stats("incremental", (std.perf.now_ns() - t0) / 1_000_000, sess.irs.len())
+            }
+
+            // Analyze ONLY the changed namespaces using the warm MacroEnv + Classpath
+            let new_irs: Vec<cljs_ts.ir.NsIr> = Vec.with_capacity(parsed_units.len())
+            let has_errors = false
+            for u in move parsed_units {
+                let ir = if sess.merged_defines.len() == 0 {
+                    cljs_ts.analyzer.analyze_unit_with_env(move u, sess.proj_cfg, sess.cp, mut sess.macro_env)
+                } else {
+                    cljs_ts.analyzer.analyze_unit_with_env_and_defines(move u, sess.proj_cfg, sess.merged_defines, sess.cp, mut sess.macro_env)
+                }
+                for di in 0..ir.diagnostics.len() {
+                    let d = ir.diagnostics[di]
+                    std.sys.Stdio.eprintln(d.format())
+                    if d.severity == cljs_ts.span.Severity.Error {
+                        has_errors = true
+                    }
+                }
+                new_irs.push(move ir)
+            }
+            if has_errors {
+                // Keep EVERY uncommitted namespace in the batch dirty until a build succeeds.
+                for ti in 0..target_nss.len() {
+                    let _ = sess.dirty_nss.insert(target_nss[ti].clone())
+                }
+                return empty_fail_stats("incremental", (std.perf.now_ns() - t0) / 1_000_000, sess.irs.len())
+            }
+
+            // Commit rebuilt IRs, update preloaded sources, and emit ONLY rebuilt JS/map files
+            for si in 0..parsed_sources.len() {
+                sess.macro_env.update_preloaded_source(parsed_sources[si].0, parsed_sources[si].1)
+            }
+            let rebuilt_count = new_irs.len()
+            let js_written: u64 = 0
+            let map_written: u64 = 0
+            for ir in move new_irs {
+                let ns = ir.ns.clone()
+                let .Some(idx) = sess.ns_to_idx.lookup(ns) else {
+                    return run_full_build(mut sess, "topology-fallback")
+                }
+                let mfile = cljs_ts.munge.munge_ns(ns)
+                let js_name = "$mfile.js"
+                let js_path = std.path.join(sess.norm_out_dir, js_name)
+                let emitted = if sess.js_plan.resolved_specs.len() == 0 {
+                    cljs_ts.js_codegen.emit_module_js(ir, sess.available_ns, js_name, sess.eff_source_maps)
+                } else {
+                    cljs_ts.js_codegen.emit_module_js_with_local_map(
+                        ir,
+                        sess.available_ns,
+                        sess.js_plan.resolved_specs,
+                        js_name,
+                        sess.eff_source_maps,
+                    )
+                }
+                let wrote = try { cljs_ts.incremental.write_if_changed(js_path, emitted.js)? } catch {
+                    std.sys.IoError { .. } => {
+                        std.sys.Stdio.eprintln("error: failed to write $js_path")
+                        return empty_fail_stats("incremental", (std.perf.now_ns() - t0) / 1_000_000, sess.irs.len())
+                    }
+                }
+                if wrote { js_written += 1 }
+                if emitted.source_map is .Some(map_json) {
+                    let map_name = "${js_name}.map"
+                    let map_path = std.path.join(sess.norm_out_dir, map_name)
+                    let mwrote = try { cljs_ts.incremental.write_if_changed(map_path, map_json)? } catch {
+                        std.sys.IoError { .. } => {
+                            std.sys.Stdio.eprintln("error: failed to write $map_path")
+                            return empty_fail_stats("incremental", (std.perf.now_ns() - t0) / 1_000_000, sess.irs.len())
+                        }
+                    }
+                    if mwrote { map_written += 1 }
+                }
+                let _ = try {
+                    let _ = sess.irs.replace(idx, move ir)?
+                    true
+                } catch {
+                    NotFound { .. } => false
+                }
+            }
+            sess.dirty_nss = Set.new()
+
+            // Re-emit .d.ts if enabled (uses full cached IRs + write_if_changed)
+            let dts_written: u64 = 0
+            let stale_removed: u64 = 0
+            if sess.eff_emit_dts {
+                let prev_manifest = cljs_ts.incremental.load_manifest(sess.norm_out_dir)
+                let current_js: Set<str> = Set.new()
+                let current_js_list: Vec<str> = prev_manifest.js_files.clone()
+                for ji in 0..current_js_list.len() {
+                    let _ = current_js.insert(current_js_list[ji].clone())
+                }
+                let current_maps: Set<str> = Set.new()
+                let current_maps_list: Vec<str> = prev_manifest.map_files.clone()
+                for mi in 0..current_maps_list.len() {
+                    let _ = current_maps.insert(current_maps_list[mi].clone())
+                }
+                let .Some((dw, sr)) = emit_dts_and_cleanup(
+                    mut sess,
+                    current_js,
+                    current_js_list,
+                    current_maps,
+                    current_maps_list,
+                    mut prev_manifest,
+                ) else {
+                    return empty_fail_stats("incremental", (std.perf.now_ns() - t0) / 1_000_000, sess.irs.len())
+                }
+                dts_written = dw
+                stale_removed = sr
+            }
+            refresh_macro_disk_paths(mut sess)
+
+            let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000
+            WatchCycleStats {
+                ok: true
+                kind: "incremental"
+                rebuilt_ns: rebuilt_count
+                total_ns: sess.irs.len()
+                js_written
+                dts_written
+                map_written
+                stale_removed
+                elapsed_ms
+            }
+        }
+    }
+}
+
+priv fn signal_received(sig_opt: view Option<std.sys.SignalWatcher>) -> bool needs { std.sys.Signals } {
+    if sig_opt is .Some(sw) {
+        let got: Option<std.sys.Signal> = try { std.sys.Signals.try_recv(sw)? } catch {
+            std.sys.IoError { .. } => .None
+        }
+        return got.is_some()
+    }
+    false
+}
+
+priv fn close_signal_watcher(move sig_opt: Option<std.sys.SignalWatcher>) needs { std.sys.Signals } {
+    match sig_opt {
+        .Some(sw) => {
+            let _ = try {
+                sw.close()?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+        }
+        .None => ()
+    }
+}
+
+priv fn format_cycle_status(st: WatchCycleStats) -> str {
+    if st.ok {
+        "watch: compiled ${st.rebuilt_ns}/${st.total_ns} namespaces (${st.kind}, js=${st.js_written} dts=${st.dts_written} map=${st.map_written} stale=${st.stale_removed}) in ${st.elapsed_ms}ms"
+    } else {
+        "watch: build failed (${st.kind}) in ${st.elapsed_ms}ms — waiting for changes"
+    }
+}
+
+pub fn watch_project(
+    project_dir: str,
+    cp_file: str,
+    out_dir: str,
+    opts: WatchOptions,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Signals } {
+    let (sess_opt, st0) = WatchSession.start(project_dir, cp_file, out_dir, opts.compile_opts)
+    let .Some(sess) = sess_opt else {
+        return 1u8
+    }
+    write_stdout_line(format_cycle_status(st0))
+
+    if opts.max_cycles is .Some(limit0) && limit0 == 0 {
+        return if st0.ok { 0u8 } else { 1u8 }
+    }
+
+    let poll_ms: i64 = if opts.poll_ms == 0 { 10 } else { opts.poll_ms.to_i64() }
+    let debounce_ms: i64 = opts.debounce_ms.to_i64()
+    let prev_snap = sess.initial_pre_snap.clone()
+    write_stdout_line("watch: watching ${sess.source_dirs.len()} source root(s) (mode=${sess.eff_mode}, poll=${poll_ms}ms)...")
+
+    let sig_opt: Option<std.sys.SignalWatcher> = try {
+        .Some(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+
+    let cycles: u64 = 0
+    let shutdown = false
+    while !shutdown {
+        if signal_received(sig_opt) {
+            shutdown = true
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(poll_ms))
+        if signal_received(sig_opt) {
+            shutdown = true
+            break
+        }
+        let cur_snap = sess.take_snapshot()
+        let first_diff = diff_watch_snapshots(prev_snap, cur_snap)
+        if first_diff is .Unchanged {
+            continue
+        }
+        // Debounce rapid multi-file saves (bounded to 5 passes so continuous writes still compile)
+        if debounce_ms > 0 {
+            for _ in 0..5 {
+                std.sys.Clock.sleep(std.time.millis(debounce_ms))
+                if signal_received(sig_opt) {
+                    shutdown = true
+                    break
+                }
+                let next_snap = sess.take_snapshot()
+                let delta = diff_watch_snapshots(cur_snap, next_snap)
+                if delta is .Unchanged {
+                    break
+                }
+                cur_snap = move next_snap
+            }
+        }
+        if shutdown || signal_received(sig_opt) {
+            break
+        }
+        let merged_diff = diff_watch_snapshots(prev_snap, cur_snap)
+        prev_snap = move cur_snap
+        let st = sess.apply_diff(merged_diff)
+        // Seed only newly discovered inlined resource files; leave existing roots untouched so
+        // mid-build creations or edits are always detected on the next poll.
+        reconcile_inlined_resources(mut prev_snap, sess)
+        if st.kind != "noop" && st.kind != "unchanged" {
+            write_stdout_line(format_cycle_status(st))
+            cycles += 1
+            if opts.max_cycles is .Some(limit) && cycles >= limit {
+                break
+            }
+        }
+    }
+
+    close_signal_watcher(move sig_opt)
+    0u8
+}
+
+test "diff_watch_snapshots classifies config, macro/topology, source modification, and unchanged states" {
+    let s1 = FileStamp { modified_ns: 100, len: 10, inode: 1 }
+    let s2 = FileStamp { modified_ns: 200, len: 12, inode: 1 }
+
+    let base_cfg: Map<str, FileStamp> = Map.new()
+    base_cfg.insert("/p/deps.edn", s1)
+    let base_mac: Map<str, FileStamp> = Map.new()
+    base_mac.insert("/p/src/m.clj", s1)
+    let base_src: Map<str, FileStamp> = Map.new()
+    base_src.insert("/p/src/a.cljs", s1)
+    let prev = WatchSnapshot {
+        config_files: base_cfg.clone()
+        macro_files: base_mac.clone()
+        source_files: base_src.clone()
+    }
+
+    assert diff_watch_snapshots(prev, prev) is .Unchanged
+
+    let mod_src = base_src.clone()
+    mod_src.insert("/p/src/a.cljs", s2)
+    let d_src = diff_watch_snapshots(
+        prev,
+        WatchSnapshot { config_files: base_cfg.clone(), macro_files: base_mac.clone(), source_files: mod_src },
+    )
+    assert d_src is .SourcesModified { paths } && paths.len() == 1 && paths[0] == "/p/src/a.cljs"
+
+    let add_src = base_src.clone()
+    add_src.insert("/p/src/b.cljs", s1)
+    let d_add = diff_watch_snapshots(
+        prev,
+        WatchSnapshot { config_files: base_cfg.clone(), macro_files: base_mac.clone(), source_files: add_src },
+    )
+    assert d_add is .MacroOrTopologyChanged { .. }
+
+    let mod_mac = base_mac.clone()
+    mod_mac.insert("/p/src/m.clj", s2)
+    let d_mac = diff_watch_snapshots(
+        prev,
+        WatchSnapshot { config_files: base_cfg.clone(), macro_files: mod_mac, source_files: base_src.clone() },
+    )
+    assert d_mac is .MacroOrTopologyChanged { .. }
+
+    let mod_cfg = base_cfg.clone()
+    mod_cfg.insert("/p/deps.edn", s2)
+    let d_cfg = diff_watch_snapshots(
+        prev,
+        WatchSnapshot { config_files: mod_cfg, macro_files: base_mac, source_files: base_src },
+    )
+    assert d_cfg is .ConfigChanged { paths } && paths.len() == 1 && paths[0] == "/p/deps.edn"
+}
+
+test "scan_watch_snapshot tracks source/macro/config files and excludes out_dir, .git, and node_modules" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("cljs-ts-watch-scan") { root =>
+            std.sys.Fs.make_dir_all(std.path.join(root, "src/demo"))?
+            std.sys.Fs.make_dir_all(std.path.join(root, "shims/demo"))?
+            std.sys.Fs.make_dir_all(std.path.join(root, "src/out"))?
+            std.sys.Fs.make_dir_all(std.path.join(root, "src/node_modules/pkg"))?
+            std.sys.Fs.make_dir_all(std.path.join(root, "src/.git"))?
+
+            let deps = std.path.join(root, "deps.edn")
+            let src_a = std.path.join(root, "src/demo/a.cljs")
+            let mac_m = std.path.join(root, "src/demo/m.clj")
+            let shim_p = std.path.join(root, "shims/demo/perf.cljc")
+            let out_js = std.path.join(root, "src/out/demo.a.js")
+            let nm_js = std.path.join(root, "src/node_modules/pkg/index.js")
+            let git_f = std.path.join(root, "src/.git/HEAD.cljs")
+
+            std.sys.Fs.write_atomic(deps, "{:paths [\"src\"]}\n")?
+            std.sys.Fs.write_atomic(src_a, "(ns demo.a)\n")?
+            std.sys.Fs.write_atomic(mac_m, "(ns demo.m)\n")?
+            std.sys.Fs.write_atomic(shim_p, "(ns demo.perf)\n")?
+            std.sys.Fs.write_atomic(out_js, "module.exports = {};\n")?
+            std.sys.Fs.write_atomic(nm_js, "module.exports = {};\n")?
+            std.sys.Fs.write_atomic(git_f, "(ns bogus)\n")?
+
+            let snap = scan_watch_snapshot(
+                [deps.clone()],
+                [std.path.join(root, "shims")],
+                [std.path.join(root, "src")],
+                [std.path.join(root, "src/out")],
+            )
+            assert snap.config_files.contains(deps)
+            assert snap.source_files.contains(src_a)
+            assert snap.macro_files.contains(mac_m)
+            assert snap.macro_files.contains(shim_p)
+            assert !snap.source_files.contains(out_js)
+            assert !snap.source_files.contains(nm_js)
+            assert !snap.source_files.contains(git_f)
+        }?
+    }
+}
+
+test "WatchSession incrementally rebuilds only a modified leaf namespace and recovers from syntax errors" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("cljs-ts-watch-incr") { root =>
+            let out = std.path.join(root, "out")
+            std.sys.Fs.make_dir_all(std.path.join(root, "src/demo"))?
+            std.sys.Fs.write_atomic(std.path.join(root, "deps.edn"), "{:paths [\"src\"]}\n")?
+            let a_path = std.path.join(root, "src/demo/a.cljs")
+            let b_path = std.path.join(root, "src/demo/b.cljs")
+            std.sys.Fs.write_atomic(a_path, "(ns demo.a)\n(defn helper [x] (+ x 1))\n")?
+            std.sys.Fs.write_atomic(b_path, "(ns demo.b (:require [demo.a :as a]))\n(defn ^:export answer [] (a/helper 41))\n")?
+
+            let opts = cljs_ts.CompileOptions {
+                mode: "dev"
+                explicit_entries: ["demo.b"]
+            }
+            let (sess_opt, st0) = WatchSession.start(root, "", out, opts)
+            assert st0.ok
+            assert st0.total_ns == 2
+            let .Some(sess) = sess_opt else {
+                assert false
+                return
+            }
+            let js_b0 = std.sys.Fs.read_text(std.path.join(out, "demo.b.js"))?
+            assert js_b0.contains("41")
+
+            std.sys.Fs.write_atomic(b_path, "(ns demo.b (:require [demo.a :as a]))\n(defn ^:export answer [] (a/helper 99))\n")?
+            let st1 = sess.apply_diff(WatchDiff.SourcesModified { paths: [b_path.clone()] })
+            assert st1.ok
+            assert st1.rebuilt_ns == 1
+            assert st1.js_written == 1
+            let js_b1 = std.sys.Fs.read_text(std.path.join(out, "demo.b.js"))?
+            assert js_b1.contains("99")
+
+            std.sys.Fs.write_atomic(b_path, "(ns demo.b (:require [demo.a :as a]))\n(defn ^:export answer [] (a/helper 100\n")?
+            let st2 = sess.apply_diff(WatchDiff.SourcesModified { paths: [b_path.clone()] })
+            assert !st2.ok
+            let js_b2 = std.sys.Fs.read_text(std.path.join(out, "demo.b.js"))?
+            assert js_b2.contains("99")
+
+            std.sys.Fs.write_atomic(b_path, "(ns demo.b (:require [demo.a :as a]))\n(defn ^:export answer [] (a/helper 123))\n")?
+            let st3 = sess.apply_diff(WatchDiff.SourcesModified { paths: [b_path] })
+            assert st3.ok
+            let js_b3 = std.sys.Fs.read_text(std.path.join(out, "demo.b.js"))?
+            assert js_b3.contains("123")
+        }?
+    }
+}
+
+test "WatchSession invalidates macro dependents on .clj edit and cleans up stale files on require removal" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("cljs-ts-watch-macro-topo") { root =>
+            let out = std.path.join(root, "out")
+            std.sys.Fs.make_dir_all(std.path.join(root, "src/demo"))?
+            std.sys.Fs.write_atomic(std.path.join(root, "deps.edn"), "{:paths [\"src\"]}\n")?
+            let mac_path = std.path.join(root, "src/demo/mac.clj")
+            let extra_path = std.path.join(root, "src/demo/extra.cljs")
+            let app_path = std.path.join(root, "src/demo/app.cljs")
+            std.sys.Fs.write_atomic(mac_path, "(ns demo.mac)\n(defmacro tag-val [] \"v1-macro\")\n")?
+            std.sys.Fs.write_atomic(extra_path, "(ns demo.extra)\n(def v \"extra-val\")\n")?
+            std.sys.Fs.write_atomic(
+                app_path,
+                "(ns demo.app (:require [demo.extra :as extra]) (:require-macros [demo.mac :as m]))\n(defn ^:export info [] [(m/tag-val) extra/v])\n",
+            )?
+
+            let opts = cljs_ts.CompileOptions {
+                mode: "dev"
+                explicit_entries: ["demo.app"]
+            }
+            let (sess_opt, st0) = WatchSession.start(root, "", out, opts)
+            assert st0.ok
+            let .Some(sess) = sess_opt else {
+                assert false
+                return
+            }
+            assert std.sys.Fs.read_text(std.path.join(out, "demo.app.js"))?.contains("v1-macro")
+            assert std.sys.Fs.exists(std.path.join(out, "demo.extra.js"))?
+
+            std.sys.Fs.write_atomic(mac_path, "(ns demo.mac)\n(defmacro tag-val [] \"v2-macro\")\n")?
+            let st1 = sess.apply_diff(WatchDiff.MacroOrTopologyChanged { paths: [mac_path] })
+            assert st1.ok
+            assert std.sys.Fs.read_text(std.path.join(out, "demo.app.js"))?.contains("v2-macro")
+
+            std.sys.Fs.write_atomic(
+                app_path,
+                "(ns demo.app (:require-macros [demo.mac :as m]))\n(defn ^:export info [] (m/tag-val))\n",
+            )?
+            let st2 = sess.apply_diff(WatchDiff.SourcesModified { paths: [app_path] })
+            assert st2.ok
+            assert st2.stale_removed >= 1
+            assert !(std.sys.Fs.exists(std.path.join(out, "demo.extra.js"))?)
+        }?
+    }
+}
+
+test "watch_project defaults to dev mode reader features and exits cleanly after --max-cycles 0" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("cljs-ts-watch-cli-dev") { root =>
+            let out = std.path.join(root, "out")
+            std.sys.Fs.make_dir_all(std.path.join(root, "src/demo"))?
+            std.sys.Fs.write_atomic(
+                std.path.join(root, "shadow-cljs.edn"),
+                "{:source-paths [\"src\"] :builds {:app {:target :npm-module :output-dir \"out\" :dev {:compiler-options {:reader-features #{:cljs-dev}}} :compiler-options {:reader-features #{:cljs-release}} :entries [demo.main]}}}\n",
+            )?
+            std.sys.Fs.write_atomic(
+                std.path.join(root, "src/demo/main.cljs"),
+                "(ns demo.main)\n(defn ^:export env-label [] #?(:cljs-dev \"DEV_BUILD\" :cljs-release \"RELEASE_BUILD\"))\n",
+            )?
+
+            let rc = cljs_ts.run_cli([
+                "watch",
+                "--project", root.clone(),
+                "--out", out.clone(),
+                "--max-cycles", "0",
+                "--no-dts",
+            ])
+            assert rc == 0u8
+            let js = std.sys.Fs.read_text(std.path.join(out, "demo.main.js"))?
+            assert js.contains("DEV_BUILD")
+            assert !(std.sys.Fs.exists(std.path.join(out, "demo.main.d.ts"))?)
+        }?
+    }
+}
+
+test "WatchSession retains valid edits across a failed multi-file batch and tracks macro-only .cljc files" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("cljs-ts-watch-batch-cljc") { root =>
+            let out = std.path.join(root, "out")
+            std.sys.Fs.make_dir_all(std.path.join(root, "src/demo"))?
+            std.sys.Fs.write_atomic(std.path.join(root, "deps.edn"), "{:paths [\"src\"]}\n")?
+            let a_path = std.path.join(root, "src/demo/a.cljs")
+            let b_path = std.path.join(root, "src/demo/b.cljs")
+            let m_path = std.path.join(root, "src/demo/mac.cljc")
+            std.sys.Fs.write_atomic(m_path, "(ns demo.mac)\n(defmacro label [] \"mac-v1\")\n")?
+            std.sys.Fs.write_atomic(a_path, "(ns demo.a)\n(defn helper [] 10)\n")?
+            std.sys.Fs.write_atomic(
+                b_path,
+                "(ns demo.b (:require [demo.a :as a]) (:require-macros [demo.mac :as m]))\n(defn ^:export out [] [(a/helper) (m/label) 1])\n",
+            )?
+
+            let opts = cljs_ts.CompileOptions {
+                mode: "dev"
+                explicit_entries: ["demo.b"]
+                dts_enabled_override: .Some(false)
+            }
+            let (sess_opt, st0) = WatchSession.start(root, "", out, opts)
+            assert st0.ok
+            let .Some(sess) = sess_opt else {
+                assert false
+                return
+            }
+            assert std.sys.Fs.read_text(std.path.join(out, "demo.a.js"))?.contains("10")
+            assert std.sys.Fs.read_text(std.path.join(out, "demo.b.js"))?.contains("mac-v1")
+
+            // MA-1: Edit both A (valid: 20) and B (syntax error) in one batch, then fix B alone.
+            std.sys.Fs.write_atomic(a_path, "(ns demo.a)\n(defn helper [] 20)\n")?
+            std.sys.Fs.write_atomic(
+                b_path,
+                "(ns demo.b (:require [demo.a :as a]) (:require-macros [demo.mac :as m]))\n(defn ^:export out [] [(a/helper) (m/label) 2\n",
+            )?
+            let st_fail = sess.apply_diff(WatchDiff.SourcesModified { paths: [a_path.clone(), b_path.clone()] })
+            assert !st_fail.ok
+            // Last good output preserved while failing
+            assert std.sys.Fs.read_text(std.path.join(out, "demo.a.js"))?.contains("10")
+
+            // Fixing B alone must ALSO rebuild A because A was uncommitted from the failed batch
+            std.sys.Fs.write_atomic(
+                b_path,
+                "(ns demo.b (:require [demo.a :as a]) (:require-macros [demo.mac :as m]))\n(defn ^:export out [] [(a/helper) (m/label) 2])\n",
+            )?
+            let st_recover = sess.apply_diff(WatchDiff.SourcesModified { paths: [b_path.clone()] })
+            assert st_recover.ok
+            assert st_recover.rebuilt_ns == 2
+            assert std.sys.Fs.read_text(std.path.join(out, "demo.a.js"))?.contains("20")
+            assert std.sys.Fs.read_text(std.path.join(out, "demo.b.js"))?.contains("2")
+
+            // MA-2: Macro-only .cljc file modified (not in req_ns) must invalidate demo.b
+            std.sys.Fs.write_atomic(m_path, "(ns demo.mac)\n(defmacro label [] \"mac-v2\")\n")?
+            let st_mac = sess.apply_diff(WatchDiff.SourcesModified { paths: [m_path] })
+            assert st_mac.ok
+            assert std.sys.Fs.read_text(std.path.join(out, "demo.b.js"))?.contains("mac-v2")
+        }?
+    }
+}
+
+test "WatchSession discovers initially missing configured source dir when created later" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("cljs-ts-watch-missing-dir") { root =>
+            let out = std.path.join(root, "out")
+            std.sys.Fs.make_dir_all(std.path.join(root, "src/demo"))?
+            std.sys.Fs.write_atomic(std.path.join(root, "deps.edn"), "{:paths [\"src\" \"gen\"]}\n")?
+            std.sys.Fs.write_atomic(std.path.join(root, "src/demo/main.cljs"), "(ns demo.main)\n(defn ^:export x [] 1)\n")?
+
+            let opts = cljs_ts.CompileOptions {
+                mode: "dev"
+                explicit_entries: ["demo.main"]
+                dts_enabled_override: .Some(false)
+            }
+            let (sess_opt, st0) = WatchSession.start(root, "", out, opts)
+            assert st0.ok
+            let .Some(sess) = sess_opt else {
+                assert false
+                return
+            }
+            let snap0 = sess.take_snapshot()
+
+            // Create the previously-missing configured `gen/` dir later
+            std.sys.Fs.make_dir_all(std.path.join(root, "gen/demo"))?
+            let gen_file = std.path.join(root, "gen/demo/extra.cljs")
+            std.sys.Fs.write_atomic(gen_file, "(ns demo.extra)\n(def v 77)\n")?
+            let snap1 = sess.take_snapshot()
+            let diff = diff_watch_snapshots(snap0, snap1)
+            assert diff is .MacroOrTopologyChanged { .. }
+        }?
+    }
+}
+
+test "WatchSession tracks macro-only .cljc newly discovered during incremental analysis" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("cljs-ts-watch-incr-mac-discover") { root =>
+            let out = std.path.join(root, "out")
+            std.sys.Fs.make_dir_all(std.path.join(root, "src/demo"))?
+            std.sys.Fs.write_atomic(std.path.join(root, "deps.edn"), "{:paths [\"src\"]}\n")?
+            let m_path = std.path.join(root, "src/demo/mac.cljc")
+            let app_path = std.path.join(root, "src/demo/app.cljs")
+            std.sys.Fs.write_atomic(m_path, "(ns demo.mac)\n(defmacro badge [] \"badge-v1\")\n")?
+            std.sys.Fs.write_atomic(app_path, "(ns demo.app)\n(defn ^:export out [] \"plain\")\n")?
+
+            let opts = cljs_ts.CompileOptions {
+                mode: "dev"
+                explicit_entries: ["demo.app"]
+                dts_enabled_override: .Some(false)
+            }
+            let (sess_opt, st0) = WatchSession.start(root, "", out, opts)
+            assert st0.ok
+            let .Some(sess) = sess_opt else {
+                assert false
+                return
+            }
+
+            // Edit app to invoke fully-qualified macro without changing its ns declaration
+            std.sys.Fs.write_atomic(app_path, "(ns demo.app)\n(defn ^:export out [] (demo.mac/badge))\n")?
+            let st1 = sess.apply_diff(WatchDiff.SourcesModified { paths: [app_path] })
+            assert st1.ok
+            assert std.sys.Fs.read_text(std.path.join(out, "demo.app.js"))?.contains("badge-v1")
+
+            // Now edit macro-only demo/mac.cljc -> must invalidate demo.app and emit badge-v2
+            std.sys.Fs.write_atomic(m_path, "(ns demo.mac)\n(defmacro badge [] \"badge-v2\")\n")?
+            let st2 = sess.apply_diff(WatchDiff.SourcesModified { paths: [m_path] })
+            assert st2.ok
+            assert std.sys.Fs.read_text(std.path.join(out, "demo.app.js"))?.contains("badge-v2")
+        }?
+    }
+}

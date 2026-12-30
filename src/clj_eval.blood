@@ -283,6 +283,40 @@ pub fn MacroEnv.preload_source(mut env: MacroEnv, rel_path: str, src: str) {
     }
 }
 
+pub fn MacroEnv.update_preloaded_source(mut env: MacroEnv, rel_path: str, src: str) {
+    if !rel_path.is_empty() {
+        env.preloaded_sources.insert(rel_path.clone(), src.clone())
+    }
+}
+
+pub fn MacroEnv.has_loaded_ns(env: MacroEnv, ns: str) -> bool {
+    env.loaded.contains(ns) || env.cljs_loaded.contains(ns) || env.macro_name_hints.contains(ns)
+}
+
+pub fn MacroEnv.loaded_macro_namespaces(env: MacroEnv) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let lkeys = env.loaded.keys_view()
+    for i in 0..lkeys.len() {
+        if seen.insert(lkeys[i].clone()) {
+            out.push(lkeys[i].clone())
+        }
+    }
+    let ckeys = env.cljs_loaded.keys_view()
+    for i in 0..ckeys.len() {
+        if seen.insert(ckeys[i].clone()) {
+            out.push(ckeys[i].clone())
+        }
+    }
+    let hkeys = env.macro_name_hints.keys_view()
+    for i in 0..hkeys.len() {
+        if seen.insert(hkeys[i].clone()) {
+            out.push(hkeys[i].clone())
+        }
+    }
+    out
+}
+
 pub fn MacroEnv.set_build_mode_dev(mut env: MacroEnv, is_dev: bool) {
     env.build_mode_dev = is_dev
 }

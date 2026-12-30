@@ -5,8 +5,16 @@ pub enum SourceLoc {
     Jar { jar_index: u64, entry_name: str }
 }
 
+pub enum CpEntrySpec {
+    DiskDir { path: str }
+    JarIndex { jar_index: u64 }
+}
+
 pub struct Classpath {
     root_dir: str
+    disk_roots: Vec<str> = []
+    ordered_entries: Vec<CpEntrySpec> = []
+    disk_override_roots: Vec<str> = []
     jars: Vec<cljs_ts.zip_reader.ZipArchive>
     jar_paths: Vec<str>
     /// Map from relative classpath path (e.g. `example/core.cljs`) to first matching SourceLoc.
@@ -142,6 +150,7 @@ priv fn index_jar_into_cp(mut cp: Classpath, move full: str) needs { std.sys.Fs 
         }
     }
     cp.jars.push(move arch)
+    cp.ordered_entries.push(CpEntrySpec.JarIndex { jar_index: jar_idx })
 }
 
 /// Builds a Classpath index from a project root and a list of directory/JAR entries.
@@ -149,6 +158,9 @@ pub fn Classpath.from_entries(root_dir: str, entries: Vec<str>) -> Classpath nee
     let norm_root = std.path.normalize(root_dir)
     let cp = Classpath {
         root_dir: norm_root.clone()
+        disk_roots: []
+        ordered_entries: []
+        disk_override_roots: []
         jars: []
         jar_paths: []
         files: Map.new()
@@ -162,8 +174,12 @@ pub fn Classpath.from_entries(root_dir: str, entries: Vec<str>) -> Classpath nee
         let full = if raw.starts_with("/") { std.path.normalize(raw) } else { std.path.normalize(std.path.join(norm_root, raw)) }
         if full.ends_with(".jar") {
             index_jar_into_cp(mut cp, move full)
-        } else if std.sys.Fs.exists(full) ?? false {
-            index_dir(full, "", mut cp.files)
+        } else {
+            push_unique_str(mut cp.disk_roots, full)
+            cp.ordered_entries.push(CpEntrySpec.DiskDir { path: full.clone() })
+            if std.sys.Fs.exists(full) ?? false {
+                index_dir(full, "", mut cp.files)
+            }
         }
     }
     cp
@@ -1119,8 +1135,12 @@ pub fn Classpath.auto_resolve_with_shadow(
         let raw = shadow_paths[i].trim()
         if raw.is_empty() { continue }
         let full = if raw.starts_with("/") { std.path.normalize(raw) } else { std.path.normalize(std.path.join(cp.root_dir, raw)) }
-        if (std.sys.Fs.exists(full) ?? false) && !full.ends_with(".jar") {
-            index_dir_prefer_disk(full, "", mut cp.files)
+        if !full.ends_with(".jar") {
+            push_unique_str(mut cp.disk_roots, full)
+            push_unique_str(mut cp.disk_override_roots, full)
+            if std.sys.Fs.exists(full) ?? false {
+                index_dir_prefer_disk(full, "", mut cp.files)
+            }
         }
     }
 
@@ -1346,6 +1366,50 @@ pub fn Classpath.read_source(cp: Classpath, rel_path: str) -> str needs { std.sy
             }
             txt
         }
+    }
+}
+
+/// Re-indexes all local `disk_roots` in exact classpath order while keeping already-loaded JAR
+/// archives warm in memory (zero ZIP re-reading). Restores shadowed JAR entries when a disk file is
+/// deleted and preserves JAR-before-disk precedence for explicit ordered classpaths.
+pub fn Classpath.refresh_disk_entries(mut cp: Classpath) needs { std.sys.Fs } {
+    let refreshed: Map<str, SourceLoc> = Map.new()
+    for i in 0..cp.ordered_entries.len() {
+        match cp.ordered_entries[i] {
+            .DiskDir { path } => {
+                if std.sys.Fs.exists(path) ?? false {
+                    index_dir(path, "", mut refreshed)
+                }
+            }
+            .JarIndex { jar_index } => {
+                if jar_index < cp.jars.len() {
+                    let keys = cp.jars[jar_index].entries.keys_view()
+                    for k in keys {
+                        if !refreshed.contains(k) {
+                            refreshed.insert(k.clone(), SourceLoc.Jar { jar_index, entry_name: k.clone() })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for i in 0..cp.disk_override_roots.len() {
+        let root = cp.disk_override_roots[i]
+        if std.sys.Fs.exists(root) ?? false {
+            index_dir_prefer_disk(root, "", mut refreshed)
+        }
+    }
+    cp.files = move refreshed
+}
+
+/// Returns the full disk path for a local `.Disk` classpath entry, or `""` for JAR/missing entries.
+pub fn Classpath.full_disk_path_of(cp: Classpath, rel_path: str) -> str {
+    let .Some(loc) = cp.files.get_view(rel_path) else {
+        return ""
+    }
+    match loc {
+        .Disk { full_path } => full_path.clone()
+        .Jar { .. } => ""
     }
 }
 

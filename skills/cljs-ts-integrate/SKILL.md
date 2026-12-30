@@ -13,6 +13,8 @@ Set up `cljs_ts` on an existing `shadow-cljs` or `deps.edn` repository with the 
    If `cljs_ts` is not already on `PATH`, add `"github:stasgavrylov/cljs-ts" = "latest"` under `[tools]` in `mise.toml` (or run `mise use github:stasgavrylov/cljs-ts@latest`). Inspect `shadow-cljs.edn` (`:builds`) and `deps.edn`, then run `cljs_ts` directly:
    ```bash
    cljs_ts compile --project <project-dir> --out <out-dir> --timings
+   # Or run an incremental watch loop (defaults to --mode dev):
+   cljs_ts watch --project <project-dir> --out <out-dir> --source-map
    ```
    Pass `--build <id>` when `shadow-cljs.edn` has multiple builds without `:app`, `--mode dev` to merge `:dev` `:reader-features` and `:closure-defines` (both `release` and `dev` emit `.d.ts` by default; pass `--no-dts` to skip declarations on JS-only test runs or `--dts-out <dir>` to separate them), `--features <f1,f2>` or `--define <k=v>` for explicit CLI overrides, or `--entry <ns>` when `shadow-cljs.edn` is absent. Standard ClojureScript projects and pure Clojure `.clj`/`.cljc` `defmacro` definitions on the classpath compile with zero configuration.
 

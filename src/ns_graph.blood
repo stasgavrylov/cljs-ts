@@ -455,6 +455,43 @@ pub struct GraphError {
     message: str
 }
 
+/// Parses a single ClojureScript/CLJC source string into a `ParsedUnit` using the given
+/// classpath metadata, reader features, and `file_id`.
+pub fn parse_single_unit(
+    cp: cljs_ts.classpath.Classpath,
+    ns: str,
+    rel_path: str,
+    src: str,
+    features: Vec<str>,
+    file_id: u32,
+) -> ParsedUnit needs { std.sys.Fs } fails { GraphError } {
+    let source_path = cp.source_display_path(rel_path)
+    let disk_dir = cp.disk_dir_of(rel_path)
+    let source_hash = std.hash.xxh64(src, 0u64)
+    let pool = cljs_ts.edn.FormPool.new()
+    let forms = cljs_ts.reader.read_all(src, file_id, features, mut pool) catch {
+        cljs_ts.reader.ReadError { message, span } => fail GraphError {
+            message: "read error in $ns ($rel_path:${span.line}:${span.col}): $message"
+        }
+    }
+    let decl = parse_ns_decl(pool, forms, ns)
+    pool.resolve_auto_keywords(decl.ns, decl.aliases)
+    let inlined_resources = cljs_ts.local_js.collect_inline_resources(disk_dir, cp.root_dir, pool, forms, decl).into_entries()
+    ParsedUnit {
+        ns: ns.clone()
+        rel_path: rel_path.clone()
+        disk_dir
+        source_path
+        source_text: src.clone()
+        source_hash
+        decl
+        pool
+        forms
+        inlined_resources
+        reader_features: features.clone()
+    }
+}
+
 /// Discovers, reads, and topologically sorts all reachable CLJS namespaces from `entries`.
 pub fn load_reachable_graph(
     cp: cljs_ts.classpath.Classpath,
@@ -522,37 +559,13 @@ pub fn load_reachable_graph(
         let src = cp.read_source(rel_path) catch {
             cljs_ts.classpath.CpError { message } => fail GraphError { message }
         }
-        let source_path = cp.source_display_path(rel_path)
-        let disk_dir = cp.disk_dir_of(rel_path)
-        let source_hash = std.hash.xxh64(src, 0u64)
-        let pool = cljs_ts.edn.FormPool.new()
-        let forms = cljs_ts.reader.read_all(src, next_file_id, features, mut pool) catch {
-            cljs_ts.reader.ReadError { message, span } => fail GraphError {
-                message: "read error in $ns ($rel_path:${span.line}:${span.col}): $message"
-            }
-        }
+        let unit = parse_single_unit(cp, ns, rel_path, src, features, next_file_id)?
         next_file_id += 1
-        let decl = parse_ns_decl(pool, forms, ns)
-        pool.resolve_auto_keywords(decl.ns, decl.aliases)
-        let inlined_resources = cljs_ts.local_js.collect_inline_resources(disk_dir, cp.root_dir, pool, forms, decl).into_entries()
-        for ri in 0..decl.req_ns.len() {
-            let req = decl.req_ns[ri].clone()
+        for ri in 0..unit.decl.req_ns.len() {
+            let req = unit.decl.req_ns[ri].clone()
             if !visited.contains(req) {
                 queue.push(req)
             }
-        }
-        let unit = ParsedUnit {
-            ns: ns.clone()
-            rel_path
-            disk_dir
-            source_path
-            source_text: move src
-            source_hash
-            decl
-            pool
-            forms
-            inlined_resources
-            reader_features: features.clone()
         }
         units_by_ns.insert(ns, move unit)
     }
