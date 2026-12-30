@@ -1839,10 +1839,13 @@ priv fn analyze_expr(
                 if pos < litems.len() && is_map(pool, litems[pos]) { pos += 1 }
                 let disp_e = if pos < litems.len() { analyze_expr(mut a, mut pool, litems[pos], locals) } else { a.exprs.add(cljs_ts.ir.ExprKind.Nil, span) }
                 let hier_e = cljs_ts.ir.NO_EXPR
+                let default_e = cljs_ts.ir.NO_EXPR
                 let k = pos + 1
                 while k + 1 < litems.len() {
                     if pool.is_kw(litems[k], "", "hierarchy") {
                         hier_e = analyze_expr(mut a, mut pool, litems[k + 1], locals)
+                    } else if pool.is_kw(litems[k], "", "default") {
+                        default_e = analyze_expr(mut a, mut pool, litems[k + 1], locals)
                     }
                     k += 2
                 }
@@ -1859,7 +1862,7 @@ priv fn analyze_expr(
                     preserves_kind_form: cljs_ts.edn.NO_FORM
                     span
                 })
-                return a.exprs.add(cljs_ts.ir.ExprKind.DefMulti { name: mname, dispatch_fn: disp_e, hierarchy: hier_e, is_export }, span)
+                return a.exprs.add(cljs_ts.ir.ExprKind.DefMulti { name: mname, dispatch_fn: disp_e, hierarchy: hier_e, default_val: default_e, is_export }, span)
             }
             if head_sym == "defmethod" && litems.len() >= 4 {
                 let multi_e = analyze_expr(mut a, mut pool, litems[1], locals)

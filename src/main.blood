@@ -424,22 +424,6 @@ pub fn compile_project(
         }
     }
 
-    let rt_path = std.path.join(norm_out_dir, "cljs_rt.js")
-    let rt_js = if goog_defines_sorted.len() == 0 {
-        cljs_ts.cljs_rt_js.emit_runtime_js()
-    } else {
-        cljs_ts.cljs_rt_js.emit_runtime_js_with_defines(goog_defines_sorted)
-    }
-    let rt_wrote = try { write_if_changed(rt_path, rt_js)? } catch {
-        std.sys.IoError { .. } => {
-            std.sys.Stdio.eprintln("error: failed to write $rt_path")
-            return 1u8
-        }
-    }
-    if rt_wrote { files_written += 1 } else { files_skipped += 1 }
-    let _ = current_js.insert("cljs_rt.js")
-    current_js_list.push("cljs_rt.js")
-
     // Emit bridged local ESM / goog:* JS modules
     for li in 0..js_plan.emitted_files.len() {
         let lf = js_plan.emitted_files[li]
@@ -455,12 +439,66 @@ pub fn compile_project(
         current_js_list.push(lf.filename.clone())
     }
 
+    let js_bridge_roots: Vec<str> = []
+    for gi in 0..js_plan.goog_namespaces.len() {
+        let canon_gns = cljs_ts.ns_graph.canonicalize_cljs_ns(js_plan.goog_namespaces[gi])
+        if !canon_gns.is_empty() {
+            js_bridge_roots.push(canon_gns)
+        }
+    }
+
+    let release_plan = if eff_mode == "release" && !is_test_target {
+        cljs_ts.release_opt.optimize_release_with_js_roots(mut irs, entries, js_bridge_roots, merged_defines)
+    } else {
+        cljs_ts.release_opt.ReleasePlan.inactive()
+    }
+
+    if release_plan.active && (release_plan.shared_kw_order.len() > 0 || release_plan.shared_lit_order.len() > 0) {
+        let k_name = "cljs_k.js"
+        let k_path = std.path.join(norm_out_dir, k_name)
+        let k_js = cljs_ts.release_opt.emit_shared_constants_js(release_plan)
+        let kwrote = try { write_if_changed(k_path, k_js)? } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("error: failed to write $k_path")
+                return 1u8
+            }
+        }
+        if kwrote { files_written += 1 } else { files_skipped += 1 }
+        let _ = current_js.insert(k_name.clone())
+        current_js_list.push(k_name)
+    }
+
+    let used_goog_long = false
+    let used_goog_events_net = false
+    let used_goog_date = false
+    let used_goog_crypt_uri = false
+    let used_cljs_test = is_test_target
+    for di in 0..goog_defines_sorted.len() {
+        let gk = goog_defines_sorted[di].0
+        if gk.starts_with("goog.math.") { used_goog_long = true }
+        if gk.starts_with("goog.events.") || gk.starts_with("goog.net.") { used_goog_events_net = true }
+        if gk.starts_with("goog.date.") { used_goog_date = true }
+        if gk.starts_with("goog.crypt.") || gk.starts_with("goog.Uri.") { used_goog_crypt_uri = true }
+    }
+
     // Emit all compiled JS modules (and optional .js.map source maps)
     for i in 0..irs.len() {
+        if release_plan.active && !release_plan.live_ns.contains(irs[i].ns) {
+            continue
+        }
         let mfile = cljs_ts.munge.munge_ns(irs[i].ns)
         let js_name = "$mfile.js"
         let js_path = std.path.join(norm_out_dir, js_name)
-        let emitted = if js_plan.resolved_specs.len() == 0 {
+        let emitted = if release_plan.active {
+            cljs_ts.js_codegen.emit_module_js_release(
+                irs[i],
+                available_ns,
+                js_plan.resolved_specs,
+                js_name,
+                eff_source_maps,
+                release_plan,
+            )
+        } else if js_plan.resolved_specs.len() == 0 {
             cljs_ts.js_codegen.emit_module_js(irs[i], available_ns, js_name, eff_source_maps)
         } else {
             cljs_ts.js_codegen.emit_module_js_with_local_map(
@@ -470,6 +508,13 @@ pub fn compile_project(
                 js_name,
                 eff_source_maps,
             )
+        }
+        if release_plan.active {
+            if !used_goog_long && emitted.js.contains("goog.math") { used_goog_long = true }
+            if !used_goog_events_net && (emitted.js.contains("goog.events") || emitted.js.contains("goog.net")) { used_goog_events_net = true }
+            if !used_goog_date && emitted.js.contains("goog.date") { used_goog_date = true }
+            if !used_goog_crypt_uri && (emitted.js.contains("goog.crypt") || emitted.js.contains("goog.Uri") || emitted.js.contains("uri_QMARK_")) { used_goog_crypt_uri = true }
+            if !used_cljs_test && (emitted.js.contains("_register_test_var") || emitted.js.contains("_cljs_test_") || emitted.js.contains("_shadow_test_data")) { used_cljs_test = true }
         }
         let wrote = try { write_if_changed(js_path, emitted.js)? } catch {
             std.sys.IoError { .. } => {
@@ -495,6 +540,33 @@ pub fn compile_project(
             current_maps_list.push(map_name)
         }
     }
+
+    let rt_path = std.path.join(norm_out_dir, "cljs_rt.js")
+    let rt_js = if release_plan.active {
+        cljs_ts.cljs_rt_js.emit_runtime_js_release(
+            goog_defines_sorted,
+            cljs_ts.cljs_rt_js.RuntimeKeepFlags {
+                goog_long: used_goog_long
+                goog_events_net: used_goog_events_net
+                goog_date: used_goog_date
+                goog_crypt_uri: used_goog_crypt_uri
+                cljs_test: used_cljs_test
+            },
+        )
+    } else if goog_defines_sorted.len() == 0 {
+        cljs_ts.cljs_rt_js.emit_runtime_js()
+    } else {
+        cljs_ts.cljs_rt_js.emit_runtime_js_with_defines(goog_defines_sorted)
+    }
+    let rt_wrote = try { write_if_changed(rt_path, rt_js)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("error: failed to write $rt_path")
+            return 1u8
+        }
+    }
+    if rt_wrote { files_written += 1 } else { files_skipped += 1 }
+    let _ = current_js.insert("cljs_rt.js")
+    current_js_list.push("cljs_rt.js")
 
     if is_test_target {
         let runner_name = "node-test-runner.js"

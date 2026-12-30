@@ -1,0 +1,2284 @@
+namespace cljs_ts.release_opt
+
+/// Whole-program release optimization plan consumed by `js_codegen.blood` and `main.blood`.
+/// Computed strictly from `Vec<cljs_ts.ir.NsIr>` in `--mode release` (never for dev/test builds).
+pub struct ReleasePlan {
+    active: bool
+    live_ns: Set<str>
+    live_vars: Set<str>
+    live_multi: Set<str>
+    direct_fn_vars: Set<str>
+    mutated_core_vars: Set<str>
+    private_local_vars: Set<str>
+    mangled_props: Map<str, str>
+    defined_with_init: Set<str>
+    shared_kws: Map<str, str>
+    shared_kw_order: Vec<(str, str)>
+    shared_lits: Map<str, str>
+    shared_lit_order: Vec<(str, str)>
+}
+
+pub fn ReleasePlan.inactive() -> ReleasePlan {
+    ReleasePlan {
+        active: false
+        live_ns: Set.new()
+        live_vars: Set.new()
+        live_multi: Set.new()
+        direct_fn_vars: Set.new()
+        mutated_core_vars: Set.new()
+        private_local_vars: Set.new()
+        mangled_props: Map.new()
+        defined_with_init: Set.new()
+        shared_kws: Map.new()
+        shared_kw_order: []
+        shared_lits: Map.new()
+        shared_lit_order: []
+    }
+}
+
+priv fn fq_key(ns: str, name: str) -> str {
+    "$ns/$name"
+}
+
+priv fn is_pure_core_fn(name: str) -> bool {
+    // Strictly first-order / constructor core functions that never invoke user callbacks
+    // and have no observable side effects when their return value is discarded.
+    match name {
+        "atom" | "volatile!" | "delay" | "partial" | "comp" | "complement" | "constantly" |
+        "juxt" | "fnil" | "every-pred" | "some-fn" | "memoize" | "identity" |
+        "hash-map" | "array-map" | "sorted-map" |
+        "hash-set" | "sorted-set" |
+        "vector" | "list" | "list*" | "set" | "vec" | "seq" | "sequence" |
+        "keyword" | "symbol" | "re-pattern" | "make-hierarchy" | "fn->comparator" |
+        "str" | "name" | "namespace" | "subs" | "format" | "pr-str" | "print-str" |
+        "inc" | "dec" | "+" | "-" | "*" | "/" | "mod" | "rem" | "quot" | "min" | "max" | "abs" |
+        "bit-and" | "bit-or" | "bit-xor" | "bit-not" | "bit-shift-left" | "bit-shift-right" |
+        "unsigned-bit-shift-right" | "bit-shift-right-zero-fill" |
+        "not" | "boolean" | "=" | "not=" | "==" | "<" | "<=" | ">" | ">=" | "identical?" | "compare" |
+        "nil?" | "some?" | "true?" | "false?" | "boolean?" | "number?" | "integer?" | "int?" |
+        "pos-int?" | "nat-int?" | "neg-int?" | "float?" | "double?" | "pos?" | "neg?" | "zero?" |
+        "even?" | "odd?" | "string?" | "keyword?" | "simple-keyword?" | "qualified-keyword?" |
+        "symbol?" | "simple-symbol?" | "qualified-symbol?" | "vector?" | "list?" | "seq?" |
+        "sequential?" | "map?" | "set?" | "coll?" | "associative?" | "counted?" | "indexed?" |
+        "fn?" | "ifn?" | "regexp?" | "uuid?" | "inst?" | "object?" | "array?" | "sorted?" |
+        "get" | "get-in" | "nth" | "first" | "second" | "rest" | "next" | "nfirst" | "fnext" |
+        "nnext" | "ffirst" | "last" | "butlast" | "peek" | "pop" | "count" | "empty" |
+        "empty?" | "not-empty" | "contains?" | "find" | "key" | "val" | "keys" | "vals" |
+        "assoc" | "assoc-in" | "dissoc" | "conj" | "disj" | "cons" | "merge" | "select-keys" |
+        "concat" | "flatten" | "range" | "repeat" | "reverse" | "distinct" | "distinct?" |
+        "dedupe" | "frequencies" | "zipmap" |
+        "interpose" | "interleave" | "partition" | "partition-all" |
+        "take" | "drop" | "take-nth" | "take-last" | "drop-last" | "split-at" | "subvec" |
+        "with-meta" | "meta" | "clj->js" | "js->clj" |
+        "re-find" | "re-matches" | "re-seq" | "js-obj" | "array" | "object-array" |
+        "int" | "long" | "double" | "float" | "char" | "uuid" => true
+        _ => false
+    }
+}
+
+priv fn is_pure_expr(exprs: cljs_ts.ir.ExprPool, id: u32) -> bool {
+    if id == cljs_ts.ir.NO_EXPR || id.to_u64() >= exprs.nodes.len() { return true }
+    match exprs.nodes[id.to_u64()].kind {
+        .Nil | .Bool { .. } | .Int { .. } | .Float { .. } | .Str { .. } |
+        .Regex { .. } | .Keyword { .. } | .SymbolLit { .. } | .Local { .. } |
+        .VarRef { .. } | .JsGlobal { .. } | .NpmRef { .. } | .VarObj { .. } |
+        .Quote { .. } | .Fn { .. } | .Exists { .. } | .ExistsVar { .. } => true
+        .Vector { items } | .Set { items } | .ListLit { items } | .JsArray { items } => {
+            for i in 0..items.len() {
+                if !is_pure_expr(exprs, items[i]) { return false }
+            }
+            true
+        }
+        .Map { entries } => {
+            for i in 0..entries.len() {
+                if !is_pure_expr(exprs, entries[i]) { return false }
+            }
+            true
+        }
+        .JsObject { entries } => {
+            for i in 0..entries.len() {
+                if !is_pure_expr(exprs, entries[i].val) { return false }
+            }
+            true
+        }
+        .PropGet { target, .. } => is_pure_expr(exprs, target)
+        .Do { exprs: xs } => {
+            for i in 0..xs.len() {
+                if !is_pure_expr(exprs, xs[i]) { return false }
+            }
+            true
+        }
+        .If { test_e, then_e, else_e } => {
+            is_pure_expr(exprs, test_e) && is_pure_expr(exprs, then_e) && is_pure_expr(exprs, else_e)
+        }
+        .Let { bindings, body } => {
+            for i in 0..bindings.len() {
+                if !is_pure_expr(exprs, bindings[i].init) { return false }
+            }
+            is_pure_expr(exprs, body)
+        }
+        .Letfn { fns, body } => {
+            for i in 0..fns.len() {
+                if !is_pure_expr(exprs, fns[i].init) { return false }
+            }
+            is_pure_expr(exprs, body)
+        }
+        .Case { expr, clauses, default_e } => {
+            if !is_pure_expr(exprs, expr) || !is_pure_expr(exprs, default_e) { return false }
+            for i in 0..clauses.len() {
+                if !is_pure_expr(exprs, clauses[i].body) { return false }
+            }
+            true
+        }
+        .Call { callee, args } => {
+            if callee.to_u64() >= exprs.nodes.len() { return false }
+            let callee_pure = match exprs.nodes[callee.to_u64()].kind {
+                .VarRef { ns, name } => {
+                    (ns == "cljs.core" && is_pure_core_fn(name)) ||
+                    ns == "clojure.set" || ns == "clojure.string"
+                }
+                .JsGlobal { path } => {
+                    path.starts_with("Math.") || path == "goog.object.get" || path.starts_with("goog.string.")
+                }
+                .Keyword { .. } => true
+                _ => false
+            }
+            if !callee_pure { return false }
+            for i in 0..args.len() {
+                if !is_pure_expr(exprs, args[i]) { return false }
+            }
+            true
+        }
+        .DefMulti { dispatch_fn, hierarchy, default_val, .. } => {
+            is_pure_expr(exprs, dispatch_fn) && is_pure_expr(exprs, hierarchy) && is_pure_expr(exprs, default_val)
+        }
+        _ => false
+    }
+}
+
+priv fn static_truthiness(
+    exprs: cljs_ts.ir.ExprPool,
+    id: u32,
+    const_locals: Map<str, bool>,
+) -> Option<bool> {
+    if id == cljs_ts.ir.NO_EXPR || id.to_u64() >= exprs.nodes.len() { return .None }
+    match exprs.nodes[id.to_u64()].kind {
+        .Nil => .Some(false)
+        .Bool { val } => .Some(val)
+        .Int { .. } | .Float { .. } | .Str { .. } | .Keyword { .. } | .Regex { .. } => .Some(true)
+        .Local { name } => const_locals.lookup(name)
+        _ => .None
+    }
+}
+
+/// Folds compile-time `JsGlobal` defines (`goog.DEBUG`, `:closure-defines`) and eliminates dead `if` branches.
+priv fn fold_expr(
+    mut exprs: cljs_ts.ir.ExprPool,
+    id: u32,
+    defines: Map<str, cljs_ts.project_config.DefineVal>,
+    const_locals: Map<str, bool>,
+) -> u32 {
+    if id == cljs_ts.ir.NO_EXPR || id.to_u64() >= exprs.nodes.len() { return id }
+    let sp = exprs.nodes[id.to_u64()].span
+    match exprs.nodes[id.to_u64()].kind {
+        .Nil | .Bool { .. } | .Int { .. } | .Float { .. } | .Str { .. } |
+        .Regex { .. } | .Keyword { .. } | .SymbolLit { .. } | .Local { .. } |
+        .VarRef { .. } | .NpmRef { .. } | .Quote { .. } | .DefProtocol { .. } |
+        .VarObj { .. } | .Exists { .. } | .ExistsVar { .. } => id
+        .JsGlobal { path } => {
+            if defines.lookup(path) is .Some(dv) {
+                return match dv {
+                    .Bool { val } => exprs.add(cljs_ts.ir.ExprKind.Bool { val }, sp)
+                    .Int { raw } => exprs.add(cljs_ts.ir.ExprKind.Int { raw }, sp)
+                    .Float { raw } => exprs.add(cljs_ts.ir.ExprKind.Float { raw }, sp)
+                    .Str { val } => exprs.add(cljs_ts.ir.ExprKind.Str { val }, sp)
+                }
+            }
+            if path == "goog.DEBUG" {
+                return exprs.add(cljs_ts.ir.ExprKind.Bool { val: false }, sp)
+            }
+            id
+        }
+        .If { test_e, then_e, else_e } => {
+            let ft = fold_expr(mut exprs, test_e, defines, const_locals)
+            if static_truthiness(exprs, ft, const_locals) is .Some(b) {
+                return if b {
+                    fold_expr(mut exprs, then_e, defines, const_locals)
+                } else {
+                    fold_expr(mut exprs, else_e, defines, const_locals)
+                }
+            }
+            let fth = fold_expr(mut exprs, then_e, defines, const_locals)
+            let fel = fold_expr(mut exprs, else_e, defines, const_locals)
+            if ft == test_e && fth == then_e && fel == else_e {
+                return id
+            }
+            exprs.add(cljs_ts.ir.ExprKind.If { test_e: ft, then_e: fth, else_e: fel }, sp)
+        }
+        .Let { bindings, body } => {
+            let bs = bindings.clone()
+            let next_consts = const_locals.clone()
+            let new_bs: Vec<cljs_ts.ir.LetBinding> = Vec.with_capacity<cljs_ts.ir.LetBinding>(bs.len())
+            let changed = false
+            for i in 0..bs.len() {
+                let fi = fold_expr(mut exprs, bs[i].init, defines, next_consts)
+                if fi != bs[i].init { changed = true }
+                if static_truthiness(exprs, fi, next_consts) is .Some(b) {
+                    next_consts.insert(bs[i].name.clone(), b)
+                } else if next_consts.contains(bs[i].name) {
+                    let _ = next_consts.remove(bs[i].name)
+                }
+                new_bs.push(cljs_ts.ir.LetBinding { name: bs[i].name.clone(), init: fi })
+            }
+            let fb = fold_expr(mut exprs, body, defines, next_consts)
+            if fb != body { changed = true }
+            if !changed { return id }
+            exprs.add(cljs_ts.ir.ExprKind.Let { bindings: move new_bs, body: fb }, sp)
+        }
+        .Letfn { fns, body } => {
+            let fs = fns.clone()
+            let next_consts = const_locals.clone()
+            for i in 0..fs.len() {
+                let _ = next_consts.remove(fs[i].name)
+            }
+            let new_fs: Vec<cljs_ts.ir.LetBinding> = Vec.with_capacity<cljs_ts.ir.LetBinding>(fs.len())
+            let changed = false
+            for i in 0..fs.len() {
+                let fi = fold_expr(mut exprs, fs[i].init, defines, next_consts)
+                if fi != fs[i].init { changed = true }
+                new_fs.push(cljs_ts.ir.LetBinding { name: fs[i].name.clone(), init: fi })
+            }
+            let fb = fold_expr(mut exprs, body, defines, next_consts)
+            if fb != body { changed = true }
+            if !changed { return id }
+            exprs.add(cljs_ts.ir.ExprKind.Letfn { fns: move new_fs, body: fb }, sp)
+        }
+        .Loop { bindings, body } => {
+            let bs = bindings.clone()
+            let next_consts = const_locals.clone()
+            let new_bs: Vec<cljs_ts.ir.LetBinding> = Vec.with_capacity<cljs_ts.ir.LetBinding>(bs.len())
+            let changed = false
+            for i in 0..bs.len() {
+                let fi = fold_expr(mut exprs, bs[i].init, defines, next_consts)
+                if fi != bs[i].init { changed = true }
+                let _ = next_consts.remove(bs[i].name)
+                new_bs.push(cljs_ts.ir.LetBinding { name: bs[i].name.clone(), init: fi })
+            }
+            let fb = fold_expr(mut exprs, body, defines, next_consts)
+            if fb != body { changed = true }
+            if !changed { return id }
+            exprs.add(cljs_ts.ir.ExprKind.Loop { bindings: move new_bs, body: fb }, sp)
+        }
+        .Fn { name, arities } => {
+            let ars = arities.clone()
+            let fn_name = name.clone()
+            let new_ars: Vec<cljs_ts.ir.FnArity> = Vec.with_capacity<cljs_ts.ir.FnArity>(ars.len())
+            let changed = false
+            for i in 0..ars.len() {
+                let inner_consts = const_locals.clone()
+                if !fn_name.is_empty() { let _ = inner_consts.remove(fn_name) }
+                for pi in 0..ars[i].params.len() { let _ = inner_consts.remove(ars[i].params[pi]) }
+                if !ars[i].rest_param.is_empty() { let _ = inner_consts.remove(ars[i].rest_param) }
+                let fb = fold_expr(mut exprs, ars[i].body, defines, inner_consts)
+                if fb != ars[i].body { changed = true }
+                new_ars.push(cljs_ts.ir.FnArity {
+                    params: ars[i].params.clone()
+                    rest_param: ars[i].rest_param.clone()
+                    body: fb
+                    has_recur: ars[i].has_recur
+                })
+            }
+            if !changed { return id }
+            exprs.add(cljs_ts.ir.ExprKind.Fn { name: fn_name, arities: move new_ars }, sp)
+        }
+        .Do { exprs: xs } => {
+            let list = xs.clone()
+            let new_xs: Vec<u32> = Vec.with_capacity<u32>(list.len())
+            let changed = false
+            for i in 0..list.len() {
+                let fx = fold_expr(mut exprs, list[i], defines, const_locals)
+                if fx != list[i] { changed = true }
+                new_xs.push(fx)
+            }
+            if !changed { return id }
+            exprs.add(cljs_ts.ir.ExprKind.Do { exprs: move new_xs }, sp)
+        }
+        .Def { name, init, is_export, export_name, is_fn, doc } => {
+            let nm = name.clone()
+            let enm = export_name.clone()
+            let dc = doc.clone()
+            let fi = fold_expr(mut exprs, init, defines, const_locals)
+            if fi == init { return id }
+            exprs.add(cljs_ts.ir.ExprKind.Def { name: nm, init: fi, is_export, export_name: enm, is_fn, doc: dc }, sp)
+        }
+        .Call { callee, args } => {
+            let as_list = args.clone()
+            let fc = fold_expr(mut exprs, callee, defines, const_locals)
+            let new_a: Vec<u32> = Vec.with_capacity<u32>(as_list.len())
+            let changed = fc != callee
+            for i in 0..as_list.len() {
+                let fa = fold_expr(mut exprs, as_list[i], defines, const_locals)
+                if fa != as_list[i] { changed = true }
+                new_a.push(fa)
+            }
+            if !changed { return id }
+            exprs.add(cljs_ts.ir.ExprKind.Call { callee: fc, args: move new_a }, sp)
+        }
+        .MethodCall { target, method, args } => {
+            let m = method.clone()
+            let as_list = args.clone()
+            let ft = fold_expr(mut exprs, target, defines, const_locals)
+            let new_a: Vec<u32> = Vec.with_capacity<u32>(as_list.len())
+            let changed = ft != target
+            for i in 0..as_list.len() {
+                let fa = fold_expr(mut exprs, as_list[i], defines, const_locals)
+                if fa != as_list[i] { changed = true }
+                new_a.push(fa)
+            }
+            if !changed { return id }
+            exprs.add(cljs_ts.ir.ExprKind.MethodCall { target: ft, method: m, args: move new_a }, sp)
+        }
+        .PropGet { target, prop } => {
+            let p = prop.clone()
+            let ft = fold_expr(mut exprs, target, defines, const_locals)
+            if ft == target { return id }
+            exprs.add(cljs_ts.ir.ExprKind.PropGet { target: ft, prop: p }, sp)
+        }
+        .New { ctor, args } => {
+            let as_list = args.clone()
+            let fc = fold_expr(mut exprs, ctor, defines, const_locals)
+            let new_a: Vec<u32> = Vec.with_capacity<u32>(as_list.len())
+            let changed = fc != ctor
+            for i in 0..as_list.len() {
+                let fa = fold_expr(mut exprs, as_list[i], defines, const_locals)
+                if fa != as_list[i] { changed = true }
+                new_a.push(fa)
+            }
+            if !changed { return id }
+            exprs.add(cljs_ts.ir.ExprKind.New { ctor: fc, args: move new_a }, sp)
+        }
+        .SetBang { target, value } => {
+            let ft = fold_expr(mut exprs, target, defines, const_locals)
+            let fv = fold_expr(mut exprs, value, defines, const_locals)
+            if ft == target && fv == value { return id }
+            exprs.add(cljs_ts.ir.ExprKind.SetBang { target: ft, value: fv }, sp)
+        }
+        .Throw { err } => {
+            let fe = fold_expr(mut exprs, err, defines, const_locals)
+            if fe == err { return id }
+            exprs.add(cljs_ts.ir.ExprKind.Throw { err: fe }, sp)
+        }
+        .Try { body, catch_var, catch_body, finally_body } => {
+            let cv = catch_var.clone()
+            let fb = fold_expr(mut exprs, body, defines, const_locals)
+            let c_consts = const_locals.clone()
+            if !cv.is_empty() { let _ = c_consts.remove(cv) }
+            let fc = fold_expr(mut exprs, catch_body, defines, c_consts)
+            let ff = fold_expr(mut exprs, finally_body, defines, const_locals)
+            if fb == body && fc == catch_body && ff == finally_body { return id }
+            exprs.add(cljs_ts.ir.ExprKind.Try { body: fb, catch_var: cv, catch_body: fc, finally_body: ff }, sp)
+        }
+        .Case { expr, clauses, default_e } => {
+            let cs = clauses.clone()
+            let fe = fold_expr(mut exprs, expr, defines, const_locals)
+            let fd = fold_expr(mut exprs, default_e, defines, const_locals)
+            let new_cs: Vec<cljs_ts.ir.CaseClause> = Vec.with_capacity<cljs_ts.ir.CaseClause>(cs.len())
+            let changed = fe != expr || fd != default_e
+            for i in 0..cs.len() {
+                let fb = fold_expr(mut exprs, cs[i].body, defines, const_locals)
+                if fb != cs[i].body { changed = true }
+                new_cs.push(cljs_ts.ir.CaseClause { tests: cs[i].tests.clone(), body: fb })
+            }
+            if !changed { return id }
+            exprs.add(cljs_ts.ir.ExprKind.Case { expr: fe, clauses: move new_cs, default_e: fd }, sp)
+        }
+        .DefMulti { name, dispatch_fn, hierarchy, default_val, is_export } => {
+            let nm = name.clone()
+            let fd = fold_expr(mut exprs, dispatch_fn, defines, const_locals)
+            let fh = fold_expr(mut exprs, hierarchy, defines, const_locals)
+            let fdv = fold_expr(mut exprs, default_val, defines, const_locals)
+            if fd == dispatch_fn && fh == hierarchy && fdv == default_val { return id }
+            exprs.add(cljs_ts.ir.ExprKind.DefMulti { name: nm, dispatch_fn: fd, hierarchy: fh, default_val: fdv, is_export }, sp)
+        }
+        .DefMethod { multi, dispatch_val, fn_e } => {
+            let fm = fold_expr(mut exprs, multi, defines, const_locals)
+            let fd = fold_expr(mut exprs, dispatch_val, defines, const_locals)
+            let ff = fold_expr(mut exprs, fn_e, defines, const_locals)
+            if fm == multi && fd == dispatch_val && ff == fn_e { return id }
+            exprs.add(cljs_ts.ir.ExprKind.DefMethod { multi: fm, dispatch_val: fd, fn_e: ff }, sp)
+        }
+        .Vector { items } => {
+            let xs = items.clone()
+            let out: Vec<u32> = Vec.with_capacity<u32>(xs.len())
+            let changed = false
+            for i in 0..xs.len() {
+                let fx = fold_expr(mut exprs, xs[i], defines, const_locals)
+                if fx != xs[i] { changed = true }
+                out.push(fx)
+            }
+            if !changed { return id }
+            exprs.add(cljs_ts.ir.ExprKind.Vector { items: move out }, sp)
+        }
+        .Map { entries } => {
+            let xs = entries.clone()
+            let out: Vec<u32> = Vec.with_capacity<u32>(xs.len())
+            let changed = false
+            for i in 0..xs.len() {
+                let fx = fold_expr(mut exprs, xs[i], defines, const_locals)
+                if fx != xs[i] { changed = true }
+                out.push(fx)
+            }
+            if !changed { return id }
+            exprs.add(cljs_ts.ir.ExprKind.Map { entries: move out }, sp)
+        }
+        .Set { items } => {
+            let xs = items.clone()
+            let out: Vec<u32> = Vec.with_capacity<u32>(xs.len())
+            let changed = false
+            for i in 0..xs.len() {
+                let fx = fold_expr(mut exprs, xs[i], defines, const_locals)
+                if fx != xs[i] { changed = true }
+                out.push(fx)
+            }
+            if !changed { return id }
+            exprs.add(cljs_ts.ir.ExprKind.Set { items: move out }, sp)
+        }
+        .ListLit { items } => {
+            let xs = items.clone()
+            let out: Vec<u32> = Vec.with_capacity<u32>(xs.len())
+            let changed = false
+            for i in 0..xs.len() {
+                let fx = fold_expr(mut exprs, xs[i], defines, const_locals)
+                if fx != xs[i] { changed = true }
+                out.push(fx)
+            }
+            if !changed { return id }
+            exprs.add(cljs_ts.ir.ExprKind.ListLit { items: move out }, sp)
+        }
+        .JsArray { items } => {
+            let xs = items.clone()
+            let out: Vec<u32> = Vec.with_capacity<u32>(xs.len())
+            let changed = false
+            for i in 0..xs.len() {
+                let fx = fold_expr(mut exprs, xs[i], defines, const_locals)
+                if fx != xs[i] { changed = true }
+                out.push(fx)
+            }
+            if !changed { return id }
+            exprs.add(cljs_ts.ir.ExprKind.JsArray { items: move out }, sp)
+        }
+        .JsObject { entries } => {
+            let xs = entries.clone()
+            let out: Vec<cljs_ts.ir.JsObjEntry> = Vec.with_capacity<cljs_ts.ir.JsObjEntry>(xs.len())
+            let changed = false
+            for i in 0..xs.len() {
+                let fv = fold_expr(mut exprs, xs[i].val, defines, const_locals)
+                if fv != xs[i].val { changed = true }
+                out.push(cljs_ts.ir.JsObjEntry { key: xs[i].key.clone(), val: fv })
+            }
+            if !changed { return id }
+            exprs.add(cljs_ts.ir.ExprKind.JsObject { entries: move out }, sp)
+        }
+        .Recur { args } => {
+            let xs = args.clone()
+            let out: Vec<u32> = Vec.with_capacity<u32>(xs.len())
+            let changed = false
+            for i in 0..xs.len() {
+                let fx = fold_expr(mut exprs, xs[i], defines, const_locals)
+                if fx != xs[i] { changed = true }
+                out.push(fx)
+            }
+            if !changed { return id }
+            exprs.add(cljs_ts.ir.ExprKind.Recur { args: move out }, sp)
+        }
+        .Binding { pairs, body } => {
+            let ps = pairs.clone()
+            let out: Vec<cljs_ts.ir.BindPair> = Vec.with_capacity<cljs_ts.ir.BindPair>(ps.len())
+            let changed = false
+            for i in 0..ps.len() {
+                let fv = fold_expr(mut exprs, ps[i].val, defines, const_locals)
+                if fv != ps[i].val { changed = true }
+                out.push(cljs_ts.ir.BindPair { var_ns: ps[i].var_ns.clone(), var_name: ps[i].var_name.clone(), val: fv })
+            }
+            let fb = fold_expr(mut exprs, body, defines, const_locals)
+            if fb != body { changed = true }
+            if !changed { return id }
+            exprs.add(cljs_ts.ir.ExprKind.Binding { pairs: move out, body: fb }, sp)
+        }
+        .DefType { name, fields, is_record, impls } => {
+            let nm = name.clone()
+            let flds = fields.clone()
+            let (new_impls, changed) = fold_proto_impls(mut exprs, impls.clone(), defines, const_locals)
+            if !changed { return id }
+            exprs.add(cljs_ts.ir.ExprKind.DefType { name: nm, fields: move flds, is_record, impls: move new_impls }, sp)
+        }
+        .Reify { impls } => {
+            let (new_impls, changed) = fold_proto_impls(mut exprs, impls.clone(), defines, const_locals)
+            if !changed { return id }
+            exprs.add(cljs_ts.ir.ExprKind.Reify { impls: move new_impls }, sp)
+        }
+        .Specify { target, clone_target, impls } => {
+            let ims = impls.clone()
+            let ft = fold_expr(mut exprs, target, defines, const_locals)
+            let (new_impls, changed) = fold_proto_impls(mut exprs, ims, defines, const_locals)
+            if ft == target && !changed { return id }
+            exprs.add(cljs_ts.ir.ExprKind.Specify { target: ft, clone_target, impls: move new_impls }, sp)
+        }
+        .ExtendType { target_expr, target_name, impls } => {
+            let tn = target_name.clone()
+            let ims = impls.clone()
+            let ft = fold_expr(mut exprs, target_expr, defines, const_locals)
+            let (new_impls, changed) = fold_proto_impls(mut exprs, ims, defines, const_locals)
+            if ft == target_expr && !changed { return id }
+            exprs.add(cljs_ts.ir.ExprKind.ExtendType { target_expr: ft, target_name: tn, impls: move new_impls }, sp)
+        }
+        .JsRaw { segments, args, is_debugger, has_line_comment } => {
+            let segs = segments.clone()
+            let xs = args.clone()
+            let out: Vec<u32> = Vec.with_capacity<u32>(xs.len())
+            let changed = false
+            for i in 0..xs.len() {
+                let fx = fold_expr(mut exprs, xs[i], defines, const_locals)
+                if fx != xs[i] { changed = true }
+                out.push(fx)
+            }
+            if !changed { return id }
+            exprs.add(cljs_ts.ir.ExprKind.JsRaw { segments: move segs, args: move out, is_debugger, has_line_comment }, sp)
+        }
+    }
+}
+
+priv fn fold_proto_impls(
+    mut exprs: cljs_ts.ir.ExprPool,
+    impls: Vec<cljs_ts.ir.ProtoImpl>,
+    defines: Map<str, cljs_ts.project_config.DefineVal>,
+    const_locals: Map<str, bool>,
+) -> (Vec<cljs_ts.ir.ProtoImpl>, bool) {
+    let out: Vec<cljs_ts.ir.ProtoImpl> = Vec.with_capacity<cljs_ts.ir.ProtoImpl>(impls.len())
+    let changed = false
+    for i in 0..impls.len() {
+        let ms: Vec<cljs_ts.ir.ProtoMethodImpl> = Vec.with_capacity<cljs_ts.ir.ProtoMethodImpl>(impls[i].methods.len())
+        for j in 0..impls[i].methods.len() {
+            let m = impls[i].methods[j]
+            let inner_consts = const_locals.clone()
+            for pi in 0..m.params.len() { let _ = inner_consts.remove(m.params[pi]) }
+            let fb = fold_expr(mut exprs, m.body, defines, inner_consts)
+            if fb != m.body { changed = true }
+            ms.push(cljs_ts.ir.ProtoMethodImpl {
+                proto_ns: m.proto_ns.clone()
+                proto_name: m.proto_name.clone()
+                method_name: m.method_name.clone()
+                params: m.params.clone()
+                body: fb
+            })
+        }
+        out.push(cljs_ts.ir.ProtoImpl {
+            proto_ns: impls[i].proto_ns.clone()
+            proto_name: impls[i].proto_name.clone()
+            methods: move ms
+        })
+    }
+    (move out, changed)
+}
+
+/// Collects all var references (`ns/name`), plus marks `VarObj`, `Binding`, `SetBang`, `ExistsVar`,
+/// and cross-namespace references as unmangleable / non-private.
+priv fn collect_refs_in_expr(
+    cur_ns: str,
+    pool: cljs_ts.edn.FormPool,
+    exprs: cljs_ts.ir.ExprPool,
+    id: u32,
+    mut refs_out: Vec<(str, str)>,
+    mut unmangleable: Set<str>,
+    mut cross_ns_refs: Set<str>,
+    mut mutated_vars: Set<str>,
+    mut mutated_core_vars: Set<str>,
+) {
+    if id == cljs_ts.ir.NO_EXPR || id.to_u64() >= exprs.nodes.len() { return }
+    match exprs.nodes[id.to_u64()].kind {
+        .Nil | .Bool { .. } | .Int { .. } | .Float { .. } | .Str { .. } |
+        .Regex { .. } | .Keyword { .. } | .SymbolLit { .. } | .Local { .. } |
+        .JsGlobal { .. } | .NpmRef { .. } | .Quote { .. } | .Exists { .. } => ()
+        .VarRef { ns, name } => {
+            if ns != "cljs.core" && !ns.is_empty() {
+                refs_out.push((ns.clone(), name.clone()))
+                if ns != cur_ns {
+                    let _ = cross_ns_refs.insert(fq_key(ns, name))
+                }
+            }
+        }
+        .VarObj { ns, name } => {
+            if ns != "cljs.core" && !ns.is_empty() {
+                let k = fq_key(ns, name)
+                refs_out.push((ns.clone(), name.clone()))
+                let _ = unmangleable.insert(k.clone())
+                if ns != cur_ns { let _ = cross_ns_refs.insert(k) }
+            }
+        }
+        .ExistsVar { ns, name } => {
+            if ns != "cljs.core" && !ns.is_empty() {
+                let k = fq_key(ns, name)
+                refs_out.push((ns.clone(), name.clone()))
+                let _ = unmangleable.insert(k.clone())
+                if ns != cur_ns { let _ = cross_ns_refs.insert(k) }
+            }
+        }
+        .Vector { items } | .Set { items } | .ListLit { items } | .JsArray { items } => {
+            for i in 0..items.len() {
+                collect_refs_in_expr(cur_ns, pool, exprs, items[i], mut refs_out, mut unmangleable, mut cross_ns_refs, mut mutated_vars, mut mutated_core_vars)
+            }
+        }
+        .Map { entries } => {
+            for i in 0..entries.len() {
+                collect_refs_in_expr(cur_ns, pool, exprs, entries[i], mut refs_out, mut unmangleable, mut cross_ns_refs, mut mutated_vars, mut mutated_core_vars)
+            }
+        }
+        .JsObject { entries } => {
+            for i in 0..entries.len() {
+                collect_refs_in_expr(cur_ns, pool, exprs, entries[i].val, mut refs_out, mut unmangleable, mut cross_ns_refs, mut mutated_vars, mut mutated_core_vars)
+            }
+        }
+        .Def { init, .. } => {
+            collect_refs_in_expr(cur_ns, pool, exprs, init, mut refs_out, mut unmangleable, mut cross_ns_refs, mut mutated_vars, mut mutated_core_vars)
+        }
+        .Do { exprs: xs } => {
+            for i in 0..xs.len() {
+                collect_refs_in_expr(cur_ns, pool, exprs, xs[i], mut refs_out, mut unmangleable, mut cross_ns_refs, mut mutated_vars, mut mutated_core_vars)
+            }
+        }
+        .If { test_e, then_e, else_e } => {
+            collect_refs_in_expr(cur_ns, pool, exprs, test_e, mut refs_out, mut unmangleable, mut cross_ns_refs, mut mutated_vars, mut mutated_core_vars)
+            collect_refs_in_expr(cur_ns, pool, exprs, then_e, mut refs_out, mut unmangleable, mut cross_ns_refs, mut mutated_vars, mut mutated_core_vars)
+            collect_refs_in_expr(cur_ns, pool, exprs, else_e, mut refs_out, mut unmangleable, mut cross_ns_refs, mut mutated_vars, mut mutated_core_vars)
+        }
+        .Let { bindings, body } | .Loop { bindings, body } => {
+            for i in 0..bindings.len() {
+                collect_refs_in_expr(cur_ns, pool, exprs, bindings[i].init, mut refs_out, mut unmangleable, mut cross_ns_refs, mut mutated_vars, mut mutated_core_vars)
+            }
+            collect_refs_in_expr(cur_ns, pool, exprs, body, mut refs_out, mut unmangleable, mut cross_ns_refs, mut mutated_vars, mut mutated_core_vars)
+        }
+        .Letfn { fns, body } => {
+            for i in 0..fns.len() {
+                collect_refs_in_expr(cur_ns, pool, exprs, fns[i].init, mut refs_out, mut unmangleable, mut cross_ns_refs, mut mutated_vars, mut mutated_core_vars)
+            }
+            collect_refs_in_expr(cur_ns, pool, exprs, body, mut refs_out, mut unmangleable, mut cross_ns_refs, mut mutated_vars, mut mutated_core_vars)
+        }
+        .Recur { args } => {
+            for i in 0..args.len() {
+                collect_refs_in_expr(cur_ns, pool, exprs, args[i], mut refs_out, mut unmangleable, mut cross_ns_refs, mut mutated_vars, mut mutated_core_vars)
+            }
+        }
+        .Fn { arities, .. } => {
+            for i in 0..arities.len() {
+                collect_refs_in_expr(cur_ns, pool, exprs, arities[i].body, mut refs_out, mut unmangleable, mut cross_ns_refs, mut mutated_vars, mut mutated_core_vars)
+            }
+        }
+        .Call { callee, args } => {
+            if callee.to_u64() < exprs.nodes.len() {
+                if exprs.nodes[callee.to_u64()].kind is .VarRef { ns: cns, name: cnm } {
+                    if cns == "cljs.core" && (cnm == "resolve" || cnm == "requiring-resolve" || cnm == "ns-resolve") {
+                        for ai in 0..args.len() {
+                            let aid = args[ai]
+                            if aid.to_u64() < exprs.nodes.len() {
+                                let sym_opt: Option<(str, str)> = match exprs.nodes[aid.to_u64()].kind {
+                                    .SymbolLit { ns: sns, name: snm } => .Some((sns.clone(), snm.clone()))
+                                    .Quote { form_id } => {
+                                        if form_id != cljs_ts.edn.NO_FORM && form_id.to_u64() < pool.nodes.len() {
+                                            if pool.nodes[form_id.to_u64()].kind is .Symbol { ns: sns, name: snm } {
+                                                .Some((sns.clone(), snm.clone()))
+                                            } else {
+                                                .None
+                                            }
+                                        } else {
+                                            .None
+                                        }
+                                    }
+                                    _ => .None
+                                }
+                                if sym_opt is .Some((sns, snm)) {
+                                    if !sns.is_empty() && sns != "cljs.core" {
+                                        let k = fq_key(sns, snm)
+                                        refs_out.push((sns.clone(), snm.clone()))
+                                        let _ = unmangleable.insert(k.clone())
+                                        if sns != cur_ns { let _ = cross_ns_refs.insert(k) }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            collect_refs_in_expr(cur_ns, pool, exprs, callee, mut refs_out, mut unmangleable, mut cross_ns_refs, mut mutated_vars, mut mutated_core_vars)
+            for i in 0..args.len() {
+                collect_refs_in_expr(cur_ns, pool, exprs, args[i], mut refs_out, mut unmangleable, mut cross_ns_refs, mut mutated_vars, mut mutated_core_vars)
+            }
+        }
+        .MethodCall { target, args, .. } => {
+            collect_refs_in_expr(cur_ns, pool, exprs, target, mut refs_out, mut unmangleable, mut cross_ns_refs, mut mutated_vars, mut mutated_core_vars)
+            for i in 0..args.len() {
+                collect_refs_in_expr(cur_ns, pool, exprs, args[i], mut refs_out, mut unmangleable, mut cross_ns_refs, mut mutated_vars, mut mutated_core_vars)
+            }
+        }
+        .PropGet { target, .. } => {
+            collect_refs_in_expr(cur_ns, pool, exprs, target, mut refs_out, mut unmangleable, mut cross_ns_refs, mut mutated_vars, mut mutated_core_vars)
+        }
+        .New { ctor, args } => {
+            collect_refs_in_expr(cur_ns, pool, exprs, ctor, mut refs_out, mut unmangleable, mut cross_ns_refs, mut mutated_vars, mut mutated_core_vars)
+            for i in 0..args.len() {
+                collect_refs_in_expr(cur_ns, pool, exprs, args[i], mut refs_out, mut unmangleable, mut cross_ns_refs, mut mutated_vars, mut mutated_core_vars)
+            }
+        }
+        .SetBang { target, value } => {
+            if target.to_u64() < exprs.nodes.len() {
+                if exprs.nodes[target.to_u64()].kind is .VarRef { ns, name } {
+                    if ns == "cljs.core" {
+                        let _ = mutated_core_vars.insert(name.clone())
+                    } else if !ns.is_empty() {
+                        let k = fq_key(ns, name)
+                        let _ = unmangleable.insert(k.clone())
+                        let _ = mutated_vars.insert(k)
+                    }
+                }
+            }
+            collect_refs_in_expr(cur_ns, pool, exprs, target, mut refs_out, mut unmangleable, mut cross_ns_refs, mut mutated_vars, mut mutated_core_vars)
+            collect_refs_in_expr(cur_ns, pool, exprs, value, mut refs_out, mut unmangleable, mut cross_ns_refs, mut mutated_vars, mut mutated_core_vars)
+        }
+        .Throw { err } => {
+            collect_refs_in_expr(cur_ns, pool, exprs, err, mut refs_out, mut unmangleable, mut cross_ns_refs, mut mutated_vars, mut mutated_core_vars)
+        }
+        .Try { body, catch_body, finally_body, .. } => {
+            collect_refs_in_expr(cur_ns, pool, exprs, body, mut refs_out, mut unmangleable, mut cross_ns_refs, mut mutated_vars, mut mutated_core_vars)
+            collect_refs_in_expr(cur_ns, pool, exprs, catch_body, mut refs_out, mut unmangleable, mut cross_ns_refs, mut mutated_vars, mut mutated_core_vars)
+            collect_refs_in_expr(cur_ns, pool, exprs, finally_body, mut refs_out, mut unmangleable, mut cross_ns_refs, mut mutated_vars, mut mutated_core_vars)
+        }
+        .Case { expr, clauses, default_e } => {
+            collect_refs_in_expr(cur_ns, pool, exprs, expr, mut refs_out, mut unmangleable, mut cross_ns_refs, mut mutated_vars, mut mutated_core_vars)
+            for i in 0..clauses.len() {
+                collect_refs_in_expr(cur_ns, pool, exprs, clauses[i].body, mut refs_out, mut unmangleable, mut cross_ns_refs, mut mutated_vars, mut mutated_core_vars)
+            }
+            collect_refs_in_expr(cur_ns, pool, exprs, default_e, mut refs_out, mut unmangleable, mut cross_ns_refs, mut mutated_vars, mut mutated_core_vars)
+        }
+        .DefMulti { dispatch_fn, hierarchy, default_val, .. } => {
+            collect_refs_in_expr(cur_ns, pool, exprs, dispatch_fn, mut refs_out, mut unmangleable, mut cross_ns_refs, mut mutated_vars, mut mutated_core_vars)
+            collect_refs_in_expr(cur_ns, pool, exprs, hierarchy, mut refs_out, mut unmangleable, mut cross_ns_refs, mut mutated_vars, mut mutated_core_vars)
+            collect_refs_in_expr(cur_ns, pool, exprs, default_val, mut refs_out, mut unmangleable, mut cross_ns_refs, mut mutated_vars, mut mutated_core_vars)
+        }
+        .DefMethod { multi, dispatch_val, fn_e } => {
+            collect_refs_in_expr(cur_ns, pool, exprs, multi, mut refs_out, mut unmangleable, mut cross_ns_refs, mut mutated_vars, mut mutated_core_vars)
+            collect_refs_in_expr(cur_ns, pool, exprs, dispatch_val, mut refs_out, mut unmangleable, mut cross_ns_refs, mut mutated_vars, mut mutated_core_vars)
+            collect_refs_in_expr(cur_ns, pool, exprs, fn_e, mut refs_out, mut unmangleable, mut cross_ns_refs, mut mutated_vars, mut mutated_core_vars)
+        }
+        .DefProtocol { .. } => ()
+        .DefType { impls, .. } | .Reify { impls } => {
+            collect_refs_in_impls(cur_ns, pool, exprs, impls, mut refs_out, mut unmangleable, mut cross_ns_refs, mut mutated_vars, mut mutated_core_vars)
+        }
+        .Specify { target, impls, .. } => {
+            collect_refs_in_expr(cur_ns, pool, exprs, target, mut refs_out, mut unmangleable, mut cross_ns_refs, mut mutated_vars, mut mutated_core_vars)
+            collect_refs_in_impls(cur_ns, pool, exprs, impls, mut refs_out, mut unmangleable, mut cross_ns_refs, mut mutated_vars, mut mutated_core_vars)
+        }
+        .ExtendType { target_expr, impls, .. } => {
+            collect_refs_in_expr(cur_ns, pool, exprs, target_expr, mut refs_out, mut unmangleable, mut cross_ns_refs, mut mutated_vars, mut mutated_core_vars)
+            collect_refs_in_impls(cur_ns, pool, exprs, impls, mut refs_out, mut unmangleable, mut cross_ns_refs, mut mutated_vars, mut mutated_core_vars)
+        }
+        .Binding { pairs, body } => {
+            for i in 0..pairs.len() {
+                if pairs[i].var_ns == "cljs.core" {
+                    let _ = mutated_core_vars.insert(pairs[i].var_name.clone())
+                } else if !pairs[i].var_ns.is_empty() {
+                    let k = fq_key(pairs[i].var_ns, pairs[i].var_name)
+                    refs_out.push((pairs[i].var_ns.clone(), pairs[i].var_name.clone()))
+                    let _ = unmangleable.insert(k.clone())
+                    let _ = mutated_vars.insert(k.clone())
+                    if pairs[i].var_ns != cur_ns { let _ = cross_ns_refs.insert(k) }
+                }
+                collect_refs_in_expr(cur_ns, pool, exprs, pairs[i].val, mut refs_out, mut unmangleable, mut cross_ns_refs, mut mutated_vars, mut mutated_core_vars)
+            }
+            collect_refs_in_expr(cur_ns, pool, exprs, body, mut refs_out, mut unmangleable, mut cross_ns_refs, mut mutated_vars, mut mutated_core_vars)
+        }
+        .JsRaw { args, .. } => {
+            for i in 0..args.len() {
+                collect_refs_in_expr(cur_ns, pool, exprs, args[i], mut refs_out, mut unmangleable, mut cross_ns_refs, mut mutated_vars, mut mutated_core_vars)
+            }
+        }
+    }
+}
+
+priv fn collect_refs_in_impls(
+    cur_ns: str,
+    pool: cljs_ts.edn.FormPool,
+    exprs: cljs_ts.ir.ExprPool,
+    impls: Vec<cljs_ts.ir.ProtoImpl>,
+    mut refs_out: Vec<(str, str)>,
+    mut unmangleable: Set<str>,
+    mut cross_ns_refs: Set<str>,
+    mut mutated_vars: Set<str>,
+    mut mutated_core_vars: Set<str>,
+) {
+    for i in 0..impls.len() {
+        let pns = impls[i].proto_ns
+        let pnm = impls[i].proto_name
+        if !pns.is_empty() && pns != "cljs.core" {
+            refs_out.push((pns.clone(), pnm.clone()))
+            let _ = unmangleable.insert(fq_key(pns, pnm))
+        }
+        for j in 0..impls[i].methods.len() {
+            let m = impls[i].methods[j]
+            if !m.proto_ns.is_empty() && m.proto_ns != "cljs.core" {
+                refs_out.push((m.proto_ns.clone(), m.method_name.clone()))
+            }
+            collect_refs_in_expr(cur_ns, pool, exprs, m.body, mut refs_out, mut unmangleable, mut cross_ns_refs, mut mutated_vars, mut mutated_core_vars)
+        }
+    }
+}
+
+pub fn expr_uses_js_this(exprs: cljs_ts.ir.ExprPool, id: u32) -> bool {
+    if id == cljs_ts.ir.NO_EXPR || id.to_u64() >= exprs.nodes.len() { return false }
+    match exprs.nodes[id.to_u64()].kind {
+        .JsGlobal { path } => path == "this" || path.starts_with("this.")
+        .Local { name } => name == "this"
+        .JsRaw { segments, args, .. } => {
+            for i in 0..segments.len() { if segments[i].contains("this") { return true } }
+            for i in 0..args.len() { if expr_uses_js_this(exprs, args[i]) { return true } }
+            false
+        }
+        .Vector { items } | .Set { items } | .ListLit { items } | .JsArray { items } |
+        .Do { exprs: items } | .Recur { args: items } => {
+            for i in 0..items.len() { if expr_uses_js_this(exprs, items[i]) { return true } }
+            false
+        }
+        .Map { entries } => {
+            for i in 0..entries.len() { if expr_uses_js_this(exprs, entries[i]) { return true } }
+            false
+        }
+        .JsObject { entries } => {
+            for i in 0..entries.len() { if expr_uses_js_this(exprs, entries[i].val) { return true } }
+            false
+        }
+        .If { test_e, then_e, else_e } => {
+            expr_uses_js_this(exprs, test_e) || expr_uses_js_this(exprs, then_e) || expr_uses_js_this(exprs, else_e)
+        }
+        .Let { bindings, body } | .Loop { bindings, body } => {
+            for i in 0..bindings.len() { if expr_uses_js_this(exprs, bindings[i].init) { return true } }
+            expr_uses_js_this(exprs, body)
+        }
+        .Letfn { fns, body } => {
+            for i in 0..fns.len() { if expr_uses_js_this(exprs, fns[i].init) { return true } }
+            expr_uses_js_this(exprs, body)
+        }
+        .Fn { arities, .. } => {
+            for i in 0..arities.len() { if expr_uses_js_this(exprs, arities[i].body) { return true } }
+            false
+        }
+        .Call { callee, args } => {
+            if expr_uses_js_this(exprs, callee) { return true }
+            for i in 0..args.len() { if expr_uses_js_this(exprs, args[i]) { return true } }
+            false
+        }
+        .MethodCall { target, args, .. } => {
+            if expr_uses_js_this(exprs, target) { return true }
+            for i in 0..args.len() { if expr_uses_js_this(exprs, args[i]) { return true } }
+            false
+        }
+        .PropGet { target, .. } => expr_uses_js_this(exprs, target)
+        .New { ctor, args } => {
+            if expr_uses_js_this(exprs, ctor) { return true }
+            for i in 0..args.len() { if expr_uses_js_this(exprs, args[i]) { return true } }
+            false
+        }
+        .SetBang { target, value } => expr_uses_js_this(exprs, target) || expr_uses_js_this(exprs, value)
+        .Throw { err } => expr_uses_js_this(exprs, err)
+        .Try { body, catch_body, finally_body, .. } => {
+            expr_uses_js_this(exprs, body) || expr_uses_js_this(exprs, catch_body) || expr_uses_js_this(exprs, finally_body)
+        }
+        .Case { expr, clauses, default_e } => {
+            if expr_uses_js_this(exprs, expr) || expr_uses_js_this(exprs, default_e) { return true }
+            for i in 0..clauses.len() { if expr_uses_js_this(exprs, clauses[i].body) { return true } }
+            false
+        }
+        .Binding { pairs, body } => {
+            for i in 0..pairs.len() { if expr_uses_js_this(exprs, pairs[i].val) { return true } }
+            expr_uses_js_this(exprs, body)
+        }
+        _ => false
+    }
+}
+
+/// Checks if a non-pure top-level expression has an effect visible outside `own_ns`
+/// (calls a non-pure var in another namespace, mutates JS globals/objects, or runs `JsRaw`).
+priv fn expr_has_external_effect(own_ns: str, exprs: cljs_ts.ir.ExprPool, id: u32) -> bool {
+    if id == cljs_ts.ir.NO_EXPR || id.to_u64() >= exprs.nodes.len() { return false }
+    match exprs.nodes[id.to_u64()].kind {
+        .Nil | .Bool { .. } | .Int { .. } | .Float { .. } | .Str { .. } |
+        .Regex { .. } | .Keyword { .. } | .SymbolLit { .. } | .Local { .. } |
+        .VarRef { .. } | .JsGlobal { .. } | .NpmRef { .. } | .VarObj { .. } |
+        .Quote { .. } | .Fn { .. } | .Exists { .. } | .ExistsVar { .. } |
+        .DefProtocol { .. } | .DefType { .. } | .DefMulti { .. } => false
+        .SetBang { .. } | .MethodCall { .. } | .New { .. } | .JsRaw { .. } | .Throw { .. } => true
+        .Call { callee, args } => {
+            if callee.to_u64() < exprs.nodes.len() {
+                match exprs.nodes[callee.to_u64()].kind {
+                    .VarRef { ns, name } => {
+                        if ns == "cljs.core" {
+                            if !is_pure_core_fn(name) { return true }
+                        } else if ns != own_ns && ns != "clojure.set" && ns != "clojure.string" {
+                            return true
+                        }
+                    }
+                    .JsGlobal { path } => {
+                        if !path.starts_with("Math.") && path != "goog.object.get" && !path.starts_with("goog.string.") {
+                            return true
+                        }
+                    }
+                    .Keyword { .. } => ()
+                    _ => return true
+                }
+            }
+            for i in 0..args.len() {
+                if expr_has_external_effect(own_ns, exprs, args[i]) { return true }
+            }
+            false
+        }
+        .Do { exprs: xs } => {
+            for i in 0..xs.len() {
+                if expr_has_external_effect(own_ns, exprs, xs[i]) { return true }
+            }
+            false
+        }
+        .If { test_e, then_e, else_e } => {
+            expr_has_external_effect(own_ns, exprs, test_e) ||
+            expr_has_external_effect(own_ns, exprs, then_e) ||
+            expr_has_external_effect(own_ns, exprs, else_e)
+        }
+        .Let { bindings, body } | .Loop { bindings, body } => {
+            for i in 0..bindings.len() {
+                if expr_has_external_effect(own_ns, exprs, bindings[i].init) { return true }
+            }
+            expr_has_external_effect(own_ns, exprs, body)
+        }
+        .Letfn { fns, body } => {
+            for i in 0..fns.len() {
+                if expr_has_external_effect(own_ns, exprs, fns[i].init) { return true }
+            }
+            expr_has_external_effect(own_ns, exprs, body)
+        }
+        .Try { body, catch_body, finally_body, .. } => {
+            expr_has_external_effect(own_ns, exprs, body) ||
+            expr_has_external_effect(own_ns, exprs, catch_body) ||
+            expr_has_external_effect(own_ns, exprs, finally_body)
+        }
+        .Case { expr, clauses, default_e } => {
+            if expr_has_external_effect(own_ns, exprs, expr) || expr_has_external_effect(own_ns, exprs, default_e) {
+                return true
+            }
+            for i in 0..clauses.len() {
+                if expr_has_external_effect(own_ns, exprs, clauses[i].body) { return true }
+            }
+            false
+        }
+        .Binding { pairs, body } => {
+            for i in 0..pairs.len() {
+                if expr_has_external_effect(own_ns, exprs, pairs[i].val) { return true }
+            }
+            expr_has_external_effect(own_ns, exprs, body)
+        }
+        .Vector { items } | .Set { items } | .ListLit { items } | .JsArray { items } => {
+            for i in 0..items.len() {
+                if expr_has_external_effect(own_ns, exprs, items[i]) { return true }
+            }
+            false
+        }
+        .Map { entries } => {
+            for i in 0..entries.len() {
+                if expr_has_external_effect(own_ns, exprs, entries[i]) { return true }
+            }
+            false
+        }
+        .JsObject { entries } => {
+            for i in 0..entries.len() {
+                if expr_has_external_effect(own_ns, exprs, entries[i].val) { return true }
+            }
+            false
+        }
+        .PropGet { target, .. } => expr_has_external_effect(own_ns, exprs, target)
+        .Def { init, .. } => expr_has_external_effect(own_ns, exprs, init)
+        _ => false
+    }
+}
+
+priv fn flatten_top_stmts(exprs: cljs_ts.ir.ExprPool, stmts: Vec<u32>, mut out: Vec<u32>) {
+    for i in 0..stmts.len() {
+        let id = stmts[i]
+        if id == cljs_ts.ir.NO_EXPR || id.to_u64() >= exprs.nodes.len() { continue }
+        if exprs.nodes[id.to_u64()].kind is .Do { exprs: inner } {
+            flatten_top_stmts(exprs, inner, mut out)
+        } else {
+            out.push(id)
+        }
+    }
+}
+
+priv fn extend_type_is_live(
+    ir: cljs_ts.ir.NsIr,
+    target_expr: u32,
+    impls: Vec<cljs_ts.ir.ProtoImpl>,
+    live_vars: Set<str>,
+) -> bool {
+    // Check target: JS built-in (NO_EXPR or JsGlobal) is always potentially live; user type must be live
+    let target_ok = if target_expr == cljs_ts.ir.NO_EXPR || target_expr.to_u64() >= ir.exprs.nodes.len() {
+        true
+    } else {
+        match ir.exprs.nodes[target_expr.to_u64()].kind {
+            .VarRef { ns, name } => ns == "cljs.core" || live_vars.contains(fq_key(ns, name))
+            _ => true
+        }
+    }
+    if !target_ok { return false }
+    for i in 0..impls.len() {
+        let pns = impls[i].proto_ns
+        let pnm = impls[i].proto_name
+        if pns.is_empty() || pns == "cljs.core" || pnm == "Object" { return true }
+        if live_vars.contains(fq_key(pns, pnm)) { return true }
+        for j in 0..impls[i].methods.len() {
+            let m = impls[i].methods[j]
+            if live_vars.contains(fq_key(m.proto_ns, m.method_name)) { return true }
+        }
+    }
+    false
+}
+
+priv fn is_js_reserved(s: str) -> bool {
+    match s {
+        "do" | "if" | "in" | "as" | "of" | "for" | "let" | "new" | "try" | "var" |
+        "case" | "else" | "enum" | "eval" | "null" | "this" | "true" | "void" | "with" |
+        "break" | "catch" | "class" | "const" | "false" | "super" | "throw" | "while" |
+        "yield" | "await" | "async" | "delete" | "export" | "import" | "public" |
+        "return" | "static" | "switch" | "typeof" | "default" | "extends" | "finally" |
+        "package" | "private" | "continue" | "debugger" | "function" | "arguments" |
+        "interface" | "protected" | "implements" | "instanceof" => true
+        _ => false
+    }
+}
+
+priv fn encode_short_ident(n: u64) -> str {
+    let first_chars: [u8] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    let rest_chars: [u8] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"
+    let out = std.bytes.Bytes.new()
+    let v = n
+    out.push_byte(first_chars[v % first_chars.len()])
+    v = v / first_chars.len()
+    while v > 0 {
+        v -= 1
+        out.push_byte(rest_chars[v % rest_chars.len()])
+        v = v / rest_chars.len()
+    }
+    out.to_str() ?? "_v$n"
+}
+
+/// Returns whether a top-level statement in `ir` should be emitted under `plan`.
+pub fn ReleasePlan.is_stmt_live(plan: ReleasePlan, ir: cljs_ts.ir.NsIr, stmt_id: u32) -> bool {
+    if !plan.active { return true }
+    if stmt_id == cljs_ts.ir.NO_EXPR || stmt_id.to_u64() >= ir.exprs.nodes.len() { return false }
+    match ir.exprs.nodes[stmt_id.to_u64()].kind {
+        .Nil | .Bool { .. } | .Int { .. } | .Float { .. } | .Str { .. } |
+        .Regex { .. } | .Keyword { .. } | .SymbolLit { .. } => false
+        .Do { exprs } => {
+            for i in 0..exprs.len() {
+                if plan.is_stmt_live(ir, exprs[i]) { return true }
+            }
+            false
+        }
+        .Def { name, init, .. } => {
+            let k = fq_key(ir.ns, name)
+            if init == cljs_ts.ir.NO_EXPR {
+                // Redundant `(declare x)` is dropped if x is dead, private local, or defined with an init in the same ns
+                return plan.live_vars.contains(k) && !plan.private_local_vars.contains(k) && !plan.defined_with_init.contains(k)
+            }
+            plan.live_vars.contains(k)
+        }
+        .DefMulti { name, .. } => plan.live_vars.contains(fq_key(ir.ns, name))
+        .DefMethod { multi, .. } => {
+            if multi.to_u64() < ir.exprs.nodes.len() {
+                if ir.exprs.nodes[multi.to_u64()].kind is .VarRef { ns, name } {
+                    return plan.live_multi.contains(fq_key(ns, name))
+                }
+            }
+            true
+        }
+        .DefProtocol { name, methods, .. } => {
+            if plan.live_vars.contains(fq_key(ir.ns, name)) { return true }
+            for i in 0..methods.len() {
+                if plan.live_vars.contains(fq_key(ir.ns, methods[i])) { return true }
+            }
+            false
+        }
+        .DefType { name, is_record, .. } => {
+            if plan.live_vars.contains(fq_key(ir.ns, name)) { return true }
+            if plan.live_vars.contains(fq_key(ir.ns, "->$name")) { return true }
+            if is_record && plan.live_vars.contains(fq_key(ir.ns, "map->$name")) { return true }
+            false
+        }
+        .ExtendType { target_expr, impls, .. } => {
+            extend_type_is_live(ir, target_expr, impls, plan.live_vars)
+        }
+        _ => true
+    }
+}
+
+/// Runs whole-program release optimizations over `irs`:
+/// 1. Compile-time constant folding & dead-branch elimination (`goog.DEBUG`, `:closure-defines`).
+/// 2. Whole-program reachability DCE from entry namespaces' `^:export` roots + live external side effects.
+/// 3. Direct-call function var discovery, private module-local promotion, and per-namespace property mangling.
+pub fn optimize_release(
+    mut irs: Vec<cljs_ts.ir.NsIr>,
+    entries: Vec<str>,
+    defines: Map<str, cljs_ts.project_config.DefineVal>,
+) -> ReleasePlan {
+    optimize_release_with_js_roots(mut irs, entries, [], defines)
+}
+
+pub fn optimize_release_with_js_roots(
+    mut irs: Vec<cljs_ts.ir.NsIr>,
+    entries: Vec<str>,
+    js_bridge_roots: Vec<str>,
+    defines: Map<str, cljs_ts.project_config.DefineVal>,
+) -> ReleasePlan {
+    let n = irs.len()
+    if n == 0 {
+        return ReleasePlan.inactive()
+    }
+
+    // 1. Fold compile-time constants & dead branches in every non-Closure namespace
+    let empty_consts: Map<str, bool> = Map.new()
+    for i in 0..n {
+        if irs[i].is_closure_js { continue }
+        let top_len = irs[i].top_exprs.len()
+        for ti in 0..top_len {
+            let orig = irs[i].top_exprs[ti]
+            let folded = fold_expr(mut irs[i].exprs, orig, defines, empty_consts)
+            irs[i].top_exprs[ti] = folded
+        }
+    }
+
+    // Build namespace index and flattened top-level statements per namespace
+    let ns_to_idx: Map<str, u64> = Map.new()
+    let flat_stmts: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(n)
+    for i in 0..n {
+        ns_to_idx.insert(irs[i].ns.clone(), i)
+        let flat: Vec<u32> = []
+        if !irs[i].is_closure_js {
+            flatten_top_stmts(irs[i].exprs, irs[i].top_exprs.clone(), mut flat)
+        }
+        flat_stmts.push(move flat)
+    }
+
+    let entry_set: Set<str> = Set.new()
+    if entries.len() > 0 {
+        for i in 0..entries.len() {
+            let _ = entry_set.insert(entries[i].clone())
+        }
+    } else {
+        for i in 0..n {
+            let _ = entry_set.insert(irs[i].ns.clone())
+        }
+    }
+
+    // 2. Whole-program reachability worklist
+    let live_ns: Set<str> = Set.new()
+    let live_vars: Set<str> = Set.new()
+    let live_multi: Set<str> = Set.new()
+    let unmangleable: Set<str> = Set.new()
+    let cross_ns_refs: Set<str> = Set.new()
+    let mutated_vars: Set<str> = Set.new()
+    let mutated_core_vars: Set<str> = Set.new()
+
+    let js_root_set: Set<str> = Set.new()
+    for i in 0..js_bridge_roots.len() {
+        let _ = js_root_set.insert(js_bridge_roots[i].clone())
+    }
+
+    // Track which flattened top-level statement indices (ns_idx, stmt_pos) have already been traversed
+    let visited_stmts: Vec<Vec<bool>> = Vec.with_capacity<Vec<bool>>(n)
+    for i in 0..n {
+        visited_stmts.push(Vec.filled(flat_stmts[i].len(), false))
+    }
+
+    // Seed entry namespaces and their ^:export vars, plus JS-bridge `goog:` roots (all defs kept & unmangled)
+    for i in 0..n {
+        let is_entry = entry_set.contains(irs[i].ns)
+        let is_js_root = js_root_set.contains(irs[i].ns)
+        if !is_entry && !is_js_root { continue }
+        let _ = live_ns.insert(irs[i].ns.clone())
+        for j in 0..flat_stmts[i].len() {
+            let sid = flat_stmts[i][j]
+            match irs[i].exprs.nodes[sid.to_u64()].kind {
+                .Def { name, is_export, .. } => {
+                    if is_export || is_js_root {
+                        let k = fq_key(irs[i].ns, name)
+                        let _ = live_vars.insert(k.clone())
+                        let _ = unmangleable.insert(k)
+                    }
+                }
+                .DefMulti { name, is_export, .. } => {
+                    if is_export || is_js_root {
+                        let k = fq_key(irs[i].ns, name)
+                        let _ = live_vars.insert(k.clone())
+                        let _ = live_multi.insert(k.clone())
+                        let _ = unmangleable.insert(k)
+                    }
+                }
+                .DefProtocol { name, methods, .. } => {
+                    if is_js_root {
+                        let pk = fq_key(irs[i].ns, name)
+                        let _ = live_vars.insert(pk.clone())
+                        let _ = unmangleable.insert(pk)
+                        for mi in 0..methods.len() {
+                            let mk = fq_key(irs[i].ns, methods[mi])
+                            let _ = live_vars.insert(mk.clone())
+                            let _ = unmangleable.insert(mk)
+                        }
+                    }
+                }
+                .DefType { name, is_record, .. } => {
+                    if is_js_root {
+                        let k0 = fq_key(irs[i].ns, name)
+                        let k1 = fq_key(irs[i].ns, "->$name")
+                        let _ = live_vars.insert(k0.clone())
+                        let _ = unmangleable.insert(k0)
+                        let _ = live_vars.insert(k1.clone())
+                        let _ = unmangleable.insert(k1)
+                        if is_record {
+                            let k2 = fq_key(irs[i].ns, "map->$name")
+                            let _ = live_vars.insert(k2.clone())
+                            let _ = unmangleable.insert(k2)
+                        }
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+
+    // Track namespaces required directly or transitively by any live namespace (handles require-only facades!)
+    let req_reachable_ns: Set<str> = live_ns.clone()
+
+    // Fixed-point reachability loop
+    let changed = true
+    while changed {
+        changed = false
+        // Propagate transitive :require reachability from live_ns through require-only facade namespaces
+        let r_changed = true
+        while r_changed {
+            r_changed = false
+            for i in 0..n {
+                let cur_ns = irs[i].ns
+                if !req_reachable_ns.contains(cur_ns) { continue }
+                for ri in 0..irs[i].decl.req_ns.len() {
+                    let r = irs[i].decl.req_ns[ri]
+                    if ns_to_idx.contains(r) && !req_reachable_ns.contains(r) {
+                        let _ = req_reachable_ns.insert(r.clone())
+                        r_changed = true
+                    }
+                }
+            }
+        }
+
+        // Pull in any transitively-required namespace that has external side effects
+        for ridx in 0..n {
+            let r = irs[ridx].ns
+            if live_ns.contains(r) || !req_reachable_ns.contains(r) { continue }
+            let pull = if irs[ridx].is_closure_js {
+                true
+            } else {
+                for rj in 0..flat_stmts[ridx].len() {
+                    let rsid = flat_stmts[ridx][rj]
+                    match irs[ridx].exprs.nodes[rsid.to_u64()].kind {
+                        .Nil | .Bool { .. } | .Int { .. } | .Float { .. } | .Str { .. } |
+                        .Regex { .. } | .Keyword { .. } | .SymbolLit { .. } |
+                        .DefMulti { .. } | .DefProtocol { .. } | .DefType { .. } => ()
+                        .Def { init, .. } => {
+                            if init != cljs_ts.ir.NO_EXPR && !is_pure_expr(irs[ridx].exprs, init) &&
+                               expr_has_external_effect(r, irs[ridx].exprs, init) {
+                                break true
+                            }
+                        }
+                        .DefMethod { multi, .. } => {
+                            if multi.to_u64() < irs[ridx].exprs.nodes.len() {
+                                if irs[ridx].exprs.nodes[multi.to_u64()].kind is .VarRef { ns: mns, name: mnm } {
+                                    if live_multi.contains(fq_key(mns, mnm)) {
+                                        break true
+                                    }
+                                }
+                            }
+                        }
+                        .ExtendType { target_expr, impls, .. } => {
+                            if extend_type_is_live(irs[ridx], target_expr, impls, live_vars) {
+                                break true
+                            }
+                        }
+                        _ => {
+                            if !is_pure_expr(irs[ridx].exprs, rsid) &&
+                               expr_has_external_effect(r, irs[ridx].exprs, rsid) {
+                                break true
+                            }
+                        }
+                    }
+                } else {
+                    false
+                }
+            }
+            if pull {
+                let _ = live_ns.insert(r.clone())
+                changed = true
+            }
+        }
+
+        // Also pull in any require-only facade namespace that sits between a live_ns and a pulled live_ns
+        for i in 0..n {
+            let cur_ns = irs[i].ns
+            if live_ns.contains(cur_ns) || !req_reachable_ns.contains(cur_ns) { continue }
+            for ri in 0..irs[i].decl.req_ns.len() {
+                if live_ns.contains(irs[i].decl.req_ns[ri]) {
+                    let _ = live_ns.insert(cur_ns.clone())
+                    changed = true
+                    break
+                }
+            }
+        }
+
+        for i in 0..n {
+            let cur_ns = irs[i].ns
+            if !live_ns.contains(cur_ns) { continue }
+
+            // Closure JS namespaces keep all their required namespaces and their public vars alive & unmangled
+            if irs[i].is_closure_js {
+                for ri in 0..irs[i].decl.req_ns.len() {
+                    let r = irs[i].decl.req_ns[ri]
+                    let .Some(ridx) = ns_to_idx.lookup(r) else { continue }
+                    if !live_ns.contains(r) {
+                        let _ = live_ns.insert(r.clone())
+                        let _ = req_reachable_ns.insert(r.clone())
+                        changed = true
+                    }
+                    for rj in 0..flat_stmts[ridx].len() {
+                        let rsid = flat_stmts[ridx][rj]
+                        match irs[ridx].exprs.nodes[rsid.to_u64()].kind {
+                            .Def { name, .. } => {
+                                let k = fq_key(r, name)
+                                if !live_vars.contains(k) { let _ = live_vars.insert(k.clone()); changed = true }
+                                let _ = unmangleable.insert(k)
+                            }
+                            .DefMulti { name, .. } => {
+                                let k = fq_key(r, name)
+                                if !live_vars.contains(k) { let _ = live_vars.insert(k.clone()); changed = true }
+                                if !live_multi.contains(k) { let _ = live_multi.insert(k.clone()); changed = true }
+                                let _ = unmangleable.insert(k)
+                            }
+                            .DefProtocol { name, methods, .. } => {
+                                let pk = fq_key(r, name)
+                                if !live_vars.contains(pk) { let _ = live_vars.insert(pk.clone()); changed = true }
+                                let _ = unmangleable.insert(pk)
+                                for mi in 0..methods.len() {
+                                    let mk = fq_key(r, methods[mi])
+                                    if !live_vars.contains(mk) { let _ = live_vars.insert(mk.clone()); changed = true }
+                                    let _ = unmangleable.insert(mk)
+                                }
+                            }
+                            .DefType { name, is_record, .. } => {
+                                let k0 = fq_key(r, name)
+                                let k1 = fq_key(r, "->$name")
+                                if !live_vars.contains(k0) { let _ = live_vars.insert(k0.clone()); changed = true }
+                                if !live_vars.contains(k1) { let _ = live_vars.insert(k1.clone()); changed = true }
+                                let _ = unmangleable.insert(k0)
+                                let _ = unmangleable.insert(k1)
+                                if is_record {
+                                    let k2 = fq_key(r, "map->$name")
+                                    if !live_vars.contains(k2) { let _ = live_vars.insert(k2.clone()); changed = true }
+                                    let _ = unmangleable.insert(k2)
+                                }
+                            }
+                            _ => ()
+                        }
+                    }
+                }
+                continue
+            }
+
+            // Traverse live top-level statements in `cur_ns`
+            let refs_buf: Vec<(str, str)> = []
+            for j in 0..flat_stmts[i].len() {
+                if visited_stmts[i][j] { continue }
+                let sid = flat_stmts[i][j]
+                let should_visit = match irs[i].exprs.nodes[sid.to_u64()].kind {
+                    .Nil | .Bool { .. } | .Int { .. } | .Float { .. } | .Str { .. } |
+                    .Regex { .. } | .Keyword { .. } | .SymbolLit { .. } => {
+                        visited_stmts[i][j] = true
+                        false
+                    }
+                    .Def { name, init, is_export, .. } => {
+                        let k = fq_key(cur_ns, name)
+                        if init == cljs_ts.ir.NO_EXPR {
+                            visited_stmts[i][j] = true
+                            false
+                        } else if live_vars.contains(k) {
+                            true
+                        } else if (is_export && entry_set.contains(cur_ns)) || !is_pure_expr(irs[i].exprs, init) {
+                            let _ = live_vars.insert(k)
+                            changed = true
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    .DefMulti { name, is_export, .. } => {
+                        let k = fq_key(cur_ns, name)
+                        if live_vars.contains(k) || (is_export && entry_set.contains(cur_ns)) {
+                            let _ = live_vars.insert(k.clone())
+                            if !live_multi.contains(k) {
+                                let _ = live_multi.insert(k)
+                                changed = true
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    .DefMethod { multi, .. } => {
+                        if multi.to_u64() < irs[i].exprs.nodes.len() {
+                            if irs[i].exprs.nodes[multi.to_u64()].kind is .VarRef { ns: mns, name: mnm } {
+                                live_multi.contains(fq_key(mns, mnm))
+                            } else {
+                                true
+                            }
+                        } else {
+                            true
+                        }
+                    }
+                    .DefProtocol { name, methods, .. } => {
+                        let p_live = live_vars.contains(fq_key(cur_ns, name))
+                        if !p_live {
+                            for mi in 0..methods.len() {
+                                if live_vars.contains(fq_key(cur_ns, methods[mi])) {
+                                    p_live = true
+                                    break
+                                }
+                            }
+                        }
+                        if p_live {
+                            let pk = fq_key(cur_ns, name)
+                            let _ = live_vars.insert(pk.clone())
+                            let _ = unmangleable.insert(pk)
+                            for mi in 0..methods.len() {
+                                let mk = fq_key(cur_ns, methods[mi])
+                                let _ = live_vars.insert(mk.clone())
+                                let _ = unmangleable.insert(mk)
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    .DefType { name, is_record, .. } => {
+                        let k0 = fq_key(cur_ns, name)
+                        let k1 = fq_key(cur_ns, "->$name")
+                        let k2 = fq_key(cur_ns, "map->$name")
+                        let t_live = live_vars.contains(k0) || live_vars.contains(k1) || (is_record && live_vars.contains(k2))
+                        if t_live {
+                            let _ = live_vars.insert(k0.clone())
+                            let _ = unmangleable.insert(k0)
+                            let _ = live_vars.insert(k1.clone())
+                            let _ = unmangleable.insert(k1)
+                            if is_record {
+                                let _ = live_vars.insert(k2.clone())
+                                let _ = unmangleable.insert(k2)
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    .ExtendType { target_expr, impls, .. } => {
+                        extend_type_is_live(irs[i], target_expr, impls, live_vars)
+                    }
+                    _ => true
+                }
+                if should_visit {
+                    visited_stmts[i][j] = true
+                    collect_refs_in_expr(
+                        cur_ns,
+                        irs[i].pool,
+                        irs[i].exprs,
+                        sid,
+                        mut refs_buf,
+                        mut unmangleable,
+                        mut cross_ns_refs,
+                        mut mutated_vars,
+                        mut mutated_core_vars,
+                    )
+                }
+            }
+
+            for ri in 0..refs_buf.len() {
+                let rns = refs_buf[ri].0
+                let rnm = refs_buf[ri].1
+                let rk = fq_key(rns, rnm)
+                if ns_to_idx.contains(rns) && !live_ns.contains(rns) {
+                    let _ = live_ns.insert(rns.clone())
+                    let _ = req_reachable_ns.insert(rns.clone())
+                    changed = true
+                }
+                if !live_vars.contains(rk) {
+                    let _ = live_vars.insert(rk)
+                    changed = true
+                }
+            }
+        }
+    }
+
+    // 3. Identify direct-callable function vars, private locals, and per-namespace mangled properties
+    let fn_candidates: Set<str> = Set.new()
+    let non_fn_defs: Set<str> = Set.new()
+    let private_def_names: Set<str> = Set.new()
+
+    for i in 0..n {
+        let cur_ns = irs[i].ns
+        if !live_ns.contains(cur_ns) || irs[i].is_closure_js { continue }
+        for di in 0..irs[i].defs.len() {
+            let d = irs[i].defs[di]
+            let dk = fq_key(cur_ns, d.name)
+            if d.is_export {
+                let _ = unmangleable.insert(dk.clone())
+            }
+            if d.is_private && !d.is_export {
+                let _ = private_def_names.insert(dk)
+            }
+        }
+        for j in 0..flat_stmts[i].len() {
+            let sid = flat_stmts[i][j]
+            match irs[i].exprs.nodes[sid.to_u64()].kind {
+                .Def { name, init, is_export, .. } => {
+                    let k = fq_key(cur_ns, name)
+                    if is_export { let _ = unmangleable.insert(k.clone()) }
+                    if !live_vars.contains(k) || init == cljs_ts.ir.NO_EXPR { continue }
+                    if init.to_u64() < irs[i].exprs.nodes.len() && (irs[i].exprs.nodes[init.to_u64()].kind is .Fn { .. }) && !expr_uses_js_this(irs[i].exprs, init) {
+                        let _ = fn_candidates.insert(k)
+                    } else {
+                        let _ = non_fn_defs.insert(k)
+                    }
+                }
+                .DefMulti { name, is_export, .. } => {
+                    let k = fq_key(cur_ns, name)
+                    if is_export { let _ = unmangleable.insert(k.clone()) }
+                    if live_vars.contains(k) {
+                        let _ = fn_candidates.insert(k)
+                    }
+                }
+                .DefProtocol { name, methods, .. } => {
+                    let _ = unmangleable.insert(fq_key(cur_ns, name))
+                    let _ = non_fn_defs.insert(fq_key(cur_ns, name))
+                    for mi in 0..methods.len() {
+                        let mk = fq_key(cur_ns, methods[mi])
+                        let _ = unmangleable.insert(mk.clone())
+                        let _ = fn_candidates.insert(mk)
+                    }
+                }
+                .DefType { name, is_record, .. } => {
+                    let _ = unmangleable.insert(fq_key(cur_ns, name))
+                    let _ = non_fn_defs.insert(fq_key(cur_ns, name))
+                    let _ = unmangleable.insert(fq_key(cur_ns, "->$name"))
+                    let _ = fn_candidates.insert(fq_key(cur_ns, "->$name"))
+                    if is_record {
+                        let _ = unmangleable.insert(fq_key(cur_ns, "map->$name"))
+                        let _ = fn_candidates.insert(fq_key(cur_ns, "map->$name"))
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+
+    let direct_fn_vars: Set<str> = Set.new()
+    let fn_cand_list = fn_candidates.items_view()
+    for i in 0..fn_cand_list.len() {
+        let k = fn_cand_list[i]
+        if !non_fn_defs.contains(k) && !mutated_vars.contains(k) {
+            let _ = direct_fn_vars.insert(k.clone())
+        }
+    }
+
+    let private_local_vars: Set<str> = Set.new()
+    let mangled_props: Map<str, str> = Map.new()
+    let defined_with_init: Set<str> = Set.new()
+
+    for i in 0..n {
+        let cur_ns = irs[i].ns
+        if !live_ns.contains(cur_ns) || irs[i].is_closure_js { continue }
+
+        // Collect all live defined var names in deterministic order, and reserve unmangleable munged props
+        // (including missing vars referenced via `exists?` so mangled names never collide with nonexistent checks)
+        let reserved_props: Set<str> = Set.new()
+        let ns_prefix = "${cur_ns}/"
+        let unm_v = unmangleable.items_view()
+        for ui in 0..unm_v.len() {
+            if unm_v[ui].starts_with(ns_prefix) {
+                let tail_v: view str = unm_v[ui][ns_prefix.len()..unm_v[ui].len()]
+                let _ = reserved_props.insert(cljs_ts.munge.munge_ident(tail_v.to_owned()))
+            }
+        }
+        let to_mangle: Vec<str> = []
+        let seen_in_ns: Set<str> = Set.new()
+
+        for j in 0..flat_stmts[i].len() {
+            let sid = flat_stmts[i][j]
+            let vname_opt: Option<str> = match irs[i].exprs.nodes[sid.to_u64()].kind {
+                .Def { name, init, .. } => if init != cljs_ts.ir.NO_EXPR {
+                    let _ = defined_with_init.insert(fq_key(cur_ns, name))
+                    .Some(name.clone())
+                } else {
+                    .None
+                }
+                .DefMulti { name, .. } => {
+                    let _ = defined_with_init.insert(fq_key(cur_ns, name))
+                    .Some(name.clone())
+                }
+                _ => .None
+            }
+            let .Some(vname) = vname_opt else { continue }
+            if seen_in_ns.contains(vname) { continue }
+            let _ = seen_in_ns.insert(vname.clone())
+            let k = fq_key(cur_ns, vname)
+            if !live_vars.contains(k) { continue }
+
+            if unmangleable.contains(k) {
+                let _ = reserved_props.insert(cljs_ts.munge.munge_ident(vname))
+            } else if private_def_names.contains(k) && !cross_ns_refs.contains(k) {
+                let _ = private_local_vars.insert(k)
+            } else {
+                to_mangle.push(vname)
+            }
+        }
+        // Also reserve protocol / deftype names in this namespace
+        for j in 0..flat_stmts[i].len() {
+            let sid = flat_stmts[i][j]
+            match irs[i].exprs.nodes[sid.to_u64()].kind {
+                .DefProtocol { name, methods, .. } => {
+                    let _ = reserved_props.insert(cljs_ts.munge.munge_ident(name))
+                    for mi in 0..methods.len() {
+                        let _ = reserved_props.insert(cljs_ts.munge.munge_ident(methods[mi]))
+                    }
+                }
+                .DefType { name, is_record, .. } => {
+                    let _ = reserved_props.insert(cljs_ts.munge.munge_ident(name))
+                    let _ = reserved_props.insert(cljs_ts.munge.munge_ident("->$name"))
+                    if is_record {
+                        let _ = reserved_props.insert(cljs_ts.munge.munge_ident("map->$name"))
+                    }
+                }
+                _ => ()
+            }
+        }
+
+        to_mangle.sort()
+        let next_id: u64 = 0
+        for mi in 0..to_mangle.len() {
+            let prop = ""
+            while true {
+                let cand = encode_short_ident(next_id)
+                next_id += 1
+                if !is_js_reserved(cand) && !reserved_props.contains(cand) {
+                    prop = cand
+                    break
+                }
+            }
+            let _ = reserved_props.insert(prop.clone())
+            mangled_props.insert(fq_key(cur_ns, to_mangle[mi]), prop)
+        }
+    }
+
+    // 4. Collect cross-module shared keywords (used >= 2x globally) & shared small constant literals (used >= 3x globally)
+    let tmp_plan = ReleasePlan {
+        active: true
+        live_ns: live_ns.clone()
+        live_vars: live_vars.clone()
+        live_multi: live_multi.clone()
+        direct_fn_vars: direct_fn_vars.clone()
+        mutated_core_vars: mutated_core_vars.clone()
+        private_local_vars: private_local_vars.clone()
+        mangled_props: mangled_props.clone()
+        defined_with_init: defined_with_init.clone()
+        shared_kws: Map.new()
+        shared_kw_order: []
+        shared_lits: Map.new()
+        shared_lit_order: []
+    }
+    let kw_counts: Map<str, u64> = Map.new()
+    for i in 0..n {
+        if !live_ns.contains(irs[i].ns) || irs[i].is_closure_js { continue }
+        for j in 0..flat_stmts[i].len() {
+            let sid = flat_stmts[i][j]
+            if !tmp_plan.is_stmt_live(irs[i], sid) { continue }
+            count_kws_in_expr(irs[i].pool, irs[i].exprs, sid, mut kw_counts)
+        }
+    }
+    let hot_kws: Vec<str> = []
+    let kw_keys = kw_counts.keys_view()
+    for i in 0..kw_keys.len() {
+        if (kw_counts.lookup(kw_keys[i]) ?? 0u64) >= 2u64 {
+            hot_kws.push(kw_keys[i].clone())
+        }
+    }
+    hot_kws.sort()
+    let shared_kws: Map<str, str> = Map.new()
+    let shared_kw_order: Vec<(str, str)> = []
+    let next_const_id: u64 = 0
+    for i in 0..hot_kws.len() {
+        let prop = next_const_prop(mut next_const_id)
+        shared_kws.insert(hot_kws[i].clone(), prop.clone())
+        shared_kw_order.push((prop, hot_kws[i].clone()))
+    }
+
+    let lit_counts: Map<str, u64> = Map.new()
+    for i in 0..n {
+        if !live_ns.contains(irs[i].ns) || irs[i].is_closure_js { continue }
+        for j in 0..flat_stmts[i].len() {
+            let sid = flat_stmts[i][j]
+            if !tmp_plan.is_stmt_live(irs[i], sid) { continue }
+            count_const_lits_in_expr(irs[i].exprs, sid, shared_kws, mut lit_counts)
+        }
+    }
+    let hot_lits: Vec<str> = []
+    let lit_keys = lit_counts.keys_view()
+    for i in 0..lit_keys.len() {
+        if (lit_counts.lookup(lit_keys[i]) ?? 0u64) >= 3u64 {
+            hot_lits.push(lit_keys[i].clone())
+        }
+    }
+    hot_lits.sort()
+    let shared_lits: Map<str, str> = Map.new()
+    let shared_lit_order: Vec<(str, str)> = []
+    for i in 0..hot_lits.len() {
+        let prop = next_const_prop(mut next_const_id)
+        shared_lits.insert(hot_lits[i].clone(), prop.clone())
+        shared_lit_order.push((prop, hot_lits[i].clone()))
+    }
+
+    ReleasePlan {
+        active: true
+        live_ns: move live_ns
+        live_vars: move live_vars
+        live_multi: move live_multi
+        direct_fn_vars: move direct_fn_vars
+        mutated_core_vars: move mutated_core_vars
+        private_local_vars: move private_local_vars
+        mangled_props: move mangled_props
+        defined_with_init: move defined_with_init
+        shared_kws: move shared_kws
+        shared_kw_order: move shared_kw_order
+        shared_lits: move shared_lits
+        shared_lit_order: move shared_lit_order
+    }
+}
+
+priv fn next_const_prop(mut next_id: u64) -> str {
+    while true {
+        let cand = encode_short_ident(next_id)
+        next_id += 1
+        if !is_js_reserved(cand) {
+            return cand
+        }
+    }
+    "_c0"
+}
+
+priv fn push_const_js_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    let b: [u8] = s
+    for i in 0..b.len() {
+        let c = b[i]
+        match c {
+            '"' => out.push_str("\\\"")
+            '\\' => out.push_str("\\\\")
+            '\n' => out.push_str("\\n")
+            '\r' => out.push_str("\\r")
+            '\t' => out.push_str("\\t")
+            _ => {
+                if c < 32u8 {
+                    out.push_str("\\x")
+                    let hi = (c >> 4u8) & 15u8
+                    let lo = c & 15u8
+                    out.push_byte(if hi < 10u8 { '0' + hi } else { 'a' + (hi - 10u8) })
+                    out.push_byte(if lo < 10u8 { '0' + lo } else { 'a' + (lo - 10u8) })
+                } else {
+                    out.push_byte(c)
+                }
+            }
+        }
+    }
+    out.push_byte('"')
+}
+
+priv fn count_kws_in_quoted(pool: cljs_ts.edn.FormPool, fid: u32, mut kw_counts: Map<str, u64>) {
+    if fid == cljs_ts.edn.NO_FORM || fid.to_u64() >= pool.nodes.len() { return }
+    match pool.nodes[fid.to_u64()].kind {
+        .Keyword { ns, name, .. } => {
+            let fq = if ns.is_empty() { name.clone() } else { "$ns/$name" }
+            let prev = kw_counts.lookup(fq) ?? 0u64
+            kw_counts.insert(fq, prev + 1)
+        }
+        .Vector { items } | .List { items } | .Set { items } => {
+            for i in 0..items.len() { count_kws_in_quoted(pool, items[i], mut kw_counts) }
+        }
+        .Map { entries } => {
+            for i in 0..entries.len() { count_kws_in_quoted(pool, entries[i], mut kw_counts) }
+        }
+        .Tagged { val, .. } => count_kws_in_quoted(pool, val, mut kw_counts)
+        _ => ()
+    }
+}
+
+priv fn count_kws_in_expr(
+    pool: cljs_ts.edn.FormPool,
+    exprs: cljs_ts.ir.ExprPool,
+    id: u32,
+    mut kw_counts: Map<str, u64>,
+) {
+    if id == cljs_ts.ir.NO_EXPR || id.to_u64() >= exprs.nodes.len() { return }
+    match exprs.nodes[id.to_u64()].kind {
+        .Keyword { ns, name } => {
+            let fq = if ns.is_empty() { name.clone() } else { "$ns/$name" }
+            let prev = kw_counts.lookup(fq) ?? 0u64
+            kw_counts.insert(fq, prev + 1)
+        }
+        .Quote { form_id } => count_kws_in_quoted(pool, form_id, mut kw_counts)
+        .Vector { items } | .Set { items } | .ListLit { items } | .JsArray { items } |
+        .Do { exprs: items } | .Recur { args: items } | .JsRaw { args: items, .. } => {
+            for i in 0..items.len() { count_kws_in_expr(pool, exprs, items[i], mut kw_counts) }
+        }
+        .Map { entries } => {
+            for i in 0..entries.len() { count_kws_in_expr(pool, exprs, entries[i], mut kw_counts) }
+        }
+        .JsObject { entries } => {
+            for i in 0..entries.len() { count_kws_in_expr(pool, exprs, entries[i].val, mut kw_counts) }
+        }
+        .Def { init, .. } => count_kws_in_expr(pool, exprs, init, mut kw_counts)
+        .If { test_e, then_e, else_e } => {
+            count_kws_in_expr(pool, exprs, test_e, mut kw_counts)
+            count_kws_in_expr(pool, exprs, then_e, mut kw_counts)
+            count_kws_in_expr(pool, exprs, else_e, mut kw_counts)
+        }
+        .Let { bindings, body } | .Loop { bindings, body } => {
+            for i in 0..bindings.len() { count_kws_in_expr(pool, exprs, bindings[i].init, mut kw_counts) }
+            count_kws_in_expr(pool, exprs, body, mut kw_counts)
+        }
+        .Letfn { fns, body } => {
+            for i in 0..fns.len() { count_kws_in_expr(pool, exprs, fns[i].init, mut kw_counts) }
+            count_kws_in_expr(pool, exprs, body, mut kw_counts)
+        }
+        .Fn { arities, .. } => {
+            for i in 0..arities.len() { count_kws_in_expr(pool, exprs, arities[i].body, mut kw_counts) }
+        }
+        .Call { callee, args } => {
+            count_kws_in_expr(pool, exprs, callee, mut kw_counts)
+            for i in 0..args.len() { count_kws_in_expr(pool, exprs, args[i], mut kw_counts) }
+        }
+        .MethodCall { target, args, .. } => {
+            count_kws_in_expr(pool, exprs, target, mut kw_counts)
+            for i in 0..args.len() { count_kws_in_expr(pool, exprs, args[i], mut kw_counts) }
+        }
+        .PropGet { target, .. } => count_kws_in_expr(pool, exprs, target, mut kw_counts)
+        .New { ctor, args } => {
+            count_kws_in_expr(pool, exprs, ctor, mut kw_counts)
+            for i in 0..args.len() { count_kws_in_expr(pool, exprs, args[i], mut kw_counts) }
+        }
+        .SetBang { target, value } => {
+            count_kws_in_expr(pool, exprs, target, mut kw_counts)
+            count_kws_in_expr(pool, exprs, value, mut kw_counts)
+        }
+        .Throw { err } => count_kws_in_expr(pool, exprs, err, mut kw_counts)
+        .Try { body, catch_body, finally_body, .. } => {
+            count_kws_in_expr(pool, exprs, body, mut kw_counts)
+            count_kws_in_expr(pool, exprs, catch_body, mut kw_counts)
+            count_kws_in_expr(pool, exprs, finally_body, mut kw_counts)
+        }
+        .Case { expr, clauses, default_e } => {
+            count_kws_in_expr(pool, exprs, expr, mut kw_counts)
+            for i in 0..clauses.len() {
+                for ti in 0..clauses[i].tests.len() {
+                    count_kws_in_expr(pool, exprs, clauses[i].tests[ti], mut kw_counts)
+                }
+                count_kws_in_expr(pool, exprs, clauses[i].body, mut kw_counts)
+            }
+            count_kws_in_expr(pool, exprs, default_e, mut kw_counts)
+        }
+        .DefMulti { dispatch_fn, hierarchy, default_val, .. } => {
+            count_kws_in_expr(pool, exprs, dispatch_fn, mut kw_counts)
+            count_kws_in_expr(pool, exprs, hierarchy, mut kw_counts)
+            count_kws_in_expr(pool, exprs, default_val, mut kw_counts)
+        }
+        .DefMethod { multi, dispatch_val, fn_e } => {
+            count_kws_in_expr(pool, exprs, multi, mut kw_counts)
+            count_kws_in_expr(pool, exprs, dispatch_val, mut kw_counts)
+            count_kws_in_expr(pool, exprs, fn_e, mut kw_counts)
+        }
+        .DefType { impls, .. } | .Reify { impls } => {
+            for i in 0..impls.len() {
+                for j in 0..impls[i].methods.len() {
+                    count_kws_in_expr(pool, exprs, impls[i].methods[j].body, mut kw_counts)
+                }
+            }
+        }
+        .Specify { target, impls, .. } | .ExtendType { target_expr: target, impls, .. } => {
+            count_kws_in_expr(pool, exprs, target, mut kw_counts)
+            for i in 0..impls.len() {
+                for j in 0..impls[i].methods.len() {
+                    count_kws_in_expr(pool, exprs, impls[i].methods[j].body, mut kw_counts)
+                }
+            }
+        }
+        .Binding { pairs, body } => {
+            for i in 0..pairs.len() { count_kws_in_expr(pool, exprs, pairs[i].val, mut kw_counts) }
+            count_kws_in_expr(pool, exprs, body, mut kw_counts)
+        }
+        _ => ()
+    }
+}
+
+priv fn serialize_const_atom(
+    exprs: cljs_ts.ir.ExprPool,
+    id: u32,
+    shared_kws: Map<str, str>,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    if id == cljs_ts.ir.NO_EXPR || id.to_u64() >= exprs.nodes.len() { return false }
+    match exprs.nodes[id.to_u64()].kind {
+        .Nil => { out.push_str("null"); true }
+        .Bool { val } => { out.push_str(if val { "true" } else { "false" }); true }
+        .Int { raw } => {
+            if raw.contains("r") || raw.contains("R") || raw.ends_with("N") || raw.ends_with("M") || (raw.len() > 1 && raw.starts_with("0")) {
+                return false
+            }
+            out.push_str(raw)
+            true
+        }
+        .Str { val } => {
+            if val.len() > 48 { return false }
+            push_const_js_str(mut out, val)
+            true
+        }
+        .Keyword { ns, name } => {
+            let fq = if ns.is_empty() { name.clone() } else { "$ns/$name" }
+            if shared_kws.lookup(fq) is .Some(p) {
+                out.push_str("e.")
+                out.push_str(p)
+            } else {
+                out.push_str("K(")
+                push_const_js_str(mut out, fq)
+                out.push_byte(')')
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+/// Serializes a small pure constant `Map` or `Vector` into its canonical `cljs_k.js` initializer.
+pub fn serialize_const_collection(
+    exprs: cljs_ts.ir.ExprPool,
+    id: u32,
+    shared_kws: Map<str, str>,
+) -> Option<str> {
+    if id == cljs_ts.ir.NO_EXPR || id.to_u64() >= exprs.nodes.len() { return .None }
+    match exprs.nodes[id.to_u64()].kind {
+        .Map { entries } => {
+            if entries.len() == 0 || entries.len() > 8 { return .None }
+            let b = std.bytes.Bytes.new()
+            b.push_str("M([")
+            for i in 0..entries.len() {
+                if i > 0 { b.push_byte(',') }
+                if !serialize_const_atom(exprs, entries[i], shared_kws, mut b) { return .None }
+            }
+            b.push_str("])")
+            .Some(b.to_str() ?? "")
+        }
+        .Vector { items } => {
+            if items.len() == 0 || items.len() > 6 { return .None }
+            let b = std.bytes.Bytes.new()
+            b.push_str("V([")
+            for i in 0..items.len() {
+                if i > 0 { b.push_byte(',') }
+                if !serialize_const_atom(exprs, items[i], shared_kws, mut b) { return .None }
+            }
+            b.push_str("])")
+            .Some(b.to_str() ?? "")
+        }
+        _ => .None
+    }
+}
+
+priv fn count_const_lits_in_expr(
+    exprs: cljs_ts.ir.ExprPool,
+    id: u32,
+    shared_kws: Map<str, str>,
+    mut lit_counts: Map<str, u64>,
+) {
+    if id == cljs_ts.ir.NO_EXPR || id.to_u64() >= exprs.nodes.len() { return }
+    if serialize_const_collection(exprs, id, shared_kws) is .Some(key) {
+        let prev = lit_counts.lookup(key) ?? 0u64
+        lit_counts.insert(key, prev + 1)
+        return
+    }
+    match exprs.nodes[id.to_u64()].kind {
+        .Vector { items } | .Set { items } | .ListLit { items } | .JsArray { items } |
+        .Do { exprs: items } | .Recur { args: items } | .JsRaw { args: items, .. } => {
+            for i in 0..items.len() { count_const_lits_in_expr(exprs, items[i], shared_kws, mut lit_counts) }
+        }
+        .Map { entries } => {
+            for i in 0..entries.len() { count_const_lits_in_expr(exprs, entries[i], shared_kws, mut lit_counts) }
+        }
+        .JsObject { entries } => {
+            for i in 0..entries.len() { count_const_lits_in_expr(exprs, entries[i].val, shared_kws, mut lit_counts) }
+        }
+        .Def { init, .. } => count_const_lits_in_expr(exprs, init, shared_kws, mut lit_counts)
+        .If { test_e, then_e, else_e } => {
+            count_const_lits_in_expr(exprs, test_e, shared_kws, mut lit_counts)
+            count_const_lits_in_expr(exprs, then_e, shared_kws, mut lit_counts)
+            count_const_lits_in_expr(exprs, else_e, shared_kws, mut lit_counts)
+        }
+        .Let { bindings, body } | .Loop { bindings, body } => {
+            for i in 0..bindings.len() { count_const_lits_in_expr(exprs, bindings[i].init, shared_kws, mut lit_counts) }
+            count_const_lits_in_expr(exprs, body, shared_kws, mut lit_counts)
+        }
+        .Letfn { fns, body } => {
+            for i in 0..fns.len() { count_const_lits_in_expr(exprs, fns[i].init, shared_kws, mut lit_counts) }
+            count_const_lits_in_expr(exprs, body, shared_kws, mut lit_counts)
+        }
+        .Fn { arities, .. } => {
+            for i in 0..arities.len() { count_const_lits_in_expr(exprs, arities[i].body, shared_kws, mut lit_counts) }
+        }
+        .Call { callee, args } => {
+            count_const_lits_in_expr(exprs, callee, shared_kws, mut lit_counts)
+            for i in 0..args.len() { count_const_lits_in_expr(exprs, args[i], shared_kws, mut lit_counts) }
+        }
+        .MethodCall { target, args, .. } => {
+            count_const_lits_in_expr(exprs, target, shared_kws, mut lit_counts)
+            for i in 0..args.len() { count_const_lits_in_expr(exprs, args[i], shared_kws, mut lit_counts) }
+        }
+        .PropGet { target, .. } => count_const_lits_in_expr(exprs, target, shared_kws, mut lit_counts)
+        .New { ctor, args } => {
+            count_const_lits_in_expr(exprs, ctor, shared_kws, mut lit_counts)
+            for i in 0..args.len() { count_const_lits_in_expr(exprs, args[i], shared_kws, mut lit_counts) }
+        }
+        .SetBang { target, value } => {
+            count_const_lits_in_expr(exprs, target, shared_kws, mut lit_counts)
+            count_const_lits_in_expr(exprs, value, shared_kws, mut lit_counts)
+        }
+        .Throw { err } => count_const_lits_in_expr(exprs, err, shared_kws, mut lit_counts)
+        .Try { body, catch_body, finally_body, .. } => {
+            count_const_lits_in_expr(exprs, body, shared_kws, mut lit_counts)
+            count_const_lits_in_expr(exprs, catch_body, shared_kws, mut lit_counts)
+            count_const_lits_in_expr(exprs, finally_body, shared_kws, mut lit_counts)
+        }
+        .Case { expr, clauses, default_e } => {
+            count_const_lits_in_expr(exprs, expr, shared_kws, mut lit_counts)
+            for i in 0..clauses.len() { count_const_lits_in_expr(exprs, clauses[i].body, shared_kws, mut lit_counts) }
+            count_const_lits_in_expr(exprs, default_e, shared_kws, mut lit_counts)
+        }
+        .DefMulti { dispatch_fn, hierarchy, default_val, .. } => {
+            count_const_lits_in_expr(exprs, dispatch_fn, shared_kws, mut lit_counts)
+            count_const_lits_in_expr(exprs, hierarchy, shared_kws, mut lit_counts)
+            count_const_lits_in_expr(exprs, default_val, shared_kws, mut lit_counts)
+        }
+        .DefMethod { multi, dispatch_val, fn_e } => {
+            count_const_lits_in_expr(exprs, multi, shared_kws, mut lit_counts)
+            count_const_lits_in_expr(exprs, dispatch_val, shared_kws, mut lit_counts)
+            count_const_lits_in_expr(exprs, fn_e, shared_kws, mut lit_counts)
+        }
+        .DefType { impls, .. } | .Reify { impls } => {
+            for i in 0..impls.len() {
+                for j in 0..impls[i].methods.len() {
+                    count_const_lits_in_expr(exprs, impls[i].methods[j].body, shared_kws, mut lit_counts)
+                }
+            }
+        }
+        .Specify { target, impls, .. } | .ExtendType { target_expr: target, impls, .. } => {
+            count_const_lits_in_expr(exprs, target, shared_kws, mut lit_counts)
+            for i in 0..impls.len() {
+                for j in 0..impls[i].methods.len() {
+                    count_const_lits_in_expr(exprs, impls[i].methods[j].body, shared_kws, mut lit_counts)
+                }
+            }
+        }
+        .Binding { pairs, body } => {
+            for i in 0..pairs.len() { count_const_lits_in_expr(exprs, pairs[i].val, shared_kws, mut lit_counts) }
+            count_const_lits_in_expr(exprs, body, shared_kws, mut lit_counts)
+        }
+        _ => ()
+    }
+}
+
+/// Emits the shared release constants module (`cljs_k.js`) holding deduplicated keywords and
+/// repeated small constant collections across all live release modules.
+pub fn emit_shared_constants_js(plan: ReleasePlan) -> str {
+    let out = std.bytes.Bytes.with_capacity(8192)
+    out.push_str("\"use strict\";\nconst $$RT=require(\"./cljs_rt.js\"),K=$$RT.k,V=$$RT.vecLit,M=$$RT.mapLit,e=exports;\n")
+    for i in 0..plan.shared_kw_order.len() {
+        out.push_str("e.")
+        out.push_str(plan.shared_kw_order[i].0)
+        out.push_str("=K(")
+        push_const_js_str(mut out, plan.shared_kw_order[i].1)
+        out.push_str(");\n")
+    }
+    for i in 0..plan.shared_lit_order.len() {
+        out.push_str("e.")
+        out.push_str(plan.shared_lit_order[i].0)
+        out.push_byte('=')
+        out.push_str(plan.shared_lit_order[i].1)
+        out.push_str(";\n")
+    }
+    out.to_str() ?? ""
+}
+
+test "release optimization prunes dead code, folds goog.DEBUG, mangles internals, deduplicates cljs_k.js, and runs cleanly under Node" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("cljs-ts-release-opt") { root =>
+            let src_dir = std.path.join(root, "src/acme")
+            let out_dir = std.path.join(root, "out")
+            std.sys.Fs.make_dir_all(src_dir)?
+            std.sys.Fs.write_atomic(std.path.join(root, "deps.edn"), "{:paths [\"src\"]}\n")?
+            std.sys.Fs.write_atomic(
+                std.path.join(root, "shadow-cljs.edn"),
+                """
+                {:builds
+                 {:app {:target :npm-module
+                        :entries [acme.app]
+                        :closure-defines {goog.debug.LOGGING_ENABLED false}}}}
+                """,
+            )?
+            std.sys.Fs.write_atomic(
+                std.path.join(src_dir, "unused_lib.cljs"),
+                """
+                (ns acme.unused-lib)
+                (defn giant-dead-fn [x] (+ x 999))
+                """,
+            )?
+            std.sys.Fs.write_atomic(
+                std.path.join(src_dir, "reg.cljs"),
+                """
+                (ns acme.reg)
+                (defonce store (atom {}))
+                (defn register! [k v] (swap! store assoc k v))
+                (defn lookup [k] (get @store k))
+                """,
+            )?
+            std.sys.Fs.write_atomic(
+                std.path.join(src_dir, "ext.cljs"),
+                """
+                (ns acme.ext
+                  (:require [acme.reg :as reg]))
+                (reg/register! :acme/answer {:optional true})
+                """,
+            )?
+            std.sys.Fs.write_atomic(
+                std.path.join(src_dir, "helpers.cljs"),
+                """
+                (ns acme.helpers
+                  (:require [acme.unused-lib]))
+                (declare live-helper)
+                (defn- private-double [n] (* n 2))
+                (defn dead-helper [n] (+ n 12345))
+                (defmulti dead-mm :type)
+                (defmethod dead-mm :a [_] :dead-a)
+                (defmulti live-mm :kind :default ::fallback)
+                (defmethod live-mm :inc [m] (inc (:val m)))
+                (defmethod live-mm ::fallback [m] (:val m))
+                (defn live-helper [m]
+                  (let [base (private-double (live-mm m))
+                        opt1 {:optional true}
+                        opt2 {:optional true}
+                        opt3 {:optional true}]
+                    (if goog/DEBUG
+                      (dead-helper base)
+                      (assoc opt1 :v base :same (= opt2 opt3)))))
+                """,
+            )?
+            std.sys.Fs.write_atomic(
+                std.path.join(src_dir, "facade.cljs"),
+                """
+                (ns acme.facade
+                  (:require [acme.ext]))
+                """,
+            )?
+            std.sys.Fs.write_atomic(
+                std.path.join(src_dir, "app.cljs"),
+                """
+                (ns acme.app
+                  (:require [acme.helpers :as h]
+                            [acme.reg :as reg]
+                            [acme.facade]))
+                (def feature-flag true)
+                (defonce local-init-log (atom []))
+                (defn- log-init! [x] (swap! local-init-log conj x))
+                (def _init (log-init! :ready))
+                (defn ^:export run [n]
+                  (let [r (h/live-helper {:kind :inc :val n})
+                        s (reg/lookup :acme/answer)
+                        inf-for (first (for [x (repeat 7)] (+ x 1)))
+                        dyn-resolved ((resolve 'acme.helpers/live-helper) {:kind :other :val 3})]
+                    #js {:v (:v r) :same (:same r) :regOpt (:optional s)
+                         :fb (h/live-helper {:kind :other :val 5})
+                         :hasFlag (exists? acme.app/feature-flag)
+                         :inited (first @local-init-log)
+                         :uriNil (uri? nil)
+                         :infFor inf-for
+                         :dynV (:v dyn-resolved)}))
+                """,
+            )?
+
+            let opts = cljs_ts.CompileOptions {
+                build_id: "app"
+                mode: "release"
+                dts_enabled_override: .Some(false)
+            }
+            let rc = provide { std.sys.Stdio.Null } {
+                cljs_ts.compile_project(root, "", out_dir, [], opts)
+            }
+            assert rc == 0u8
+            // Dead namespace must be dropped completely
+            assert !(std.sys.Fs.exists(std.path.join(out_dir, "acme.unused_lib.js"))?)
+            // External side-effecting namespace must be preserved
+            assert std.sys.Fs.exists(std.path.join(out_dir, "acme.ext.js"))?
+            // Shared constants module must exist and deduplicate repeated keyword/map literals
+            let k_js = std.sys.Fs.read_text(std.path.join(out_dir, "cljs_k.js"))?
+            assert k_js.contains("\"optional\"")
+            let helpers_js = std.sys.Fs.read_text(std.path.join(out_dir, "acme.helpers.js"))?
+            assert !helpers_js.contains("dead_helper")
+            assert !helpers_js.contains("12345")
+            assert !helpers_js.contains("dead_mm")
+            assert !helpers_js.contains("private_double")
+            assert !helpers_js.contains("if (!(")
+            // Unused goog.math / cljs.test blocks pruned from cljs_rt.js
+            let rt_js = std.sys.Fs.read_text(std.path.join(out_dir, "cljs_rt.js"))?
+            assert !rt_js.contains("class $$GoogLong")
+            assert !rt_js.contains("_register_test_var")
+
+            // Execute compiled release bundle in Node to prove exact runtime fidelity
+            let cmd = std.sys.command("node")
+            cmd.cwd = out_dir
+            cmd.args.push("-e")
+            cmd.args.push(r##"
+                const assert = require("node:assert/strict");
+                const app = require("./acme.app.js");
+                const res = app.run(20);
+                assert.equal(res.v, 42);
+                assert.equal(res.same, true);
+                assert.equal(res.regOpt, true);
+                assert.equal(res.fb._entries.find(([k]) => k.name === "v")[1], 10);
+                assert.equal(res.hasFlag, true);
+                assert.equal(res.inited.name, "ready");
+                assert.equal(res.uriNil, false);
+                assert.equal(res.infFor, 8);
+                assert.equal(res.dynV, 6);
+            "##)
+            let _ = std.sys.Process.run(cmd)?
+        }?
+    }
+}

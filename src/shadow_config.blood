@@ -919,9 +919,58 @@ priv fn parse_re_quantified(mut p: ReParser) -> u32 {
             }
             cur = p.add(ReNode.Repeat { inner: cur, min_rep: 0, max_rep: 1 })
         } else if q == '{' {
-            p.unsupported = true
+            let save_pos = p.pos
             let _ = p.advance()
-            break
+            let min_val: u32 = 0
+            let has_min = false
+            while !p.eof() && p.peek() >= '0' && p.peek() <= '9' {
+                has_min = true
+                let d = (p.advance() - '0').to_u32()
+                if min_val < 10000 {
+                    min_val = min_val * 10 + d
+                }
+            }
+            if !has_min {
+                p.pos = save_pos
+                p.unsupported = true
+                let _ = p.advance()
+                break
+            }
+            let max_val: u32 = min_val
+            if !p.eof() && p.peek() == ',' {
+                let _ = p.advance()
+                if !p.eof() && p.peek() == '}' {
+                    max_val = 0xFFFF_FFFFu32
+                } else {
+                    max_val = 0
+                    let has_max = false
+                    while !p.eof() && p.peek() >= '0' && p.peek() <= '9' {
+                        has_max = true
+                        let d = (p.advance() - '0').to_u32()
+                        if max_val < 10000 {
+                            max_val = max_val * 10 + d
+                        }
+                    }
+                    if !has_max {
+                        p.pos = save_pos
+                        p.unsupported = true
+                        let _ = p.advance()
+                        break
+                    }
+                }
+            }
+            if p.eof() || p.peek() != '}' || max_val < min_val {
+                p.pos = save_pos
+                p.unsupported = true
+                let _ = p.advance()
+                break
+            }
+            let _ = p.advance()
+            if !p.eof() && (p.peek() == '?' || p.peek() == '+') {
+                p.unsupported = true
+                let _ = p.advance()
+            }
+            cur = p.add(ReNode.Repeat { inner: cur, min_rep: min_val, max_rep: max_val })
         } else {
             break
         }
@@ -1368,6 +1417,68 @@ pub fn regex_replace_all(pattern: str, text: str, replacement: str) -> Option<st
     .Some(res)
 }
 
+/// Pure-Blood `clojure.string/split` with regex pattern and optional `limit`
+/// (matching Clojure/CLJS semantics: `limit == 0` strips trailing empty strings,
+/// `limit < 0` keeps trailing empty strings, `limit > 0` returns at most `limit` parts).
+pub fn regex_split(pattern: str, text: str, limit: i64) -> Option<Vec<str>> {
+    let parser = ReParser { pat: pattern.clone(), pos: 0, nodes: [] }
+    let root = parse_re_alt(mut parser)
+    if parser.unsupported || !parser.eof() {
+        return .None
+    }
+    if limit == 1 {
+        return .Some([text.clone()])
+    }
+    let n = text.len()
+    let parts: Vec<str> = []
+    let seg_start: u64 = 0
+    let pos: u64 = 0
+    let did_split = false
+    let total_budget: u64 = 100_000
+    while pos <= n {
+        if limit > 0 && parts.len().to_i64() + 1 >= limit {
+            break
+        }
+        let groups: Vec<(u64, u64)> = Vec.filled(parser.next_group.to_u64() + 1u64, (NO_CAPTURE_POS, NO_CAPTURE_POS))
+        let init_st: Vec<ReFrame> = [ReFrame.Node { id: root }]
+        let m_opt = match_re_frames(parser.nodes, init_st, text, pos, mut groups, mut total_budget)
+        if total_budget == 0 {
+            return .None
+        }
+        if (m_opt is .Some(end_pos)) && text.is_char_boundary(end_pos) {
+            if end_pos == pos {
+                if pos > seg_start && pos < n {
+                    let sv: view str = text[seg_start..pos]
+                    parts.push(sv.to_owned())
+                    seg_start = pos
+                    did_split = true
+                }
+                if pos == n { break }
+                let ch_dec = std.text.decode_char(text, pos)
+                pos += ch_dec.len
+                continue
+            }
+            let sv: view str = text[seg_start..pos]
+            parts.push(sv.to_owned())
+            seg_start = end_pos
+            pos = end_pos
+            did_split = true
+            continue
+        }
+        if pos == n { break }
+        let ch_dec = std.text.decode_char(text, pos)
+        pos += ch_dec.len
+    }
+    let tail_v: view str = text[seg_start..n]
+    parts.push(tail_v.to_owned())
+    if limit == 0 && did_split {
+        while parts.len() > 0 && parts[parts.len() - 1].is_empty() {
+            let _ = parts.pop() ?? ""
+        }
+    }
+    .Some(move parts)
+}
+
 pub enum ReMatchOutcome {
     Unsupported
     NoMatch
@@ -1562,6 +1673,7 @@ $T.report.addMethod(__endDispatch, function(m) {
   const error = $C.get(m, $RT.kw(null, "error"), 0) || 0;
   __testsFinished = true;
   process.exitCode = (fail > 0 || error > 0) ? 1 : 0;
+  process.nextTick(function() { process.exit(process.exitCode); });
   return null;
 });
 
@@ -1883,7 +1995,7 @@ test "emit_node_test_runner_js emits CommonJS runner with fail-closed exitCode, 
     assert js.contains("end-run-tests")
     assert js.contains("__testsFinished = true;")
     assert js.contains("process.exitCode = (fail > 0 || error > 0) ? 1 : 0;")
-    assert !js.contains("process.exit(")
+    assert js.contains("process.nextTick(function() { process.exit(process.exitCode); });")
     assert js.contains("sym(null, \"demo.my-lib-test\")")
     assert js.contains("sym(null, \"demo.async-test\")")
     assert js.contains("run_block")
@@ -1915,4 +2027,27 @@ test "resolve_build_plan_for_mode merges :dev and :release :reader-features and 
 
     let test_plan = resolve_build_plan_for_mode(shadow_txt, "test", "release")?
     assert test_plan.reader_features.len() == 1 && test_plan.reader_features[0] == "cljs-test"
+}
+
+test "regex engine supports {m}/{m,}/{m,n} quantifiers and regex_split" {
+    assert regex_matches_outcome(r##"^([$%*!&]{1,2}).*[\w/]$"##, "$$orders.id") is .Matched { .. }
+    assert regex_matches_outcome(r##"^([$%*!&]{1,2}).*[\w/]$"##, "$$$$orders") is .Matched { .. }
+    assert regex_matches_outcome("^[a-z]{3}$", "abc") is .Matched { .. }
+    assert regex_matches_outcome("^[a-z]{3}$", "ab") is .NoMatch
+    assert regex_matches_outcome("^[a-z]{2,}$", "abcd") is .Matched { .. }
+
+    let .Some(p1) = regex_split("\\.", "orders.product-id", 0) else { assert false; return }
+    assert p1.len() == 2 && p1[0] == "orders" && p1[1] == "product-id"
+
+    let .Some(p2) = regex_split(",", "a,b,,", 0) else { assert false; return }
+    assert p2.len() == 2 && p2[0] == "a" && p2[1] == "b"
+
+    let .Some(p3) = regex_split(",", "a,b,,", -1) else { assert false; return }
+    assert p3.len() == 4 && p3[3] == ""
+
+    let .Some(p4) = regex_split(",", "a,b,c,d", 2) else { assert false; return }
+    assert p4.len() == 2 && p4[0] == "a" && p4[1] == "b,c,d"
+
+    let .Some(p5) = regex_split(",", "", 0) else { assert false; return }
+    assert p5.len() == 1 && p5[0] == ""
 }

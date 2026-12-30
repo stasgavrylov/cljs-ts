@@ -40,6 +40,51 @@ priv fn is_unsafe_js_prop_seg(seg: str) -> bool {
     seg.is_empty() || seg == "__proto__" || seg == "prototype" || seg == "constructor"
 }
 
+@derive(Copy)
+pub struct RuntimeKeepFlags {
+    goog_long: bool
+    goog_events_net: bool
+    goog_date: bool
+    goog_crypt_uri: bool
+    cljs_test: bool
+}
+
+pub fn emit_runtime_js_release(
+    goog_defines: Vec<(str, cljs_ts.project_config.DefineVal)>,
+    keep: RuntimeKeepFlags,
+) -> str {
+    let full = emit_runtime_js_with_defines(goog_defines)
+    let lines = full.split("\n")
+    let out = std.bytes.Bytes.with_capacity(full.len())
+    let skipping = false
+    for i in 0..lines.len() {
+        let line = lines[i]
+        let trimmed = line.trim()
+        if trimmed.starts_with("//@opt:") {
+            let tag_v: view str = trimmed[7..trimmed.len()]
+            let keep_blk = match tag_v {
+                "goog_long" => keep.goog_long
+                "goog_events_net" => keep.goog_events_net
+                "goog_date" => keep.goog_date
+                "goog_crypt_uri" => keep.goog_crypt_uri
+                "cljs_test" => keep.cljs_test
+                _ => true
+            }
+            if !keep_blk { skipping = true }
+            continue
+        }
+        if trimmed.starts_with("//@end:") {
+            skipping = false
+            continue
+        }
+        if !skipping {
+            out.push_str(line)
+            out.push_byte('\n')
+        }
+    }
+    out.to_str() ?? full
+}
+
 pub fn emit_runtime_js_with_defines(
     goog_defines: Vec<(str, cljs_ts.project_config.DefineVal)>,
 ) -> str {
@@ -1109,6 +1154,24 @@ function hashOrderedSeq(c) {
   return h;
 }
 
+const OBJ_HASH_MAP = new WeakMap();
+let NEXT_OBJ_HASH = 1;
+
+function objIdentityHash(x) {
+  let h = OBJ_HASH_MAP.get(x);
+  if (h === undefined) {
+    h = NEXT_OBJ_HASH++;
+    OBJ_HASH_MAP.set(x, h);
+  }
+  return h;
+}
+
+function setProp(o, k, v) {
+  if (o == null) throw new TypeError("Cannot set properties of " + o + " (setting '" + k + "')");
+  if (typeof o === "object" || typeof o === "function") Reflect.set(o, k, v);
+  return v;
+}
+
 function hash(x) {
   if (x === null || x === undefined) return 0;
   const t = typeof x;
@@ -1163,6 +1226,7 @@ function hash(x) {
   }
   if (x.__isRecord) return hash(recordToMap(x));
   if (isSequential(x)) return hashOrderedSeq(x);
+  if (t === "object" || t === "function") return objIdentityHash(x);
   return 42;
 }
 
@@ -1720,6 +1784,9 @@ function disj(s, ...ks) {
 
 function cons(x, coll) {
   if (coll == null) return new PersistentList([x], null);
+  if (coll instanceof LazySeq || coll instanceof Cons || coll instanceof PersistentList) {
+    return new Cons(x, coll, null);
+  }
   return new Cons(x, seq(coll), null);
 }
 
@@ -1727,7 +1794,7 @@ function empty(coll) {
   if (coll == null) return null;
   if (coll instanceof PersistentVector) return EMPTY_VEC;
   if (coll instanceof PersistentMap) return new PersistentMap([], null, coll._cmp);
-  if (coll instanceof PersistentSet) return EMPTY_SET;
+  if (coll instanceof PersistentSet) return coll._map._cmp ? new PersistentSet(new PersistentMap([], null, coll._map._cmp), null) : EMPTY_SET;
   if (coll instanceof PersistentList || coll instanceof LazySeq || coll instanceof Cons) return EMPTY_LIST;
   if (coll instanceof PersistentQueue) return PersistentQueue.EMPTY;
   if (coll.__reifyProtos && coll.__reifyProtos["cljs.core/IEmptyableCollection"]) {
@@ -1807,7 +1874,24 @@ function projectMapEntries(m, slot) {
 function destructureMap(x) {
   if (x == null) return EMPTY_MAP;
   if (isMap(x)) return x;
+  if (!isSequential(x) && !Array.isArray(x)) return x;
   const arr = toJsArray(x);
+  if (arr.length === 0) return EMPTY_MAP;
+  if (arr.length % 2 === 1) {
+    const last = arr[arr.length - 1];
+    if (last == null || isMap(last)) {
+      if (arr.length === 1) return last == null ? EMPTY_MAP : last;
+      let m = mapLit(arr.slice(0, arr.length - 1));
+      if (last != null) {
+        for (const e of toJsArray(last)) {
+          const k = e instanceof MapEntry ? e.key : nth(e, 0);
+          const v = e instanceof MapEntry ? e.val : nth(e, 1);
+          m = m._assoc(k, v);
+        }
+      }
+      return m;
+    }
+  }
   return mapLit(arr);
 }
 "##
@@ -1912,7 +1996,7 @@ class MultiFn {
   constructor(name, dispatchFn, defaultVal, hierarchy) {
     this.name = name;
     this.dispatchFn = dispatchFn;
-    this.defaultVal = defaultVal || kw(null, "default");
+    this.defaultVal = defaultVal !== undefined ? defaultVal : kw(null, "default");
     this.hierarchy = hierarchy || GLOBAL_HIERARCHY;
     this.methods = []; // array of [dispatchVal, fn]
     this.prefers = []; // array of [x, y]
@@ -1939,7 +2023,9 @@ class MultiFn {
     return isa(h, x, y);
   }
   getMethod(dval) {
-    const h = this.hierarchy instanceof Atom ? this.hierarchy.state : this.hierarchy;
+    let h = this.hierarchy;
+    if (h instanceof Var) h = h.deref();
+    if (h instanceof Atom) h = h.state;
     // 1. Exact match
     for (const [dv, fn] of this.methods) {
       if (equiv(dv, dval)) return fn;
@@ -1969,8 +2055,8 @@ class MultiFn {
   }
 }
 
-function makeMultiFn(name, dispatchFn, hierarchy) {
-  const mf = new MultiFn(name, dispatchFn, kw(null, "default"), hierarchy || GLOBAL_HIERARCHY);
+function makeMultiFn(name, dispatchFn, hierarchy, defaultVal) {
+  const mf = new MultiFn(name, dispatchFn, defaultVal !== undefined ? defaultVal : kw(null, "default"), hierarchy || GLOBAL_HIERARCHY);
   const fn = function(...args) { return mf._invoke(...args); };
   fn._multi = mf;
   fn.addMethod = (dv, f) => { mf.addMethod(dv, f); return fn; };
@@ -1986,6 +2072,55 @@ function makeMultiFn(name, dispatchFn, hierarchy) {
 }
 
 // ---- Higher-Order Functions, Transducers, and Collections ----
+function reductions(f, initOrColl, maybeColl) {
+  const hasInit = arguments.length === 3;
+  const coll = hasInit ? maybeColl : initOrColl;
+  if (isLazyOrCustomSeq(coll)) {
+    function step(acc, s) {
+      return new LazySeq(() => {
+        if (s == null) return null;
+        const r = invoke(f, acc, first(s));
+        if (r instanceof Reduced) return new Cons(r.val, null);
+        return new Cons(r, new LazySeq(() => {
+          const nxt = next(s);
+          return nxt == null ? null : seq(step(r, nxt));
+        }));
+      });
+    }
+    return new LazySeq(() => {
+      if (hasInit) {
+        const s = seq(coll);
+        return new Cons(initOrColl, s == null ? null : step(initOrColl, s));
+      }
+      const s = seq(coll);
+      if (s == null) return new Cons(invoke(f), null);
+      const x0 = first(s);
+      const nxt = next(s);
+      return new Cons(x0, nxt == null ? null : step(x0, nxt));
+    });
+  }
+  const arr = toJsArray(coll);
+  if (hasInit) {
+    let acc = initOrColl;
+    const out = [acc];
+    for (let i = 0; i < arr.length; i++) {
+      acc = invoke(f, acc, arr[i]);
+      if (acc instanceof Reduced) { out.push(acc.val); break; }
+      out.push(acc);
+    }
+    return listLit(out);
+  }
+  if (arr.length === 0) return listLit([invoke(f)]);
+  let acc = arr[0];
+  const out = [acc];
+  for (let i = 1; i < arr.length; i++) {
+    acc = invoke(f, acc, arr[i]);
+    if (acc instanceof Reduced) { out.push(acc.val); break; }
+    out.push(acc);
+  }
+  return listLit(out);
+}
+
 function reduce(f, a, b) {
   let hasInit = arguments.length === 3;
   let coll = hasInit ? b : a;
@@ -2278,6 +2413,23 @@ function keep(f, coll) {
       return v == null ? args[0] : invoke(rf, args[0], v);
     };
   }
+  if (isLazyOrCustomSeq(coll)) {
+    function step(sq) {
+      return new LazySeq(() => {
+        let s = seq(sq);
+        while (s != null) {
+          const v = invoke(f, first(s));
+          if (v != null) return new Cons(v, new LazySeq(() => {
+            const nxt = next(s);
+            return nxt == null ? null : seq(step(nxt));
+          }));
+          s = next(s);
+        }
+        return null;
+      });
+    }
+    return step(coll);
+  }
   const out = [];
   for (const x of toJsArray(coll)) { const v = invoke(f, x); if (v != null) out.push(v); }
   return listLit(out);
@@ -2294,6 +2446,23 @@ function keepIndexed(f, coll) {
       };
     };
   }
+  if (isLazyOrCustomSeq(coll)) {
+    function step(sq, idx) {
+      return new LazySeq(() => {
+        let s = seq(sq), i = idx;
+        while (s != null) {
+          const v = invoke(f, i++, first(s));
+          if (v != null) return new Cons(v, new LazySeq(() => {
+            const nxt = next(s);
+            return nxt == null ? null : seq(step(nxt, i));
+          }));
+          s = next(s);
+        }
+        return null;
+      });
+    }
+    return step(coll, 0);
+  }
   const out = [];
   const arr = toJsArray(coll);
   for (let i = 0; i < arr.length; i++) { const v = invoke(f, i, arr[i]); if (v != null) out.push(v); }
@@ -2309,6 +2478,19 @@ function mapIndexed(f, coll) {
         return invoke(rf, args[0], invoke(f, i++, args[1]));
       };
     };
+  }
+  if (isLazyOrCustomSeq(coll)) {
+    function step(sq, idx) {
+      return new LazySeq(() => {
+        const s = seq(sq);
+        if (s == null) return null;
+        return new Cons(invoke(f, idx, first(s)), new LazySeq(() => {
+          const nxt = next(s);
+          return nxt == null ? null : seq(step(nxt, idx + 1));
+        }));
+      });
+    }
+    return step(coll, 0);
   }
   const arr = toJsArray(coll);
   const out = new Array(arr.length);
@@ -2330,6 +2512,30 @@ function cat(rf) {
 function mapcat(f, ...colls) {
   if (colls.length === 0) return comp(map(f), cat);
   const mapped = map(f, ...colls);
+  if (isLazyOrCustomSeq(mapped)) {
+    function stepOuter(osq) {
+      return new LazySeq(() => {
+        let os = seq(osq);
+        while (os != null) {
+          const is = seq(first(os));
+          if (is != null) {
+            return stepInner(is, os);
+          }
+          os = next(os);
+        }
+        return null;
+      });
+    }
+    function stepInner(is, os) {
+      return new Cons(first(is), new LazySeq(() => {
+        const ni = next(is);
+        if (ni != null) return stepInner(ni, os);
+        const no = next(os);
+        return no == null ? null : seq(stepOuter(no));
+      }));
+    }
+    return stepOuter(mapped);
+  }
   const out = [];
   for (const s of toJsArray(mapped)) for (const x of toJsArray(s)) out.push(x);
   return listLit(out);
@@ -2354,6 +2560,27 @@ function every(pred, coll) {
 }
 
 function concat(...colls) {
+  if (colls.some(c => isLazyOrCustomSeq(c))) {
+    function stepColls(idx) {
+      return new LazySeq(() => {
+        let i = idx;
+        while (i < colls.length) {
+          const s = seq(colls[i]);
+          if (s != null) return stepSeq(s, i);
+          i++;
+        }
+        return null;
+      });
+    }
+    function stepSeq(s, idx) {
+      return new Cons(first(s), new LazySeq(() => {
+        const n = next(s);
+        if (n != null) return stepSeq(n, idx);
+        return seq(stepColls(idx + 1));
+      }));
+    }
+    return stepColls(0);
+  }
   const out = [];
   for (const c of colls) for (const x of toJsArray(c)) out.push(x);
   return listLit(out);
@@ -2371,6 +2598,26 @@ function distinct(coll) {
         return invoke(rf, args[0], args[1]);
       };
     };
+  }
+  if (isLazyOrCustomSeq(coll)) {
+    function step(sq, seen) {
+      return new LazySeq(() => {
+        let s = seq(sq), curSeen = seen;
+        while (s != null) {
+          const x = first(s);
+          if (!curSeen._has(x)) {
+            const ns = curSeen._conj(x);
+            return new Cons(x, new LazySeq(() => {
+              const nxt = next(s);
+              return nxt == null ? null : seq(step(nxt, ns));
+            }));
+          }
+          s = next(s);
+        }
+        return null;
+      });
+    }
+    return step(coll, EMPTY_SET);
   }
   let seen = EMPTY_SET;
   const out = [];
@@ -2392,6 +2639,25 @@ function dedupe(coll) {
         return invoke(rf, args[0], args[1]);
       };
     };
+  }
+  if (isLazyOrCustomSeq(coll)) {
+    function step(sq, prev) {
+      return new LazySeq(() => {
+        let s = seq(sq), curPrev = prev;
+        while (s != null) {
+          const x = first(s);
+          if (curPrev === NOT_FOUND || !equiv(curPrev, x)) {
+            return new Cons(x, new LazySeq(() => {
+              const nxt = next(s);
+              return nxt == null ? null : seq(step(nxt, x));
+            }));
+          }
+          s = next(s);
+        }
+        return null;
+      });
+    }
+    return step(coll, NOT_FOUND);
   }
   const out = [];
   let prev = NOT_FOUND;
@@ -2468,6 +2734,21 @@ function takeWhile(pred, coll) {
       return truth(invoke(pred, args[1])) ? invoke(rf, args[0], args[1]) : new Reduced(args[0]);
     };
   }
+  if (isLazyOrCustomSeq(coll)) {
+    function step(sq) {
+      return new LazySeq(() => {
+        const s = seq(sq);
+        if (s == null) return null;
+        const x = first(s);
+        if (!truth(invoke(pred, x))) return null;
+        return new Cons(x, new LazySeq(() => {
+          const nxt = next(s);
+          return nxt == null ? null : seq(step(nxt));
+        }));
+      });
+    }
+    return step(coll);
+  }
   const out = [];
   let s = seq(coll);
   while (s != null) {
@@ -2493,6 +2774,13 @@ function dropWhile(pred, coll) {
       };
     };
   }
+  if (isLazyOrCustomSeq(coll)) {
+    return new LazySeq(() => {
+      let s = seq(coll);
+      while (s != null && truth(invoke(pred, first(s)))) s = next(s);
+      return s;
+    });
+  }
   let s = seq(coll);
   while (s != null && truth(invoke(pred, first(s)))) s = next(s);
   return s == null ? EMPTY_LIST : s;
@@ -2503,13 +2791,45 @@ function partition(n, stepOrColl, padOrColl, maybeColl) {
   if (arguments.length === 2) { coll = stepOrColl; }
   else if (arguments.length === 3) { step = stepOrColl; coll = padOrColl; }
   else { step = stepOrColl; pad = padOrColl; coll = maybeColl; }
+  if (isLazyOrCustomSeq(coll)) {
+    function buildChunk(s) {
+      if (s == null) return null;
+      const chunk = [];
+      let cur = s;
+      for (let i = 0; i < n && cur != null; i++) {
+        chunk.push(first(cur));
+        cur = next(cur);
+      }
+      if (chunk.length === n) {
+        return new Cons(listLit(chunk), new LazySeq(() => {
+          let adv = s;
+          for (let i = 0; i < step && adv != null; i++) adv = next(adv);
+          return buildChunk(adv);
+        }));
+      }
+      if (pad != null) {
+        let p = seq(pad);
+        while (chunk.length < n && p != null) {
+          chunk.push(first(p));
+          if (chunk.length < n) p = next(p);
+        }
+        return new Cons(listLit(chunk), null);
+      }
+      return null;
+    }
+    return new LazySeq(() => buildChunk(seq(coll)));
+  }
   const arr = toJsArray(coll), out = [];
   for (let i = 0; i < arr.length; i += step) {
     let chunk = arr.slice(i, i + n);
     if (chunk.length === n) out.push(listLit(chunk));
     else if (pad != null) {
-      const p = toJsArray(pad);
-      out.push(listLit(chunk.concat(p.slice(0, n - chunk.length))));
+      let ps = seq(pad);
+      while (chunk.length < n && ps != null) {
+        chunk.push(first(ps));
+        if (chunk.length < n) ps = next(ps);
+      }
+      out.push(listLit(chunk));
       break;
     } else break;
   }
@@ -2535,6 +2855,23 @@ function partitionAll(n, stepOrColl, maybeColl) {
   }
   const step = arguments.length === 3 ? stepOrColl : n;
   const coll = arguments.length === 3 ? maybeColl : stepOrColl;
+  if (isLazyOrCustomSeq(coll)) {
+    function buildChunk(s) {
+      if (s == null) return null;
+      const chunk = [];
+      let cur = s;
+      for (let i = 0; i < n && cur != null; i++) {
+        chunk.push(first(cur));
+        cur = next(cur);
+      }
+      return new Cons(listLit(chunk), new LazySeq(() => {
+        let adv = s;
+        for (let i = 0; i < step && adv != null; i++) adv = next(adv);
+        return buildChunk(adv);
+      }));
+    }
+    return new LazySeq(() => buildChunk(seq(coll)));
+  }
   const arr = toJsArray(coll), out = [];
   for (let i = 0; i < arr.length; i += step) out.push(listLit(arr.slice(i, i + n)));
   return listLit(out);
@@ -2559,6 +2896,20 @@ function partitionBy(f, coll) {
         return invoke(rf, args[0], c);
       };
     };
+  }
+  if (isLazyOrCustomSeq(coll)) {
+    function buildRun(s) {
+      if (s == null) return null;
+      const x0 = first(s), fv = invoke(f, x0);
+      const run = [x0];
+      let cur = next(s);
+      while (cur != null && equiv(invoke(f, first(cur)), fv)) {
+        run.push(first(cur));
+        cur = next(cur);
+      }
+      return new Cons(listLit(run), cur == null ? null : new LazySeq(() => buildRun(cur)));
+    }
+    return new LazySeq(() => buildRun(seq(coll)));
   }
   const arr = toJsArray(coll), out = [];
   if (arr.length === 0) return EMPTY_LIST;
@@ -2673,8 +3024,15 @@ function everyPred(...preds) {
 }
 function someFn(...fns) {
   return function(...args) {
-    for (const f of fns) for (const a of args) { const r = invoke(f, a); if (truth(r)) return r; }
-    return null;
+    let last = null;
+    for (const f of fns) {
+      for (const a of args) {
+        const r = invoke(f, a);
+        if (truth(r)) return r;
+        last = r;
+      }
+    }
+    return last;
   };
 }
 function memoize(f) {
@@ -2715,9 +3073,9 @@ function str(...args) {
 }
 
 function prStr(...args) {
-  return args.map(prOne).join(" ");
+  return args.map((x) => prOne(x, true)).join(" ");
 }
-function prOne(x) {
+function prOne(x, readably = true) {
   if (x === null || x === undefined) return "nil";
   if (typeof x === "boolean") return x ? "true" : "false";
   if (typeof x === "number") {
@@ -2726,34 +3084,43 @@ function prOne(x) {
     if (x === -Infinity) return '##-Inf';
     return String(x);
   }
-  if (typeof x === "string") return JSON.stringify(x);
+  if (typeof x === "string") return readably ? JSON.stringify(x) : x;
   if (x instanceof Keyword) return x.toString();
   if (x instanceof Sym) return x.toString();
   if (x instanceof Var) return "#'" + x.ns + "/" + x.name;
   if (x instanceof UUID) return '#uuid "' + x.uuid + '"';
   if (x instanceof RegExp) return '#"' + x.source + '"';
   if (x instanceof Date) return '#inst "' + x.toISOString().replace("Z", "-00:00") + '"';
-  if (Array.isArray(x)) return "#js [" + x.map(prOne).join(" ") + "]";
-  if (x instanceof PersistentVector || x instanceof MapEntry) return "[" + x._arr.map(prOne).join(" ") + "]";
-  if (x instanceof PersistentList || x instanceof LazySeq || x instanceof Cons) return "(" + toJsArray(x).map(prOne).join(" ") + ")";
-  if (x instanceof PersistentSet) return '#{' + x._map._entries.map(([k]) => prOne(k)).join(" ") + "}";
-  if (x instanceof PersistentMap) return "{" + x._entries.map(([k, v]) => prOne(k) + " " + prOne(v)).join(", ") + "}";
+  if (Array.isArray(x)) return "#js [" + x.map((v) => prOne(v, readably)).join(" ") + "]";
+  if (x instanceof PersistentVector || x instanceof MapEntry) return "[" + x._arr.map((v) => prOne(v, readably)).join(" ") + "]";
+  if (x instanceof PersistentList || x instanceof LazySeq || x instanceof Cons) return "(" + toJsArray(x).map((v) => prOne(v, readably)).join(" ") + ")";
+  if (x instanceof PersistentQueue) return "#queue [" + x._arr.map((v) => prOne(v, readably)).join(" ") + "]";
+  if (x instanceof PersistentSet) return '#{' + x._map._entries.map(([k]) => prOne(k, readably)).join(" ") + "}";
+  if (x instanceof PersistentMap) return "{" + x._entries.map(([k, v]) => prOne(k, readably) + " " + prOne(v, readably)).join(", ") + "}";
   if (satisfies("cljs.core/IPrintWithWriter", x)) {
     const sb = new StringBuffer();
     const w = new StringBufferWriter(sb);
-    protoCall("cljs.core/IPrintWithWriter", "_pr_writer", x, [w, EMPTY_MAP]);
+    protoCall("cljs.core/IPrintWithWriter", "_pr_writer", x, [w, mapLit([kw(null, "readably"), readably])]);
     return sb.toString();
   }
-  if (x.__isRecord) return '#' + (x.__recordName || "Record") + prOne(recordToMap(x));
+  if (x.__isRecord) return '#' + (x.__recordName || "Record") + prOne(recordToMap(x), readably);
   if (typeof x === "object") {
     const proto = Object.getPrototypeOf(x);
     if (proto === Object.prototype || proto === null) {
       const ks = Object.keys(x);
-      return "#js {" + ks.map((k) => (/^[A-Za-z_*+?!\-'][\w*+?!\-']*$/.test(k) ? ":" + k : JSON.stringify(k)) + " " + prOne(x[k])).join(", ") + "}";
+      return "#js {" + ks.map((k) => (/^[A-Za-z_*+?!\-'][\w*+?!\-']*$/.test(k) ? ":" + k : JSON.stringify(k)) + " " + prOne(x[k], readably)).join(", ") + "}";
     }
   }
   return String(x);
 }
+PersistentVector.prototype.toString =
+PersistentList.prototype.toString =
+LazySeq.prototype.toString =
+Cons.prototype.toString =
+PersistentMap.prototype.toString =
+PersistentSet.prototype.toString =
+PersistentQueue.prototype.toString =
+MapEntry.prototype.toString = function() { return prStr(this); };
 
 function keyToJs(k, keyFn) {
   if (keyFn) return invoke(keyFn, k);
@@ -2895,12 +3262,12 @@ function builtinProtoCall(key, methodMunged, target, args) {
 
 function withMeta(x, m) {
   if (x == null) return null;
-  if (x instanceof PersistentVector) return new PersistentVector(x._arr, m);
-  if (x instanceof PersistentMap) return x._withMeta(m);
-  if (x instanceof PersistentSet) return new PersistentSet(x._map, m);
-  if (x instanceof PersistentList) return new PersistentList(x._base, m, x._offset);
-  if (x instanceof Sym) return new Sym(x.ns, x.name, m);
-  if (x instanceof Var) return new Var(x.ns, x.name, x.getter, m);
+  if (x instanceof PersistentVector) return x._meta === m ? x : new PersistentVector(x._arr, m);
+  if (x instanceof PersistentMap) return x._meta === m ? x : x._withMeta(m);
+  if (x instanceof PersistentSet) return x._meta === m ? x : new PersistentSet(x._map, m);
+  if (x instanceof PersistentList) return x._meta === m ? x : new PersistentList(x._base, m, x._offset);
+  if (x instanceof Sym) return x._meta === m ? x : new Sym(x.ns, x.name, m);
+  if (x instanceof Var) return x._meta === m ? x : new Var(x.ns, x.name, x.getter, m);
   if (x instanceof Cons) { const c = new Cons(x._head, x._tail); c._meta = m; return c; }
   if (x instanceof RSeq) { return new RSeq(x.v, x.i, m); }
   if (x instanceof LazySeq) { const l = new LazySeq(() => x._realize()); l._meta = m; return l; }
@@ -3026,6 +3393,7 @@ function $effectiveLogLevel(logger) {
   return goog.log.Level.INFO;
 }
 
+//@opt:goog_long
 const $LONG_MASK64 = (1n << 64n) - 1n;
 const $LONG_MASK32 = 0xFFFFFFFFn;
 class $GoogLong {
@@ -3038,6 +3406,8 @@ class $GoogLong {
       this._v = BigInt.asIntN(64, (hi << 32n) | lo);
     }
   }
+  get low_() { return this.getLowBits(); }
+  get high_() { return this.getHighBits(); }
   getLowBits() { return Number(BigInt.asIntN(32, this._v & $LONG_MASK32)); }
   getLowBitsUnsigned() { return Number(this._v & $LONG_MASK32); }
   getHighBits() { return Number(BigInt.asIntN(32, (this._v >> 32n) & $LONG_MASK32)); }
@@ -3143,6 +3513,7 @@ class $GoogInteger {
 }
 $GoogInteger.ZERO = new $GoogInteger(0n);
 $GoogInteger.ONE = new $GoogInteger(1n);
+//@end:goog_long
 
 let $activeClosureModule = null;
 function beginClosureModule(name) {
@@ -3189,6 +3560,12 @@ const goog = {
   object: {
     get: (obj, k, opt) => (obj != null && k in obj) ? obj[k] : opt,
     set: (obj, k, v) => { if (obj != null) obj[k] = v; },
+    add: (obj, k, v) => {
+      if (obj != null) {
+        if (k in obj) throw new Error('The object already contains the key "' + k + '"');
+        obj[k] = v;
+      }
+    },
     remove: (obj, k) => { if (obj != null) delete obj[k]; },
     containsKey: (obj, k) => obj != null && Object.prototype.hasOwnProperty.call(obj, k),
     getKeys: (obj) => obj == null ? [] : Object.keys(obj),
@@ -3224,10 +3601,12 @@ const goog = {
       return cur;
     },
   },
+//@opt:goog_long
   math: {
     Long: $GoogLong,
     Integer: $GoogInteger,
   },
+//@end:goog_long
   string: {
     StringBuffer,
     format: googFormat,
@@ -3243,7 +3622,7 @@ const goog = {
     contains: (s, p) => String(s).includes(String(p)),
     regExpEscape: (s) => String(s).replace(/([-()\[\]{}+?*.$\^|,:#<!\\])/g, "\\$1").replace(/\x08/g, "\\x08"),
     caseInsensitiveCompare: (a, b) => String(a).toLowerCase().localeCompare(String(b).toLowerCase()),
-    capitalize: (s) => s ? s[0].toUpperCase() + s.slice(1) : "",
+    capitalize: (s) => s ? s[0].toUpperCase() + s.slice(1).toLowerCase() : "",
     repeat: (s, n) => String(s).repeat(n),
     subs: (s, a, b) => b === undefined ? s.slice(a) : s.slice(a, b),
     unescapeEntities: (s) => String(s).replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"'),
@@ -3307,6 +3686,7 @@ const goog = {
   // Closure event/XHR compatibility shims: each listener registration wraps the callback
   // in a distinct per-key closure with active lifecycle tracking so expired/removed keys
   // never touch subsequent registrations; browser-only XhrIoPool fails explicitly in Node.
+//@opt:goog_events_net
   events: {
     listen: (src, type, listener, opt_capt) => {
       if (src && typeof src.addEventListener === "function" && typeof listener === "function") {
@@ -3375,6 +3755,7 @@ const goog = {
       releaseObject() {}
     },
   },
+//@end:goog_events_net
   log: {
     get ENABLED() { return !!goog.debug.LOGGING_ENABLED; },
     set ENABLED(v) { goog.debug.LOGGING_ENABLED = !!v; },
@@ -3450,6 +3831,7 @@ const goog = {
     logger: { Level: null },
     LOGGING_ENABLED: false,
   },
+//@opt:goog_date
   date: (() => {
     function daysInMonth(year, month0) {
       const d = new Date(0);
@@ -3583,6 +3965,8 @@ const goog = {
       },
     };
   })(),
+//@end:goog_date
+//@opt:goog_crypt_uri
   crypt: {
     base64: {
       encodeString: (s) => Buffer.from(String(s), "utf8").toString("base64"),
@@ -3594,6 +3978,7 @@ const goog = {
     toString() { return this.s; }
     static parse(u) { return u instanceof GoogUri ? u : new GoogUri(String(u ?? "")); }
   },
+//@end:goog_crypt_uri
   getUid: (() => {
     let uid = 1;
     const wm = new WeakMap();
@@ -3817,7 +4202,7 @@ Object.assign(core, {
   var_QMARK_: (x) => x instanceof Var,
   delay_QMARK_: (x) => x instanceof Delay,
   js_fn_QMARK_: (x) => typeof x === "function",
-  uri_QMARK_: (x) => x instanceof goog.Uri,
+  uri_QMARK_: (x) => typeof goog.Uri === "function" && x instanceof goog.Uri,
   distinct_QMARK_: function(...args) {
     for (let i = 0; i < args.length; i++) {
       for (let j = i + 1; j < args.length; j++) {
@@ -4061,7 +4446,7 @@ Object.assign(core, {
   indexed_QMARK_: (x) => isVector(x) || Array.isArray(x) || satisfies("cljs.core/IIndexed", x),
   counted_QMARK_: (x) => isColl(x) || Array.isArray(x) || typeof x === "string" || satisfies("cljs.core/ICounted", x),
   reversible_QMARK_: (x) => isVector(x) || satisfies("cljs.core/IReversible", x),
-  sorted_QMARK_: (x) => x instanceof PersistentMap && Boolean(x._cmp),
+  sorted_QMARK_: (x) => (x instanceof PersistentMap && Boolean(x._cmp)) || (x instanceof PersistentSet && Boolean(x._map._cmp)),
   record_QMARK_: (x) => x != null && Boolean(x.__isRecord),
   map_entry_QMARK_: (x) => x instanceof MapEntry,
   regexp_QMARK_: (x) => x instanceof RegExp,
@@ -4190,9 +4575,14 @@ Object.assign(core, {
   name: (x) => {
     if (typeof x === "string") return x;
     if (x instanceof Keyword || x instanceof Sym) return x.name;
+    if (x != null && satisfies("cljs.core/INamed", x)) return protoCall("cljs.core/INamed", "_name", x, []);
     throw new Error("Doesn't support name: " + prStr(x));
   },
-  namespace: (x) => (x instanceof Keyword || x instanceof Sym) ? x.ns : null,
+  namespace: (x) => {
+    if (x instanceof Keyword || x instanceof Sym) return x.ns;
+    if (x != null && satisfies("cljs.core/INamed", x)) return protoCall("cljs.core/INamed", "_namespace", x, []);
+    return null;
+  },
   gensym: (() => { let c = 0; return (p) => sym(null, (p || "G__") + (++c)); })(),
   uuid: (s) => new UUID(s),
   random_uuid: () => {
@@ -4413,7 +4803,7 @@ Object.assign(core, {
     throw new Error("pop! not supported");
   },
   // Higher-order & sequences
-  reduce, reduce_kv: reduceKv, transduce, into, completing,
+  reduce, reduce_kv: reduceKv, reductions, transduce, into, completing,
   map, mapv, filter, filterv, remove, keep, keep_indexed: keepIndexed, map_indexed: mapIndexed,
   cat, mapcat, some, every_QMARK_: every,
   not_every_QMARK_: (p, c) => !every(p, c),
@@ -4532,6 +4922,12 @@ Object.assign(core, {
   },
   // Function combinators
   apply, comp, partial, complement, juxt,
+  bit_shift_right_zero_fill: (x, n) => x >>> n,
+  shuffle: (coll) => {
+    const a = toJsArray(coll).slice();
+    goog.array.shuffle(a);
+    return vecLit(a);
+  },
   every_pred: everyPred, some_fn: someFn, memoize,
   identity: (x) => x,
   constantly: (x) => () => x,
@@ -4617,7 +5013,7 @@ Object.assign(core, {
   methods: (mf) => mf.methods(),
   // Strings, regex, formatting, printing
   str, pr_str: prStr, prn_str: (...xs) => prStr(...xs) + "\n",
-  print_str: (...xs) => xs.map(x => typeof x === "string" ? x : prOne(x)).join(" "),
+  print_str: (...xs) => xs.map(x => prOne(x, false)).join(" "),
   println_str: (...xs) => core.print_str(...xs) + "\n",
   pr: (...xs) => {
     if (core._STAR_print_fn_STAR_) invoke(core._STAR_print_fn_STAR_, prStr(...xs));
@@ -4715,6 +5111,7 @@ Object.assign(core, {
     return sb.toString();
   },
   // Test var & fixture registry (cljs.test + shadow.test.env)
+//@opt:cljs_test
   _register_test_var: (nsStr, nameStr, testFn, getterFn) => {
     const metaMap = mapLit([
       kw(null, "ns"), sym(null, nsStr),
@@ -4788,6 +5185,7 @@ Object.assign(core, {
     }
     return mapLit(flat);
   },
+//@end:cljs_test
   equiv_map: equivMap,
   print_map: (m, prf, w, opts) => {
     return core.pr_sequential_writer(
@@ -4950,10 +5348,20 @@ function npmDefault(mod) {
   else if (!g.cljs.core) g.cljs.core = core;
 })();
 
+function kw1(s) {
+  const i = s.indexOf("/");
+  return i < 0 ? kw(null, s) : kw(s.slice(0, i), s.slice(i + 1));
+}
+
+function exp(exportsObj, expProp, nsObj, mname) {
+  Object.defineProperty(exportsObj, expProp, { enumerable: true, configurable: true, get: () => nsObj[mname] });
+}
+
 module.exports = {
-  $NS, ensureNs, beginClosureModule, endClosureModule, truth, kw, sym, vecLit, listLit, mapLit, setLit,
+  $NS, ensureNs, beginClosureModule, endClosureModule, truth, kw, k: kw1, exp, get, sym, vecLit, listLit, mapLit, setLit,
+  EV: EMPTY_VEC, EM: EMPTY_MAP, ES: EMPTY_SET, EL: EMPTY_LIST,
   invoke, apply, defProtocol, extendType, protoCall, satisfies,
-  makeMultiFn, makeReify, makeSpecify, arraySeq, npmDefault, equiv, hash,
+  makeMultiFn, makeReify, makeSpecify, arraySeq, npmDefault, equiv, hash, setProp,
   core, goog, Keyword, Sym, UUID, PersistentVector, PersistentMap, PersistentSet, PersistentList, MapEntry,
 };
 "##
@@ -5277,6 +5685,116 @@ test "PersistentMap HAMT and TransientMap scale to 50k ops, handle hash collisio
               $C.clj__GT_js($C.take(2, $C.filter($C.pos_QMARK_, new SeqableOnlyInf()))),
               [1, 2]
             );
+            "##
+            let cmd = std.sys.command("node")
+            cmd.cwd = dir
+            cmd.args.push("-e")
+            cmd.args.push(verify_js)
+            let _ = std.sys.Process.run(cmd)?
+        }?
+    }
+}
+
+test "runtime supports lazy partition/cons/reductions over iterate, MultiFn Var hierarchy & :default, some-fn last falsy, trailing-map destructureMap, sorted-set empty/sorted?, INamed, setProp, GoogLong low_/high_, print-str, and goog helpers" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("cljs-ts-rt-part-a") { dir =>
+            std.sys.Fs.write_atomic(std.path.join(dir, "cljs_rt.js"), emit_runtime_js())?
+            let verify_js = r##"
+            const assert = require('node:assert/strict');
+            const rt = require('./cljs_rt.js');
+            const $C = rt.core;
+
+            // 1. Lazy seqs over infinite iterate (no OOM / stack overflow)
+            const inf = $C.iterate($C.inc, 0);
+            assert.deepEqual($C.clj__GT_js($C.take(3, $C.partition(2, 1, inf))), [[0, 1], [1, 2], [2, 3]]);
+            assert.deepEqual($C.clj__GT_js($C.take(2, $C.partition_all(2, 2, inf))), [[0, 1], [2, 3]]);
+            assert.deepEqual($C.clj__GT_js($C.take(3, $C.partition_by(x => Math.floor(x / 2), inf))), [[0, 1], [2, 3], [4, 5]]);
+            assert.deepEqual($C.clj__GT_js($C.take(3, $C.keep(x => x % 2 === 0 ? x * 10 : null, inf))), [0, 20, 40]);
+            assert.deepEqual($C.clj__GT_js($C.take(3, $C.keep_indexed((i, x) => i % 2 === 1 ? x : null, inf))), [1, 3, 5]);
+            assert.deepEqual($C.clj__GT_js($C.take(3, $C.map_indexed((i, x) => i + x, inf))), [0, 2, 4]);
+            assert.deepEqual($C.clj__GT_js($C.take(4, $C.mapcat(x => rt.vecLit([x, x]), inf))), [0, 0, 1, 1]);
+            assert.deepEqual($C.clj__GT_js($C.take(4, $C.concat(rt.vecLit([99]), inf))), [99, 0, 1, 2]);
+            assert.deepEqual($C.clj__GT_js($C.take(3, $C.distinct(inf))), [0, 1, 2]);
+            assert.deepEqual($C.clj__GT_js($C.take(3, $C.dedupe(inf))), [0, 1, 2]);
+            assert.deepEqual($C.clj__GT_js($C.take_while(x => x < 3, inf)), [0, 1, 2]);
+            assert.deepEqual($C.clj__GT_js($C.take(2, $C.drop_while(x => x < 5, inf))), [5, 6]);
+            assert.deepEqual($C.clj__GT_js($C.take(4, $C.reductions($C._PLUS_, 0, inf))), [0, 0, 1, 3]);
+            // Lazy cons does not realize tail eagerly
+            let realized = false;
+            const tail = new $C.LazySeq(() => { realized = true; return null; });
+            const c = $C.cons(1, tail);
+            assert.equal(realized, false);
+            assert.equal($C.first(c), 1);
+            assert.equal($C.next(c), null);
+            assert.equal(realized, true);
+
+            // 2. MultiFn with custom :default and Var-wrapped hierarchy
+            let hState = $C.derive($C.make_hierarchy(), rt.kw('a', 'child'), rt.kw('a', 'parent'));
+            const hVar = new $C.Var('demo', 'h', () => hState);
+            const mf = rt.makeMultiFn('demo/mf', (x) => x, hVar, rt.kw('demo', 'fallback'));
+            mf.addMethod(rt.kw('a', 'parent'), () => 'matched-parent');
+            mf.addMethod(rt.kw('demo', 'fallback'), () => 'matched-default');
+            assert.equal(rt.invoke(mf, rt.kw('a', 'child')), 'matched-parent');
+            assert.equal(rt.invoke(mf, rt.kw('a', 'other')), 'matched-default');
+
+            // 3. some-fn returns last falsy result (null for keywords, false for predicates)
+            assert.equal(rt.invoke($C.some_fn(rt.kw(null, 'a'), rt.kw(null, 'b')), rt.mapLit([])), null);
+            assert.equal(rt.invoke($C.some_fn($C.keyword_QMARK_, $C.string_QMARK_), 42), false);
+
+            // 4. destructureMap handles Clojure 1.11 trailing maps and non-seqable inputs
+            const m1 = $C.destructure_map(rt.listLit([rt.mapLit([rt.kw(null, 'a'), 1])]));
+            assert.equal($C.get(m1, rt.kw(null, 'a')), 1);
+            const m2 = $C.destructure_map(rt.listLit([rt.kw(null, 'a'), 1, rt.mapLit([rt.kw(null, 'b'), 2])]));
+            assert.equal($C.get(m2, rt.kw(null, 'a')), 1);
+            assert.equal($C.get(m2, rt.kw(null, 'b')), 2);
+            assert.equal($C.get($C.destructure_map(rt.kw(null, 'not-a-map')), rt.kw(null, 'a')), null);
+
+            // 5. withMeta preserves identity when unchanged; sorted-set empty/sorted? preserves comparator
+            const origMap = rt.mapLit([rt.kw(null, 'x'), 1]);
+            assert.equal($C.identical_QMARK_(origMap, $C.with_meta(origMap, null)), true);
+            const ss = $C.sorted_set_by($C._GT_, 1, 20, 3);
+            assert.equal($C.sorted_QMARK_(ss), true);
+            const ss2 = $C.into($C.empty(ss), rt.vecLit([2, 30, 5]));
+            assert.equal($C.sorted_QMARK_(ss2), true);
+            assert.deepEqual($C.clj__GT_js($C.seq(ss2)), [30, 5, 2]);
+
+            // 6. INamed protocol on reify, object identity hash, setProp on frozen objects, GoogLong low_/high_
+            const named = rt.makeReify({ 'cljs.core/INamed': { _name: () => 'nm', _namespace: () => 'ns' } });
+            assert.equal($C.name(named), 'nm');
+            assert.equal($C.namespace(named), 'ns');
+            const o1 = {}, o2 = {};
+            assert.notEqual(rt.hash(o1), rt.hash(o2));
+            assert.equal(rt.hash(o1), rt.hash(o1));
+            const frozen = Object.freeze({ x: 1 });
+            assert.equal(rt.setProp(frozen, 'y', 2), 2);
+            assert.throws(() => rt.setProp(null, 'y', 2), TypeError);
+            const gl = rt.goog.math.Long.fromBits(0x12345678, 0x0abcdef0);
+            assert.equal(gl.low_, 0x12345678);
+            assert.equal(gl.high_, 0x0abcdef0);
+
+            // 7. print-str unquoted nested strings, collection toString(), goog helpers, shuffle, bit_shift_right_zero_fill
+            const nested = rt.vecLit([rt.kw(null, 'v'), 'hello']);
+            assert.equal($C.print_str(nested), '[:v hello]');
+            assert.equal($C.pr_str(nested), '[:v "hello"]');
+            assert.equal(String(nested), '[:v "hello"]');
+            assert.equal(rt.goog.string.capitalize('EXAMPLE'), 'Example');
+            const go = {};
+            rt.goog.object.add(go, 'a', 1);
+            assert.equal(go.a, 1);
+            assert.throws(() => rt.goog.object.add(go, 'a', 2));
+            assert.equal($C.count($C.shuffle(rt.vecLit([1, 2, 3]))), 3);
+            assert.equal($C.bit_shift_right_zero_fill(-1, 16), 65535);
+
+            // 8. Regression checks: Queue toString, falsy MultiFn :default, infinite partition pad, setProp setter propagation
+            assert.equal(String($C.PersistentQueue.EMPTY), '#queue []');
+            assert.equal(String($C.conj($C.PersistentQueue.EMPTY, 1, 'a')), '#queue [1 "a"]');
+            const mfFalse = rt.makeMultiFn('demo/mf-false', (x) => x, null, false);
+            mfFalse.addMethod(false, () => 'falsy-default');
+            assert.equal(rt.invoke(mfFalse, 'unknown'), 'falsy-default');
+            assert.deepEqual($C.clj__GT_js($C.partition(3, 3, $C.repeat(0), rt.vecLit([1]))), [[1, 0, 0]]);
+            const withSetter = { set boom(_) { throw new Error('setter-boom'); } };
+            assert.throws(() => rt.setProp(withSetter, 'boom', 1), /setter-boom/);
+            assert.equal($C.uri_QMARK_(null), false);
             "##
             let cmd = std.sys.command("node")
             cmd.cwd = dir

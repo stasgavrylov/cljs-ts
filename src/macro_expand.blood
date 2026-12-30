@@ -983,6 +983,35 @@ priv fn expand_for_loop(
     span: cljs_ts.span.Span,
 ) -> u32 {
     let bindings = vec_items(pool, bvec_id)
+    if !is_doseq && bindings.len() == 2 {
+        let kw = pool.kw_full_name(bindings[0]) ?? ""
+        if kw != "let" && kw != "when" && kw != "while" {
+            // Truly incremental lazy-seq for single-binding `(for [pat coll] body)` so infinite sequences never OOM
+            let pat = bindings[0]
+            let coll_expr = bindings[1]
+            let step_sym = ctx.gensym(mut pool, "for_step", span)
+            let s_param = ctx.gensym(mut pool, "for_s", span)
+            let cur_sym = ctx.gensym(mut pool, "for_cur", span)
+            let first_call = mk_call(mut pool, "cljs.core", "first", [cur_sym], span)
+            let next_call = mk_call(mut pool, "cljs.core", "next", [cur_sym], span)
+            let rec_call = pool.list([step_sym, next_call], span)
+            let tail_params = pool.vec([], span)
+            let tail_thunk = mk_call(mut pool, "", "fn*", [tail_params, rec_call], span)
+            let lazy_tail = mk_call(mut pool, "cljs.core", "LazySeq", [tail_thunk], span)
+            let cons_call = mk_call(mut pool, "cljs.core", "cons", [body_expr, lazy_tail], span)
+            let pat_let = mk_let1(mut pool, pat, first_call, cons_call, span)
+            let nv = mk_nil(mut pool, span)
+            let if_cur = mk_if(mut pool, cur_sym, pat_let, nv, span)
+            let seq_call = mk_call(mut pool, "cljs.core", "seq", [s_param], span)
+            let cur_let = mk_let1(mut pool, cur_sym, seq_call, if_cur, span)
+            let thunk_params = pool.vec([], span)
+            let thunk = mk_call(mut pool, "", "fn*", [thunk_params, cur_let], span)
+            let lseq = mk_call(mut pool, "cljs.core", "LazySeq", [thunk], span)
+            let step_params = pool.vec([s_param], span)
+            let step_fn = mk_call(mut pool, "", "fn*", [step_sym, step_params, lseq], span)
+            return pool.list([step_fn, coll_expr], span)
+        }
+    }
     let acc_sym = ctx.gensym(mut pool, "for_acc", span)
     let inner = if is_doseq {
         body_expr
@@ -997,10 +1026,11 @@ priv fn expand_for_loop(
         let vol = mk_call(mut pool, "cljs.core", "volatile!", [ev], span)
         let deref_acc = mk_call(mut pool, "cljs.core", "deref", [acc_sym], span)
         let seq_out = mk_call(mut pool, "cljs.core", "seq", [deref_acc], span)
-        let el = pool.list([], span)
-        let or_empty = mk_if(mut pool, seq_out, deref_acc, el, span)
-        let db = mk_do(mut pool, [built, or_empty], span)
-        mk_let1(mut pool, acc_sym, vol, db, span)
+        let db = mk_do(mut pool, [built, seq_out], span)
+        let inner_let = mk_let1(mut pool, acc_sym, vol, db, span)
+        let thunk_params = pool.vec([], span)
+        let thunk = mk_call(mut pool, "", "fn*", [thunk_params, inner_let], span)
+        mk_call(mut pool, "cljs.core", "LazySeq", [thunk], span)
     }
 }
 
@@ -1044,9 +1074,15 @@ priv fn expand_dotimes(mut ctx: ExpandCtx, mut pool: cljs_ts.edn.FormPool, items
     if items.len() < 2 { return mk_nil(mut pool, span) }
     let b = vec_items(pool, items[1])
     if b.len() < 2 { return mk_nil(mut pool, span) }
-    let i_sym = b[0]
+    let user_sym = b[0]
+    let i_sym = ctx.gensym(mut pool, "dt_i", span)
     let n_sym = ctx.gensym(mut pool, "n", span)
-    let body = mk_do(mut pool, slice_u32(items, 2), span)
+    let raw_body = mk_do(mut pool, slice_u32(items, 2), span)
+    let body = if pool.is_sym(user_sym, "_") {
+        raw_body
+    } else {
+        mk_let1(mut pool, user_sym, i_sym, raw_body, span)
+    }
     let zero = pool.add(cljs_ts.edn.FormKind.Int { raw: "0" }, span)
     let cond = mk_call(mut pool, "cljs.core", "<", [i_sym, n_sym], span)
     let next_i = mk_call(mut pool, "cljs.core", "inc", [i_sym], span)
@@ -1437,7 +1473,19 @@ priv fn macroexpand_1_resolved(
                     dm.push(clean)
                     for k in (pos + 1)..items.len() { dm.push(items[k]) }
                 } else {
-                    for k in pos..items.len() { dm.push(items[k]) }
+                    for k in pos..items.len() {
+                        if is_list(pool, items[k]) {
+                            let aitems = list_items(pool, items[k])
+                            if aitems.len() > 0 && is_vec(pool, aitems[0]) {
+                                let (clean, _) = strip_mu_args(mut pool, aitems[0], span)
+                                let na: Vec<u32> = [clean]
+                                for j in 1..aitems.len() { na.push(aitems[j]) }
+                                dm.push(pool.list(move na, span))
+                                continue
+                            }
+                        }
+                        dm.push(items[k])
+                    }
                 }
                 return (pool.list(move dm, span), true)
             }
@@ -3496,4 +3544,32 @@ test "macroexpand_with_env expands classpath defmacros, respects configured mall
         let e_qual_def = macroexpand_with_env(mut ctx3, mut pool3, forms3[3], cp_reg, mut env_reg)
         assert pool3.pr_str(e_qual_def).contains("acme.custom.registry/register!")
     }
+}
+
+test "macro_expand handles multi-arity malli defmethod, wildcard dotimes, and lazy for" {
+    let pool = cljs_ts.edn.FormPool.new()
+    let src = """
+    (ns acme.m
+      (:require [malli.experimental :as mx]))
+    (mx/defmethod my-mm :tag
+      ([a :- :int] (my-mm a 1))
+      ([a :- :int b :- :string] [a b]))
+    (dotimes [_ 3] (println "hi"))
+    (for [x [1 2]] (* x 2))
+    """
+    let forms = cljs_ts.reader.read_all(src, 1, ["cljs"], mut pool)?
+    let decl = cljs_ts.ns_graph.parse_ns_decl(pool, forms, "acme.m")
+    let ctx = ExpandCtx.new("acme.m", move decl)
+    let dm = macroexpand(mut ctx, mut pool, forms[1])
+    let dm_s = pool.pr_str(dm)
+    assert dm_s.contains("([a] ")
+    assert dm_s.contains("([a b] ")
+    assert !dm_s.contains(":-")
+    let dt = macroexpand(mut ctx, mut pool, forms[2])
+    let dt_s = pool.pr_str(dt)
+    assert dt_s.contains("dt_i__")
+    assert !dt_s.contains("(cljs.core/< _")
+    let fr = macroexpand(mut ctx, mut pool, forms[3])
+    let fr_s = pool.pr_str(fr)
+    assert fr_s.contains("cljs.core/LazySeq") && fr_s.contains("cljs.core/cons")
 }

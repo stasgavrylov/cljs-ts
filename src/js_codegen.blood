@@ -10,6 +10,11 @@ priv struct EmitCtx {
     indent: u32
     deftype_self: str
     deftype_fields: Set<str>
+    release: bool
+    plan: cljs_ts.release_opt.ReleasePlan
+    ns_aliases: Map<str, str>
+    private_locals: Map<str, str>
+    kw_hoisted: Map<str, str>
 }
 
 priv fn EmitCtx.mark(mut e: EmitCtx, span: cljs_ts.span.Span, name: str) {
@@ -154,13 +159,7 @@ priv fn emit_quoted_form(mut e: EmitCtx, form_id: u32) {
         .Char { val } => push_js_str(mut e.out, val)
         .Str { val } => push_js_str(mut e.out, val)
         .Regex { pattern } => push_js_regex(mut e.out, pattern)
-        .Keyword { ns, name, .. } => {
-            e.out.push_str("$$RT.kw(")
-            if ns.is_empty() { e.out.push_str("null") } else { push_js_str(mut e.out, ns) }
-            e.out.push_str(", ")
-            push_js_str(mut e.out, name)
-            e.out.push_byte(')')
-        }
+        .Keyword { ns, name, .. } => emit_kw_ctx(mut e, ns, name)
         .Symbol { ns, name } => {
             e.out.push_str("$$RT.sym(")
             if ns.is_empty() { e.out.push_str("null") } else { push_js_str(mut e.out, ns) }
@@ -170,39 +169,55 @@ priv fn emit_quoted_form(mut e: EmitCtx, form_id: u32) {
         }
         .Vector { items } => {
             let vitems = items.clone()
-            e.out.push_str("$$RT.vecLit([")
-            for i in 0..vitems.len() {
-                if i > 0 { e.out.push_str(", ") }
-                emit_quoted_form(mut e, vitems[i])
+            if e.release && vitems.len() == 0 {
+                e.out.push_str("$$RT.EV")
+            } else {
+                e.out.push_str(if e.release { "$$V([" } else { "$$RT.vecLit([" })
+                for i in 0..vitems.len() {
+                    if i > 0 { e.out.push_str(", ") }
+                    emit_quoted_form(mut e, vitems[i])
+                }
+                e.out.push_str("])")
             }
-            e.out.push_str("])")
         }
         .List { items } => {
             let litems = items.clone()
-            e.out.push_str("$$RT.listLit([")
-            for i in 0..litems.len() {
-                if i > 0 { e.out.push_str(", ") }
-                emit_quoted_form(mut e, litems[i])
+            if e.release && litems.len() == 0 {
+                e.out.push_str("$$RT.EL")
+            } else {
+                e.out.push_str(if e.release { "$$L([" } else { "$$RT.listLit([" })
+                for i in 0..litems.len() {
+                    if i > 0 { e.out.push_str(", ") }
+                    emit_quoted_form(mut e, litems[i])
+                }
+                e.out.push_str("])")
             }
-            e.out.push_str("])")
         }
         .Map { entries } => {
             let mentries = entries.clone()
-            e.out.push_str("$$RT.mapLit([")
-            for i in 0..mentries.len() {
-                if i > 0 { e.out.push_str(", ") }
-                emit_quoted_form(mut e, mentries[i])
+            if e.release && mentries.len() == 0 {
+                e.out.push_str("$$RT.EM")
+            } else {
+                e.out.push_str(if e.release { "$$M([" } else { "$$RT.mapLit([" })
+                for i in 0..mentries.len() {
+                    if i > 0 { e.out.push_str(", ") }
+                    emit_quoted_form(mut e, mentries[i])
+                }
+                e.out.push_str("])")
             }
-            e.out.push_str("])")
         }
         .Set { items } => {
             let sitems = items.clone()
-            e.out.push_str("$$RT.setLit([")
-            for i in 0..sitems.len() {
-                if i > 0 { e.out.push_str(", ") }
-                emit_quoted_form(mut e, sitems[i])
+            if e.release && sitems.len() == 0 {
+                e.out.push_str("$$RT.ES")
+            } else {
+                e.out.push_str(if e.release { "$$S([" } else { "$$RT.setLit([" })
+                for i in 0..sitems.len() {
+                    if i > 0 { e.out.push_str(", ") }
+                    emit_quoted_form(mut e, sitems[i])
+                }
+                e.out.push_str("])")
             }
-            e.out.push_str("])")
         }
         .Tagged { val, .. } => emit_quoted_form(mut e, val)
     }
@@ -218,26 +233,79 @@ priv fn emit_js_prop_chain(mut out: std.bytes.Bytes, raw_path: str) {
     }
 }
 
-priv fn emit_var_ref(mut out: std.bytes.Bytes, ns: str, name: str, cur_ns: str) {
+priv fn emit_kw_ctx(mut e: EmitCtx, ns: str, name: str) {
+    if e.release {
+        let fq = if ns.is_empty() { name.clone() } else { "$ns/$name" }
+        if e.plan.shared_kws.lookup(fq) is .Some(sp) {
+            e.out.push_str("$$P.")
+            e.out.push_str(sp)
+        } else if e.kw_hoisted.lookup(fq) is .Some(kv) {
+            e.out.push_str(kv)
+        } else {
+            e.out.push_str("$$K(")
+            push_js_str(mut e.out, fq)
+            e.out.push_byte(')')
+        }
+    } else {
+        e.out.push_str("$$RT.kw(")
+        if ns.is_empty() { e.out.push_str("null") } else { push_js_str(mut e.out, ns) }
+        e.out.push_str(", ")
+        push_js_str(mut e.out, name)
+        e.out.push_byte(')')
+    }
+}
+
+priv fn emit_var_ref_ctx(mut e: EmitCtx, ns: str, name: str) {
     if name.is_empty() {
-        out.push_str("$$RT.ensureNs(")
-        push_js_str(mut out, ns)
-        out.push_byte(')')
+        if e.release {
+            if e.ns_aliases.lookup(ns) is .Some(na) {
+                e.out.push_str(na)
+                return
+            }
+        }
+        e.out.push_str("$$RT.ensureNs(")
+        push_js_str(mut e.out, ns)
+        e.out.push_byte(')')
         return
     }
-    let mname = cljs_ts.munge.munge_ident(name)
     if ns == "cljs.core" {
-        out.push_str("$$C.")
-        out.push_str(mname)
-    } else if ns == cur_ns {
-        out.push_str("$$self.")
-        out.push_str(mname)
-    } else {
-        out.push_str("$$RT.ensureNs(")
-        push_js_str(mut out, ns)
-        out.push_str(").")
-        out.push_str(mname)
+        e.out.push_str("$$C.")
+        e.out.push_str(cljs_ts.munge.munge_ident(name))
+        return
     }
+    if ns == e.ns {
+        if e.release {
+            if e.private_locals.lookup(name) is .Some(loc) {
+                e.out.push_str(loc)
+                return
+            }
+            if e.plan.mangled_props.lookup("$ns/$name") is .Some(mp) {
+                e.out.push_str("$$self.")
+                e.out.push_str(mp)
+                return
+            }
+        }
+        e.out.push_str("$$self.")
+        e.out.push_str(cljs_ts.munge.munge_ident(name))
+        return
+    }
+    let prop = if e.release {
+        e.plan.mangled_props.lookup("$ns/$name") ?? cljs_ts.munge.munge_ident(name)
+    } else {
+        cljs_ts.munge.munge_ident(name)
+    }
+    if e.release {
+        if e.ns_aliases.lookup(ns) is .Some(na) {
+            e.out.push_str(na)
+            e.out.push_byte('.')
+            e.out.push_str(prop)
+            return
+        }
+    }
+    e.out.push_str("$$RT.ensureNs(")
+    push_js_str(mut e.out, ns)
+    e.out.push_str(").")
+    e.out.push_str(prop)
 }
 
 /// Emits `expr_id` in statement/return position: ends with `return <val>;` (or `continue;` for recur when `in_while_loop`).
@@ -265,7 +333,7 @@ priv fn emit_return(mut e: EmitCtx, expr_id: u32, loop_vars: Vec<str>, in_while_
             emit_return(mut e, xs[xs.len() - 1], loop_vars, in_while_loop)
         }
         .If { test_e, then_e, else_e } => {
-            e.out.push_str("if ($$RT.truth(")
+            e.out.push_str(if e.release { "if ($$T(" } else { "if ($$RT.truth(" })
             emit_expr(mut e, test_e)
             e.out.push_str(")) {\n")
             emit_return(mut e, then_e, loop_vars, in_while_loop)
@@ -412,11 +480,11 @@ priv fn emit_return(mut e: EmitCtx, expr_id: u32, loop_vars: Vec<str>, in_while_
                 e.out.push_str("const ")
                 e.out.push_str(sv)
                 e.out.push_str(" = ")
-                emit_var_ref(mut e.out, ps[i].var_ns, ps[i].var_name, e.ns)
+                emit_var_ref_ctx(mut e, ps[i].var_ns, ps[i].var_name)
                 e.out.push_str(";\n")
             }
             for i in 0..ps.len() {
-                emit_var_ref(mut e.out, ps[i].var_ns, ps[i].var_name, e.ns)
+                emit_var_ref_ctx(mut e, ps[i].var_ns, ps[i].var_name)
                 e.out.push_str(" = ")
                 emit_expr(mut e, ps[i].val)
                 e.out.push_str(";\n")
@@ -425,7 +493,7 @@ priv fn emit_return(mut e: EmitCtx, expr_id: u32, loop_vars: Vec<str>, in_while_
             emit_return(mut e, body, loop_vars, in_while_loop)
             e.out.push_str("} finally {\n")
             for i in 0..ps.len() {
-                emit_var_ref(mut e.out, ps[i].var_ns, ps[i].var_name, e.ns)
+                emit_var_ref_ctx(mut e, ps[i].var_ns, ps[i].var_name)
                 e.out.push_str(" = ")
                 e.out.push_str(saved[i])
                 e.out.push_str(";\n")
@@ -457,7 +525,22 @@ priv fn emit_stmt(mut e: EmitCtx, expr_id: u32) {
             for i in 0..xs.len() { emit_stmt(mut e, xs[i]) }
         }
         .Def { name, init, is_export, export_name, .. } => {
-            let mname = cljs_ts.munge.munge_ident(name)
+            if e.release {
+                if e.private_locals.lookup(name) is .Some(loc) {
+                    if init != cljs_ts.ir.NO_EXPR {
+                        e.out.push_str(loc)
+                        e.out.push_str(" = ")
+                        emit_expr(mut e, init)
+                        e.out.push_str(";\n")
+                    }
+                    return
+                }
+            }
+            let mname = if e.release {
+                e.plan.mangled_props.lookup("${e.ns}/$name") ?? cljs_ts.munge.munge_ident(name)
+            } else {
+                cljs_ts.munge.munge_ident(name)
+            }
             if init != cljs_ts.ir.NO_EXPR {
                 e.out.push_str("$$self.")
                 e.out.push_str(mname)
@@ -472,16 +555,45 @@ priv fn emit_stmt(mut e: EmitCtx, expr_id: u32) {
                 e.out.push_str(" = null;\n")
             }
             if is_export {
-                let exp_prop = if !export_name.is_empty() { export_name.clone() } else { mname.clone() }
-                e.out.push_str("Object.defineProperty(module.exports, ")
-                push_js_str(mut e.out, exp_prop)
-                e.out.push_str(", { enumerable: true, configurable: true, get: function() { return $$self.")
-                e.out.push_str(mname)
-                e.out.push_str("; } });\n")
+                let exp_prop = if !export_name.is_empty() { export_name.clone() } else { cljs_ts.munge.munge_ident(name) }
+                if e.release {
+                    e.out.push_str("$$RT.exp(exports,")
+                    push_js_str(mut e.out, exp_prop)
+                    e.out.push_str(",$$self,")
+                    push_js_str(mut e.out, mname)
+                    e.out.push_str(");\n")
+                } else {
+                    e.out.push_str("Object.defineProperty(module.exports, ")
+                    push_js_str(mut e.out, exp_prop)
+                    e.out.push_str(", { enumerable: true, configurable: true, get: function() { return $$self.")
+                    e.out.push_str(mname)
+                    e.out.push_str("; } });\n")
+                }
             }
         }
-        .DefMulti { name, dispatch_fn, hierarchy, is_export } => {
-            let mname = cljs_ts.munge.munge_ident(name)
+        .DefMulti { name, dispatch_fn, hierarchy, default_val, is_export } => {
+            if e.release {
+                if e.private_locals.lookup(name) is .Some(loc) {
+                    e.out.push_str(loc)
+                    e.out.push_str(" = $$RT.makeMultiFn(")
+                    push_js_str(mut e.out, "${e.ns}/$name")
+                    e.out.push_str(", ")
+                    emit_expr(mut e, dispatch_fn)
+                    e.out.push_str(", ")
+                    if hierarchy != cljs_ts.ir.NO_EXPR { emit_expr(mut e, hierarchy) } else { e.out.push_str("null") }
+                    if default_val != cljs_ts.ir.NO_EXPR {
+                        e.out.push_str(", ")
+                        emit_expr(mut e, default_val)
+                    }
+                    e.out.push_str(");\n")
+                    return
+                }
+            }
+            let mname = if e.release {
+                e.plan.mangled_props.lookup("${e.ns}/$name") ?? cljs_ts.munge.munge_ident(name)
+            } else {
+                cljs_ts.munge.munge_ident(name)
+            }
             e.out.push_str("$$self.")
             e.out.push_str(mname)
             e.out.push_str(" = $$RT.makeMultiFn(")
@@ -490,13 +602,26 @@ priv fn emit_stmt(mut e: EmitCtx, expr_id: u32) {
             emit_expr(mut e, dispatch_fn)
             e.out.push_str(", ")
             if hierarchy != cljs_ts.ir.NO_EXPR { emit_expr(mut e, hierarchy) } else { e.out.push_str("null") }
+            if default_val != cljs_ts.ir.NO_EXPR {
+                e.out.push_str(", ")
+                emit_expr(mut e, default_val)
+            }
             e.out.push_str(");\n")
             if is_export {
-                e.out.push_str("Object.defineProperty(module.exports, ")
-                push_js_str(mut e.out, mname)
-                e.out.push_str(", { enumerable: true, configurable: true, get: function() { return $$self.")
-                e.out.push_str(mname)
-                e.out.push_str("; } });\n")
+                let exp_prop = cljs_ts.munge.munge_ident(name)
+                if e.release {
+                    e.out.push_str("$$RT.exp(exports,")
+                    push_js_str(mut e.out, exp_prop)
+                    e.out.push_str(",$$self,")
+                    push_js_str(mut e.out, mname)
+                    e.out.push_str(");\n")
+                } else {
+                    e.out.push_str("Object.defineProperty(module.exports, ")
+                    push_js_str(mut e.out, exp_prop)
+                    e.out.push_str(", { enumerable: true, configurable: true, get: function() { return $$self.")
+                    e.out.push_str(mname)
+                    e.out.push_str("; } });\n")
+                }
             }
         }
         .DefMethod { multi, dispatch_val, fn_e } => {
@@ -851,8 +976,119 @@ priv fn emit_arity_body(mut e: EmitCtx, ar: cljs_ts.ir.FnArity) {
     }
 }
 
+priv fn expr_mentions_local(exprs: cljs_ts.ir.ExprPool, id: u32, target: str) -> bool {
+    if id == cljs_ts.ir.NO_EXPR || id.to_u64() >= exprs.nodes.len() { return false }
+    match exprs.nodes[id.to_u64()].kind {
+        .Local { name } => name == target
+        .Vector { items } | .Set { items } | .ListLit { items } | .JsArray { items } |
+        .Do { exprs: items } | .Recur { args: items } | .JsRaw { args: items, .. } => {
+            for i in 0..items.len() { if expr_mentions_local(exprs, items[i], target) { return true } }
+            false
+        }
+        .Map { entries } => {
+            for i in 0..entries.len() { if expr_mentions_local(exprs, entries[i], target) { return true } }
+            false
+        }
+        .JsObject { entries } => {
+            for i in 0..entries.len() { if expr_mentions_local(exprs, entries[i].val, target) { return true } }
+            false
+        }
+        .If { test_e, then_e, else_e } => {
+            expr_mentions_local(exprs, test_e, target) ||
+            expr_mentions_local(exprs, then_e, target) ||
+            expr_mentions_local(exprs, else_e, target)
+        }
+        .Let { bindings, body } | .Loop { bindings, body } => {
+            for i in 0..bindings.len() { if expr_mentions_local(exprs, bindings[i].init, target) { return true } }
+            expr_mentions_local(exprs, body, target)
+        }
+        .Letfn { fns, body } => {
+            for i in 0..fns.len() { if expr_mentions_local(exprs, fns[i].init, target) { return true } }
+            expr_mentions_local(exprs, body, target)
+        }
+        .Fn { arities, .. } => {
+            for i in 0..arities.len() { if expr_mentions_local(exprs, arities[i].body, target) { return true } }
+            false
+        }
+        .Call { callee, args } => {
+            if expr_mentions_local(exprs, callee, target) { return true }
+            for i in 0..args.len() { if expr_mentions_local(exprs, args[i], target) { return true } }
+            false
+        }
+        .MethodCall { target: t, args, .. } => {
+            if expr_mentions_local(exprs, t, target) { return true }
+            for i in 0..args.len() { if expr_mentions_local(exprs, args[i], target) { return true } }
+            false
+        }
+        .PropGet { target: t, .. } => expr_mentions_local(exprs, t, target)
+        .New { ctor, args } => {
+            if expr_mentions_local(exprs, ctor, target) { return true }
+            for i in 0..args.len() { if expr_mentions_local(exprs, args[i], target) { return true } }
+            false
+        }
+        .SetBang { target: t, value } => expr_mentions_local(exprs, t, target) || expr_mentions_local(exprs, value, target)
+        .Throw { err } => expr_mentions_local(exprs, err, target)
+        .Try { body, catch_body, finally_body, .. } => {
+            expr_mentions_local(exprs, body, target) ||
+            expr_mentions_local(exprs, catch_body, target) ||
+            expr_mentions_local(exprs, finally_body, target)
+        }
+        .Case { expr, clauses, default_e } => {
+            if expr_mentions_local(exprs, expr, target) || expr_mentions_local(exprs, default_e, target) { return true }
+            for i in 0..clauses.len() { if expr_mentions_local(exprs, clauses[i].body, target) { return true } }
+            false
+        }
+        .Binding { pairs, body } => {
+            for i in 0..pairs.len() { if expr_mentions_local(exprs, pairs[i].val, target) { return true } }
+            expr_mentions_local(exprs, body, target)
+        }
+        .Def { init, .. } => expr_mentions_local(exprs, init, target)
+        .DefMulti { dispatch_fn, hierarchy, default_val, .. } => {
+            expr_mentions_local(exprs, dispatch_fn, target) ||
+            expr_mentions_local(exprs, hierarchy, target) ||
+            expr_mentions_local(exprs, default_val, target)
+        }
+        .DefMethod { multi, dispatch_val, fn_e } => {
+            expr_mentions_local(exprs, multi, target) ||
+            expr_mentions_local(exprs, dispatch_val, target) ||
+            expr_mentions_local(exprs, fn_e, target)
+        }
+        .DefType { impls, .. } | .Reify { impls } => {
+            for i in 0..impls.len() {
+                for j in 0..impls[i].methods.len() {
+                    if expr_mentions_local(exprs, impls[i].methods[j].body, target) { return true }
+                }
+            }
+            false
+        }
+        .Specify { target: t, impls, .. } | .ExtendType { target_expr: t, impls, .. } => {
+            if expr_mentions_local(exprs, t, target) { return true }
+            for i in 0..impls.len() {
+                for j in 0..impls[i].methods.len() {
+                    if expr_mentions_local(exprs, impls[i].methods[j].body, target) { return true }
+                }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
 priv fn emit_fn(mut e: EmitCtx, name: str, arities: Vec<cljs_ts.ir.FnArity>) {
-    let fname = if name.is_empty() { "" } else { cljs_ts.munge.munge_ident(name) }
+    let keep_name = if name.is_empty() {
+        false
+    } else if !e.release {
+        true
+    } else {
+        for i in 0..arities.len() {
+            if expr_mentions_local(e.exprs, arities[i].body, name) {
+                break true
+            }
+        } else {
+            false
+        }
+    }
+    let fname = if keep_name { cljs_ts.munge.munge_ident(name) } else { "" }
     if arities.len() == 0 {
         e.out.push_str("(function() { return null; })")
         return
@@ -948,13 +1184,7 @@ priv fn emit_expr(mut e: EmitCtx, expr_id: u32) {
         .Float { raw } => push_num_lit(mut e.out, raw)
         .Str { val } => push_js_str(mut e.out, val)
         .Regex { pattern } => push_js_regex(mut e.out, pattern)
-        .Keyword { ns, name } => {
-            e.out.push_str("$$RT.kw(")
-            if ns.is_empty() { e.out.push_str("null") } else { push_js_str(mut e.out, ns) }
-            e.out.push_str(", ")
-            push_js_str(mut e.out, name)
-            e.out.push_byte(')')
-        }
+        .Keyword { ns, name } => emit_kw_ctx(mut e, ns, name)
         .SymbolLit { ns, name } => {
             e.out.push_str("$$RT.sym(")
             if ns.is_empty() { e.out.push_str("null") } else { push_js_str(mut e.out, ns) }
@@ -971,14 +1201,14 @@ priv fn emit_expr(mut e: EmitCtx, expr_id: u32) {
                 e.out.push_str(cljs_ts.munge.munge_ident(name))
             }
         }
-        .VarRef { ns, name } => emit_var_ref(mut e.out, ns, name, e.ns)
+        .VarRef { ns, name } => emit_var_ref_ctx(mut e, ns, name)
         .VarObj { ns, name } => {
             e.out.push_str("new $$C.Var(")
             push_js_str(mut e.out, ns)
             e.out.push_str(", ")
             push_js_str(mut e.out, name)
             e.out.push_str(", () => ")
-            emit_var_ref(mut e.out, ns, name, e.ns)
+            emit_var_ref_ctx(mut e, ns, name)
             e.out.push_byte(')')
         }
         .JsGlobal { path } => e.out.push_str(path)
@@ -1084,39 +1314,73 @@ priv fn emit_expr(mut e: EmitCtx, expr_id: u32) {
         }
         .Vector { items } => {
             let xs = items.clone()
-            e.out.push_str("$$RT.vecLit([")
-            for i in 0..xs.len() {
-                if i > 0 { e.out.push_str(", ") }
-                emit_expr(mut e, xs[i])
+            if e.release && xs.len() == 0 {
+                e.out.push_str("$$RT.EV")
+            } else {
+                if e.release && e.plan.shared_lits.len() > 0 {
+                    if cljs_ts.release_opt.serialize_const_collection(e.exprs, expr_id, e.plan.shared_kws) is .Some(ckey) {
+                        if e.plan.shared_lits.lookup(ckey) is .Some(sp) {
+                            e.out.push_str("$$P.")
+                            e.out.push_str(sp)
+                            return
+                        }
+                    }
+                }
+                e.out.push_str(if e.release { "$$V([" } else { "$$RT.vecLit([" })
+                for i in 0..xs.len() {
+                    if i > 0 { e.out.push_str(", ") }
+                    emit_expr(mut e, xs[i])
+                }
+                e.out.push_str("])")
             }
-            e.out.push_str("])")
         }
         .ListLit { items } => {
             let xs = items.clone()
-            e.out.push_str("$$RT.listLit([")
-            for i in 0..xs.len() {
-                if i > 0 { e.out.push_str(", ") }
-                emit_expr(mut e, xs[i])
+            if e.release && xs.len() == 0 {
+                e.out.push_str("$$RT.EL")
+            } else {
+                e.out.push_str(if e.release { "$$L([" } else { "$$RT.listLit([" })
+                for i in 0..xs.len() {
+                    if i > 0 { e.out.push_str(", ") }
+                    emit_expr(mut e, xs[i])
+                }
+                e.out.push_str("])")
             }
-            e.out.push_str("])")
         }
         .Map { entries } => {
             let xs = entries.clone()
-            e.out.push_str("$$RT.mapLit([")
-            for i in 0..xs.len() {
-                if i > 0 { e.out.push_str(", ") }
-                emit_expr(mut e, xs[i])
+            if e.release && xs.len() == 0 {
+                e.out.push_str("$$RT.EM")
+            } else {
+                if e.release && e.plan.shared_lits.len() > 0 {
+                    if cljs_ts.release_opt.serialize_const_collection(e.exprs, expr_id, e.plan.shared_kws) is .Some(ckey) {
+                        if e.plan.shared_lits.lookup(ckey) is .Some(sp) {
+                            e.out.push_str("$$P.")
+                            e.out.push_str(sp)
+                            return
+                        }
+                    }
+                }
+                e.out.push_str(if e.release { "$$M([" } else { "$$RT.mapLit([" })
+                for i in 0..xs.len() {
+                    if i > 0 { e.out.push_str(", ") }
+                    emit_expr(mut e, xs[i])
+                }
+                e.out.push_str("])")
             }
-            e.out.push_str("])")
         }
         .Set { items } => {
             let xs = items.clone()
-            e.out.push_str("$$RT.setLit([")
-            for i in 0..xs.len() {
-                if i > 0 { e.out.push_str(", ") }
-                emit_expr(mut e, xs[i])
+            if e.release && xs.len() == 0 {
+                e.out.push_str("$$RT.ES")
+            } else {
+                e.out.push_str(if e.release { "$$S([" } else { "$$RT.setLit([" })
+                for i in 0..xs.len() {
+                    if i > 0 { e.out.push_str(", ") }
+                    emit_expr(mut e, xs[i])
+                }
+                e.out.push_str("])")
             }
-            e.out.push_str("])")
         }
         .JsArray { items } => {
             let xs = items.clone()
@@ -1141,7 +1405,7 @@ priv fn emit_expr(mut e: EmitCtx, expr_id: u32) {
         .Quote { form_id } => emit_quoted_form(mut e, form_id)
         .Fn { name, arities } => emit_fn(mut e, name.clone(), arities.clone())
         .If { test_e, then_e, else_e } => {
-            e.out.push_str("($$RT.truth(")
+            e.out.push_str(if e.release { "($$T(" } else { "($$RT.truth(" })
             emit_expr(mut e, test_e)
             e.out.push_str(") ? (")
             emit_expr(mut e, then_e)
@@ -1151,9 +1415,36 @@ priv fn emit_expr(mut e: EmitCtx, expr_id: u32) {
         }
         .Call { callee, args } => {
             let a = args.clone()
-            // Fast path: direct JS global / npm / var call when known function, else universal $$RT.invoke!
+            // Fast path: keyword invocation `(:k m)` / `(:k m nf)` -> `$RT.get(m, $k[, nf])` in release mode
+            if e.release && (a.len() == 1 || a.len() == 2) {
+                if e.exprs.nodes[callee.to_u64()].kind is .Keyword { ns, name } {
+                    let kns = ns.clone()
+                    let knm = name.clone()
+                    e.out.push_str("$$RT.get(")
+                    emit_expr(mut e, a[0])
+                    e.out.push_str(", ")
+                    emit_kw_ctx(mut e, kns, knm)
+                    if a.len() == 2 {
+                        e.out.push_str(", ")
+                        emit_expr(mut e, a[1])
+                    }
+                    e.out.push_byte(')')
+                    return
+                }
+            }
+            // Fast path: direct JS global / npm / known function var call, else universal invoke
             let direct = match e.exprs.nodes[callee.to_u64()].kind {
                 .JsGlobal { .. } | .NpmRef { .. } => true
+                .Fn { .. } => e.release && !cljs_ts.release_opt.expr_uses_js_this(e.exprs, callee)
+                .VarRef { ns, name } => {
+                    if !e.release {
+                        false
+                    } else if ns == "cljs.core" {
+                        !name.is_empty() && !name.starts_with("*") && !e.plan.mutated_core_vars.contains(name)
+                    } else {
+                        e.plan.direct_fn_vars.contains("$ns/$name")
+                    }
+                }
                 _ => false
             }
             if direct {
@@ -1165,7 +1456,7 @@ priv fn emit_expr(mut e: EmitCtx, expr_id: u32) {
                 }
                 e.out.push_byte(')')
             } else {
-                e.out.push_str("$$RT.invoke(")
+                e.out.push_str(if e.release { "$$I(" } else { "$$RT.invoke(" })
                 emit_expr(mut e, callee)
                 for i in 0..a.len() {
                     e.out.push_str(", ")
@@ -1205,11 +1496,36 @@ priv fn emit_expr(mut e: EmitCtx, expr_id: u32) {
             e.out.push_str("))")
         }
         .SetBang { target, value } => {
-            e.out.push_byte('(')
-            emit_expr(mut e, target)
-            e.out.push_str(" = ")
-            emit_expr(mut e, value)
-            e.out.push_byte(')')
+            let bare_global_opt: Option<str> = match e.exprs.nodes[target.to_u64()].kind {
+                .JsGlobal { path } => if !path.contains(".") { .Some(path.clone()) } else { .None }
+                _ => .None
+            }
+            let prop_set_opt: Option<(u32, str)> = match e.exprs.nodes[target.to_u64()].kind {
+                .PropGet { target: obj, prop } => if !prop.contains(".") { .Some((obj, prop.clone())) } else { .None }
+                _ => .None
+            }
+            if bare_global_opt is .Some(gname) {
+                e.out.push_str("$$RT.setProp(globalThis, ")
+                push_js_str(mut e.out, gname)
+                e.out.push_str(", ")
+                emit_expr(mut e, value)
+                e.out.push_byte(')')
+            } else if prop_set_opt is .Some((obj, pname)) {
+                let munged_p = cljs_ts.local_js.munge_js_prop_path(pname)
+                e.out.push_str("$$RT.setProp(")
+                emit_expr(mut e, obj)
+                e.out.push_str(", ")
+                push_js_str(mut e.out, munged_p)
+                e.out.push_str(", ")
+                emit_expr(mut e, value)
+                e.out.push_byte(')')
+            } else {
+                e.out.push_byte('(')
+                emit_expr(mut e, target)
+                e.out.push_str(" = ")
+                emit_expr(mut e, value)
+                e.out.push_byte(')')
+            }
         }
         .Reify { impls } => {
             let ims = impls.clone()
@@ -1469,6 +1785,159 @@ priv fn neutralize_closure_jsdoc(src: str) -> str {
     out.to_str() ?? src.clone()
 }
 
+priv fn prescan_quoted_form(pool: cljs_ts.edn.FormPool, fid: u32, mut kw_counts: Map<str, u64>) {
+    if fid == cljs_ts.edn.NO_FORM || fid.to_u64() >= pool.nodes.len() { return }
+    match pool.nodes[fid.to_u64()].kind {
+        .Keyword { ns, name, .. } => {
+            let fq = if ns.is_empty() { name.clone() } else { "$ns/$name" }
+            let prev = kw_counts.lookup(fq) ?? 0u64
+            kw_counts.insert(fq, prev + 1)
+        }
+        .Vector { items } | .List { items } | .Set { items } => {
+            for i in 0..items.len() { prescan_quoted_form(pool, items[i], mut kw_counts) }
+        }
+        .Map { entries } => {
+            for i in 0..entries.len() { prescan_quoted_form(pool, entries[i], mut kw_counts) }
+        }
+        .Tagged { val, .. } => prescan_quoted_form(pool, val, mut kw_counts)
+        _ => ()
+    }
+}
+
+priv fn prescan_expr_release(
+    cur_ns: str,
+    pool: cljs_ts.edn.FormPool,
+    exprs: cljs_ts.ir.ExprPool,
+    id: u32,
+    mut ext_ns: Set<str>,
+    mut kw_counts: Map<str, u64>,
+) {
+    if id == cljs_ts.ir.NO_EXPR || id.to_u64() >= exprs.nodes.len() { return }
+    match exprs.nodes[id.to_u64()].kind {
+        .Keyword { ns, name } => {
+            let fq = if ns.is_empty() { name.clone() } else { "$ns/$name" }
+            let prev = kw_counts.lookup(fq) ?? 0u64
+            kw_counts.insert(fq, prev + 1)
+        }
+        .Quote { form_id } => prescan_quoted_form(pool, form_id, mut kw_counts)
+        .VarRef { ns, .. } | .VarObj { ns, .. } => {
+            if !ns.is_empty() && ns != "cljs.core" && ns != cur_ns {
+                let _ = ext_ns.insert(ns.clone())
+            }
+        }
+        .Vector { items } | .Set { items } | .ListLit { items } | .JsArray { items } |
+        .Do { exprs: items } | .Recur { args: items } | .JsRaw { args: items, .. } => {
+            for i in 0..items.len() { prescan_expr_release(cur_ns, pool, exprs, items[i], mut ext_ns, mut kw_counts) }
+        }
+        .Map { entries } => {
+            for i in 0..entries.len() { prescan_expr_release(cur_ns, pool, exprs, entries[i], mut ext_ns, mut kw_counts) }
+        }
+        .JsObject { entries } => {
+            for i in 0..entries.len() { prescan_expr_release(cur_ns, pool, exprs, entries[i].val, mut ext_ns, mut kw_counts) }
+        }
+        .Def { init, .. } => prescan_expr_release(cur_ns, pool, exprs, init, mut ext_ns, mut kw_counts)
+        .If { test_e, then_e, else_e } => {
+            prescan_expr_release(cur_ns, pool, exprs, test_e, mut ext_ns, mut kw_counts)
+            prescan_expr_release(cur_ns, pool, exprs, then_e, mut ext_ns, mut kw_counts)
+            prescan_expr_release(cur_ns, pool, exprs, else_e, mut ext_ns, mut kw_counts)
+        }
+        .Let { bindings, body } | .Loop { bindings, body } => {
+            for i in 0..bindings.len() { prescan_expr_release(cur_ns, pool, exprs, bindings[i].init, mut ext_ns, mut kw_counts) }
+            prescan_expr_release(cur_ns, pool, exprs, body, mut ext_ns, mut kw_counts)
+        }
+        .Letfn { fns, body } => {
+            for i in 0..fns.len() { prescan_expr_release(cur_ns, pool, exprs, fns[i].init, mut ext_ns, mut kw_counts) }
+            prescan_expr_release(cur_ns, pool, exprs, body, mut ext_ns, mut kw_counts)
+        }
+        .Fn { arities, .. } => {
+            for i in 0..arities.len() { prescan_expr_release(cur_ns, pool, exprs, arities[i].body, mut ext_ns, mut kw_counts) }
+        }
+        .Call { callee, args } => {
+            prescan_expr_release(cur_ns, pool, exprs, callee, mut ext_ns, mut kw_counts)
+            for i in 0..args.len() { prescan_expr_release(cur_ns, pool, exprs, args[i], mut ext_ns, mut kw_counts) }
+        }
+        .MethodCall { target, args, .. } => {
+            prescan_expr_release(cur_ns, pool, exprs, target, mut ext_ns, mut kw_counts)
+            for i in 0..args.len() { prescan_expr_release(cur_ns, pool, exprs, args[i], mut ext_ns, mut kw_counts) }
+        }
+        .PropGet { target, .. } => prescan_expr_release(cur_ns, pool, exprs, target, mut ext_ns, mut kw_counts)
+        .New { ctor, args } => {
+            prescan_expr_release(cur_ns, pool, exprs, ctor, mut ext_ns, mut kw_counts)
+            for i in 0..args.len() { prescan_expr_release(cur_ns, pool, exprs, args[i], mut ext_ns, mut kw_counts) }
+        }
+        .SetBang { target, value } => {
+            prescan_expr_release(cur_ns, pool, exprs, target, mut ext_ns, mut kw_counts)
+            prescan_expr_release(cur_ns, pool, exprs, value, mut ext_ns, mut kw_counts)
+        }
+        .Throw { err } => prescan_expr_release(cur_ns, pool, exprs, err, mut ext_ns, mut kw_counts)
+        .Try { body, catch_body, finally_body, .. } => {
+            prescan_expr_release(cur_ns, pool, exprs, body, mut ext_ns, mut kw_counts)
+            prescan_expr_release(cur_ns, pool, exprs, catch_body, mut ext_ns, mut kw_counts)
+            prescan_expr_release(cur_ns, pool, exprs, finally_body, mut ext_ns, mut kw_counts)
+        }
+        .Case { expr, clauses, default_e } => {
+            prescan_expr_release(cur_ns, pool, exprs, expr, mut ext_ns, mut kw_counts)
+            for i in 0..clauses.len() {
+                for ti in 0..clauses[i].tests.len() {
+                    prescan_expr_release(cur_ns, pool, exprs, clauses[i].tests[ti], mut ext_ns, mut kw_counts)
+                }
+                prescan_expr_release(cur_ns, pool, exprs, clauses[i].body, mut ext_ns, mut kw_counts)
+            }
+            prescan_expr_release(cur_ns, pool, exprs, default_e, mut ext_ns, mut kw_counts)
+        }
+        .DefMulti { dispatch_fn, hierarchy, default_val, .. } => {
+            prescan_expr_release(cur_ns, pool, exprs, dispatch_fn, mut ext_ns, mut kw_counts)
+            prescan_expr_release(cur_ns, pool, exprs, hierarchy, mut ext_ns, mut kw_counts)
+            prescan_expr_release(cur_ns, pool, exprs, default_val, mut ext_ns, mut kw_counts)
+        }
+        .DefMethod { multi, dispatch_val, fn_e } => {
+            prescan_expr_release(cur_ns, pool, exprs, multi, mut ext_ns, mut kw_counts)
+            prescan_expr_release(cur_ns, pool, exprs, dispatch_val, mut ext_ns, mut kw_counts)
+            prescan_expr_release(cur_ns, pool, exprs, fn_e, mut ext_ns, mut kw_counts)
+        }
+        .DefType { impls, .. } | .Reify { impls } => {
+            for i in 0..impls.len() {
+                for j in 0..impls[i].methods.len() {
+                    prescan_expr_release(cur_ns, pool, exprs, impls[i].methods[j].body, mut ext_ns, mut kw_counts)
+                }
+            }
+        }
+        .Specify { target, impls, .. } | .ExtendType { target_expr: target, impls, .. } => {
+            prescan_expr_release(cur_ns, pool, exprs, target, mut ext_ns, mut kw_counts)
+            for i in 0..impls.len() {
+                for j in 0..impls[i].methods.len() {
+                    prescan_expr_release(cur_ns, pool, exprs, impls[i].methods[j].body, mut ext_ns, mut kw_counts)
+                }
+            }
+        }
+        .Binding { pairs, body } => {
+            for i in 0..pairs.len() {
+                if !pairs[i].var_ns.is_empty() && pairs[i].var_ns != "cljs.core" && pairs[i].var_ns != cur_ns {
+                    let _ = ext_ns.insert(pairs[i].var_ns.clone())
+                }
+                prescan_expr_release(cur_ns, pool, exprs, pairs[i].val, mut ext_ns, mut kw_counts)
+            }
+            prescan_expr_release(cur_ns, pool, exprs, body, mut ext_ns, mut kw_counts)
+        }
+        _ => ()
+    }
+}
+
+priv fn emit_top_stmt_filtered(mut e: EmitCtx, ir: cljs_ts.ir.NsIr, stmt_id: u32) {
+    if stmt_id == cljs_ts.ir.NO_EXPR || stmt_id.to_u64() >= e.exprs.nodes.len() { return }
+    if e.exprs.nodes[stmt_id.to_u64()].kind is .Do { exprs } {
+        let xs = exprs.clone()
+        for i in 0..xs.len() {
+            emit_top_stmt_filtered(mut e, ir, xs[i])
+        }
+        return
+    }
+    if e.release && !e.plan.is_stmt_live(ir, stmt_id) {
+        return
+    }
+    emit_stmt(mut e, stmt_id)
+}
+
 pub fn emit_module_js(
     ir: cljs_ts.ir.NsIr,
     available_ns: Set<str>,
@@ -1486,6 +1955,101 @@ pub fn emit_module_js_with_local_map(
     js_filename: str,
     emit_source_map: bool,
 ) -> JsEmitOutput {
+    emit_module_js_internal(
+        ir,
+        available_ns,
+        local_js_specs,
+        js_filename,
+        emit_source_map,
+        false,
+        cljs_ts.release_opt.ReleasePlan.inactive(),
+    )
+}
+
+/// Emits a release-optimized CommonJS JavaScript module for `ir` using `plan`.
+pub fn emit_module_js_release(
+    ir: cljs_ts.ir.NsIr,
+    available_ns: Set<str>,
+    local_js_specs: Map<str, str>,
+    js_filename: str,
+    emit_source_map: bool,
+    plan: cljs_ts.release_opt.ReleasePlan,
+) -> JsEmitOutput {
+    emit_module_js_internal(
+        ir,
+        available_ns,
+        local_js_specs,
+        js_filename,
+        emit_source_map,
+        plan.active,
+        plan,
+    )
+}
+
+priv fn emit_module_js_internal(
+    ir: cljs_ts.ir.NsIr,
+    available_ns: Set<str>,
+    local_js_specs: Map<str, str>,
+    js_filename: str,
+    emit_source_map: bool,
+    release: bool,
+    plan: cljs_ts.release_opt.ReleasePlan,
+) -> JsEmitOutput {
+    let ns_aliases: Map<str, str> = Map.new()
+    let ns_alias_order: Vec<(str, str)> = []
+    let private_locals: Map<str, str> = Map.new()
+    let private_local_order: Vec<str> = []
+    let kw_hoisted: Map<str, str> = Map.new()
+    let kw_hoisted_order: Vec<(str, str)> = []
+
+    if release && !ir.is_closure_js {
+        let ext_ns: Set<str> = Set.new()
+        let kw_counts: Map<str, u64> = Map.new()
+        let priv_seen: Set<str> = Set.new()
+
+        for i in 0..ir.top_exprs.len() {
+            let sid = ir.top_exprs[i]
+            if !plan.is_stmt_live(ir, sid) { continue }
+            prescan_expr_release(ir.ns, ir.pool, ir.exprs, sid, mut ext_ns, mut kw_counts)
+        }
+        // Collect private local defs in this namespace
+        for i in 0..ir.defs.len() {
+            let d = ir.defs[i]
+            if plan.private_local_vars.contains("${ir.ns}/${d.name}") && !priv_seen.contains(d.name) {
+                let _ = priv_seen.insert(d.name.clone())
+                private_local_order.push(d.name.clone())
+            }
+        }
+        private_local_order.sort()
+        for i in 0..private_local_order.len() {
+            private_locals.insert(private_local_order[i].clone(), "_l$i")
+        }
+
+        let ext_v = ext_ns.items_view()
+        let ext_list: Vec<str> = Vec.with_capacity<str>(ext_v.len())
+        for i in 0..ext_v.len() { ext_list.push(ext_v[i].clone()) }
+        ext_list.sort()
+        for i in 0..ext_list.len() {
+            let alias = "$$n$i"
+            ns_aliases.insert(ext_list[i].clone(), alias.clone())
+            ns_alias_order.push((alias, ext_list[i].clone()))
+        }
+
+        let kw_keys = kw_counts.keys_view()
+        let hot_kws: Vec<str> = []
+        for i in 0..kw_keys.len() {
+            if !plan.shared_kws.contains(kw_keys[i]) && (kw_counts.lookup(kw_keys[i]) ?? 0u64) >= 2u64 {
+                hot_kws.push(kw_keys[i].clone())
+            }
+        }
+        hot_kws.sort()
+        for i in 0..hot_kws.len() {
+            let kvar = "$$k$i"
+            kw_hoisted.insert(hot_kws[i].clone(), kvar.clone())
+            kw_hoisted_order.push((kvar, hot_kws[i].clone()))
+        }
+    }
+
     let e = EmitCtx {
         ns: ir.ns.clone()
         pool: ir.pool.clone()
@@ -1496,6 +2060,11 @@ pub fn emit_module_js_with_local_map(
         indent: 0
         deftype_self: ""
         deftype_fields: Set.new()
+        release
+        plan: plan.clone()
+        ns_aliases: move ns_aliases
+        private_locals: move private_locals
+        kw_hoisted: move kw_hoisted
     }
 
     if ir.is_closure_js {
@@ -1553,26 +2122,78 @@ pub fn emit_module_js_with_local_map(
         }
     }
 
-    e.out.push_str("// Compiled from ")
-    e.out.push_str(ir.rel_path)
-    e.out.push_str(" by cljs_ts (Blood)\n\"use strict\";\n")
+    if !release {
+        e.out.push_str("// Compiled from ")
+        e.out.push_str(ir.rel_path)
+        e.out.push_str(" by cljs_ts (Blood)\n")
+    }
+    e.out.push_str("\"use strict\";\n")
     e.out.push_str("const $$RT = require(\"./cljs_rt.js\");\n")
     e.out.push_str("const $$C = $$RT.core;\n")
     e.out.push_str("const goog = $$RT.goog;\n")
     e.out.push_str("const $$self = $$RT.ensureNs(")
     push_js_str(mut e.out, ir.ns)
     e.out.push_str(");\n")
+    if release {
+        e.out.push_str("const $$K=$$RT.k,$$V=$$RT.vecLit,$$M=$$RT.mapLit,$$S=$$RT.setLit,$$L=$$RT.listLit,$$I=$$RT.invoke,$$T=$$RT.truth;\n")
+        if e.plan.shared_kw_order.len() > 0 || e.plan.shared_lit_order.len() > 0 {
+            e.out.push_str("const $$P=require(\"./cljs_k.js\");\n")
+        }
+    }
 
     // Emit CommonJS requires for runtime dependencies (sorted deterministically)
     let reqs = ir.decl.req_ns.clone()
+    if release {
+        for i in 0..ns_alias_order.len() {
+            reqs.push(ns_alias_order[i].1.clone())
+        }
+    }
     reqs.sort()
+    let prev_req = ""
     for i in 0..reqs.len() {
         let r = reqs[i]
-        if available_ns.contains(r) && r != ir.ns {
+        if r == prev_req { continue }
+        prev_req = r.clone()
+        if available_ns.contains(r) && r != ir.ns && (!release || e.plan.live_ns.contains(r)) {
             let mfile = cljs_ts.munge.munge_ns(r)
             e.out.push_str("require(\"./")
             e.out.push_str(mfile)
             e.out.push_str(".js\");\n")
+        }
+    }
+
+    // Emit hoisted external namespace bindings, keywords, and private locals in release mode
+    if release {
+        if ns_alias_order.len() > 0 {
+            e.out.push_str("const ")
+            for i in 0..ns_alias_order.len() {
+                if i > 0 { e.out.push_byte(',') }
+                e.out.push_str(ns_alias_order[i].0)
+                e.out.push_str("=$$RT.ensureNs(")
+                push_js_str(mut e.out, ns_alias_order[i].1)
+                e.out.push_byte(')')
+            }
+            e.out.push_str(";\n")
+        }
+        if kw_hoisted_order.len() > 0 {
+            e.out.push_str("const ")
+            for i in 0..kw_hoisted_order.len() {
+                if i > 0 { e.out.push_byte(',') }
+                e.out.push_str(kw_hoisted_order[i].0)
+                e.out.push_str("=$$K(")
+                push_js_str(mut e.out, kw_hoisted_order[i].1)
+                e.out.push_byte(')')
+            }
+            e.out.push_str(";\n")
+        }
+        if private_local_order.len() > 0 {
+            e.out.push_str("let ")
+            for i in 0..private_local_order.len() {
+                if i > 0 { e.out.push_byte(',') }
+                e.out.push_str("_l")
+                e.out.push_u64(i)
+            }
+            e.out.push_str(";\n")
         }
     }
 
@@ -1608,7 +2229,7 @@ pub fn emit_module_js_with_local_map(
 
     // Emit all top-level statements
     for i in 0..ir.top_exprs.len() {
-        emit_stmt(mut e, ir.top_exprs[i])
+        emit_top_stmt_filtered(mut e, ir, ir.top_exprs[i])
     }
 
     let map_out: Option<str> = if emit_source_map {

@@ -20,6 +20,20 @@ priv struct CljFnDef {
     enclosing_lets: Vec<(u32, u32)>
 }
 
+priv struct MacroMulti {
+    ns: str
+    pool_idx: u32
+    dispatch_form: u32
+    default_form: u32
+}
+
+priv struct MacroMultiMethod {
+    ns: str
+    pool_idx: u32
+    dval_form: u32
+    fn_key: str
+}
+
 priv struct MacroNs {
     ns: str
     decl: cljs_ts.ns_graph.NsDecl
@@ -211,6 +225,8 @@ pub struct MacroEnv {
     compiled_fn_by_sym: Map<u64, (u32, bool)>
     test_assert_exprs: Map<str, (str, str)>
     checked_assert_expr_ns: Set<str>
+    multimethods: Map<str, MacroMulti>
+    multimethod_impls: Map<str, Vec<MacroMultiMethod>>
     build_mode_dev: bool = false
     cljs_features: Vec<str> = ["cljs", "cljs-release"]
 }
@@ -274,6 +290,8 @@ pub fn MacroEnv.with_malli_namespaces(
         compiled_fn_by_sym: Map.new()
         test_assert_exprs: Map.new()
         checked_assert_expr_ns: Set.new()
+        multimethods: Map.new()
+        multimethod_impls: Map.new()
     }
 }
 
@@ -624,6 +642,77 @@ priv fn resolve_decl_head(decl: cljs_ts.ns_graph.NsDecl, pool: cljs_ts.edn.FormP
     }
 }
 
+priv fn is_assert_expr_symbol(pool: cljs_ts.edn.FormPool, form_id: u32) -> bool {
+    let inner = if f_is_list(pool, form_id) {
+        let qi = f_list_items(pool, form_id)
+        if qi.len() == 2 && pool.is_sym(qi[0], "quote") { qi[1] } else { form_id }
+    } else {
+        form_id
+    }
+    let fq = pool.sym_full_name(inner) ?? ""
+    fq == "cljs.test/assert-expr" || fq == "clojure.test/assert-expr" || fq == "cljs.test$$macros/assert-expr"
+}
+
+priv fn expr_resolves_assert_expr(pool: cljs_ts.edn.FormPool, expr_id: u32) -> bool {
+    if !f_is_list(pool, expr_id) { return false }
+    let items = f_list_items(pool, expr_id)
+    if items.len() < 2 { return false }
+    let head = pool.sym_full_name(items[0]) ?? ""
+    if head == "try" {
+        for i in 1..items.len() {
+            if f_is_list(pool, items[i]) {
+                let si = f_list_items(pool, items[i])
+                if si.len() >= 1 && (pool.is_sym(si[0], "catch") || pool.is_sym(si[0], "finally")) {
+                    continue
+                }
+            }
+            if expr_resolves_assert_expr(pool, items[i]) { return true }
+        }
+        return false
+    }
+    if head == "requiring-resolve" || head == "clojure.core/requiring-resolve" ||
+       head == "resolve" || head == "clojure.core/resolve" ||
+       head == "find-var" || head == "clojure.core/find-var" {
+        return is_assert_expr_symbol(pool, items[items.len() - 1])
+    }
+    false
+}
+
+priv fn is_assert_expr_defmethod_target(
+    decl: cljs_ts.ns_graph.NsDecl,
+    pool: cljs_ts.edn.FormPool,
+    target_id: u32,
+    enclosing_lets: Vec<(u32, u32)>,
+) -> bool {
+    let (mns, mname) = resolve_decl_head(decl, pool, target_id)
+    if (mns == "cljs.test" || mns == "clojure.test" || mns == "cljs.test$$macros") && mname == "assert-expr" {
+        return true
+    }
+    let sym_name = if f_is_list(pool, target_id) {
+        let items = f_list_items(pool, target_id)
+        let head = if items.len() == 2 { pool.sym_full_name(items[0]) ?? "" } else { "" }
+        if head == "var-get" || head == "clojure.core/var-get" || head == "deref" || head == "clojure.core/deref" {
+            pool.sym_full_name(items[1]) ?? ""
+        } else {
+            ""
+        }
+    } else if f_is_sym(pool, target_id) {
+        pool.sym_full_name(target_id) ?? ""
+    } else {
+        ""
+    }
+    if sym_name.is_empty() { return false }
+    let i = enclosing_lets.len()
+    while i > 0 {
+        i -= 1
+        let bname = pool.sym_full_name(enclosing_lets[i].0) ?? ""
+        if bname == sym_name {
+            return expr_resolves_assert_expr(pool, enclosing_lets[i].1)
+        }
+    }
+    false
+}
+
 priv fn index_top_form(
     env: MacroEnv,
     mut pool: cljs_ts.edn.FormPool,
@@ -635,6 +724,8 @@ priv fn index_top_form(
     mut defs: Map<str, u32>,
     mut declared: Set<str>,
     mut assert_exprs: Vec<(str, str)>,
+    mut multimethods_out: Vec<(str, u32, u32)>,
+    mut method_impls_out: Vec<(str, u32, str)>,
 ) {
     if !f_is_list(pool, form_id) { return }
     let items = f_list_items(pool, form_id)
@@ -643,11 +734,67 @@ priv fn index_top_form(
     let is_core = hns == "clojure.core" || hns == "cljs.core" || hns == ""
     if is_core && hname == "do" {
         for i in 1..items.len() {
-            index_top_form(env, mut pool, decl, items[i], enclosing_lets, mut macros, mut fns, mut defs, mut declared, mut assert_exprs)
+            index_top_form(
+                env, mut pool, decl, items[i], enclosing_lets,
+                mut macros, mut fns, mut defs, mut declared, mut assert_exprs,
+                mut multimethods_out, mut method_impls_out,
+            )
         }
         return
     }
-    if is_core && (hname == "let" || hname == "let*") && items.len() >= 3 && f_is_vec(pool, items[1]) {
+    if is_core && hname == "when" && items.len() >= 3 {
+        let skip = items[1].to_u64() < pool.nodes.len() && match pool.nodes[items[1].to_u64()].kind {
+            .Nil => true
+            .Bool { val } => !val
+            _ => false
+        }
+        if !skip {
+            for i in 2..items.len() {
+                index_top_form(
+                    env, mut pool, decl, items[i], enclosing_lets,
+                    mut macros, mut fns, mut defs, mut declared, mut assert_exprs,
+                    mut multimethods_out, mut method_impls_out,
+                )
+            }
+        }
+        return
+    }
+    if is_core && hname == "if" && items.len() >= 3 {
+        let cond_lit: Option<bool> = if items[1].to_u64() < pool.nodes.len() {
+            match pool.nodes[items[1].to_u64()].kind {
+                .Nil => .Some(false)
+                .Bool { val } => .Some(val)
+                _ => .None
+            }
+        } else {
+            .None
+        }
+        if cond_lit is .Some(b) {
+            if b {
+                index_top_form(
+                    env, mut pool, decl, items[2], enclosing_lets,
+                    mut macros, mut fns, mut defs, mut declared, mut assert_exprs,
+                    mut multimethods_out, mut method_impls_out,
+                )
+            } else if items.len() >= 4 {
+                index_top_form(
+                    env, mut pool, decl, items[3], enclosing_lets,
+                    mut macros, mut fns, mut defs, mut declared, mut assert_exprs,
+                    mut multimethods_out, mut method_impls_out,
+                )
+            }
+        } else {
+            for i in 2..items.len() {
+                index_top_form(
+                    env, mut pool, decl, items[i], enclosing_lets,
+                    mut macros, mut fns, mut defs, mut declared, mut assert_exprs,
+                    mut multimethods_out, mut method_impls_out,
+                )
+            }
+        }
+        return
+    }
+    if is_core && (hname == "let" || hname == "let*" || hname == "when-let" || hname == "if-let") && items.len() >= 3 && f_is_vec(pool, items[1]) {
         let bvec = f_vec_items(pool, items[1])
         let next_lets = enclosing_lets.clone()
         let bi: u64 = 0
@@ -656,13 +803,44 @@ priv fn index_top_form(
             bi += 2
         }
         for i in 2..items.len() {
-            index_top_form(env, mut pool, decl, items[i], next_lets, mut macros, mut fns, mut defs, mut declared, mut assert_exprs)
+            index_top_form(
+                env, mut pool, decl, items[i], next_lets,
+                mut macros, mut fns, mut defs, mut declared, mut assert_exprs,
+                mut multimethods_out, mut method_impls_out,
+            )
+        }
+        return
+    }
+    if is_core && hname == "defmulti" && items.len() >= 3 {
+        let mm_name = pool.sym_full_name(items[1]) ?? ""
+        if !mm_name.is_empty() {
+            let pos: u64 = 2
+            if pos < items.len() && f_is_str(pool, items[pos]) { pos += 1 }
+            if pos < items.len() && f_is_map(pool, items[pos]) { pos += 1 }
+            if pos < items.len() {
+                let disp_form = items[pos]
+                let def_form = cljs_ts.edn.NO_FORM
+                let k = pos + 1
+                while k + 1 < items.len() {
+                    if pool.is_kw(items[k], "", "default") {
+                        def_form = items[k + 1]
+                    }
+                    k += 2
+                }
+                multimethods_out.push((mm_name.clone(), disp_form, def_form))
+                // Register marker fn so all namespace resolution sites recognize the multimethod as callable.
+                fns.insert(mm_name.clone(), CljFnDef {
+                    name: mm_name
+                    is_macro: false
+                    arities: []
+                    enclosing_lets: []
+                })
+            }
         }
         return
     }
     if is_core && hname == "defmethod" && items.len() >= 5 {
-        let (mns, mname) = resolve_decl_head(decl, pool, items[1])
-        if (mns == "cljs.test" || mns == "clojure.test" || mns == "cljs.test$$macros") && mname == "assert-expr" {
+        if is_assert_expr_defmethod_target(decl, pool, items[1], enclosing_lets) {
             let dval_id = items[2]
             let dkey = if f_is_list(pool, dval_id) {
                 let qi = f_list_items(pool, dval_id)
@@ -692,6 +870,23 @@ priv fn index_top_form(
                     fns.insert(fn_key.clone(), move d)
                     assert_exprs.push((dkey, fn_key))
                 }
+            }
+            return
+        }
+        let (mns, mname) = resolve_decl_head(decl, pool, items[1])
+        let target_ns = if mns.is_empty() { decl.ns.clone() } else { mns }
+        if !mname.is_empty() {
+            let fq = "$target_ns/$mname"
+            let idx = method_impls_out.len()
+            let fn_key = "__mm__${mname}__$idx"
+            let sp = pool.span_of(form_id)
+            let syn_items: Vec<u32> = [pool.sym("", "defn", sp), pool.sym("", fn_key, sp)]
+            for k in 3..items.len() {
+                syn_items.push(items[k])
+            }
+            if parse_fn_or_macro_def(mut pool, syn_items, false, false, enclosing_lets) is .Some(d) {
+                fns.insert(fn_key.clone(), move d)
+                method_impls_out.push((fq, items[2], fn_key))
             }
         }
         return
@@ -1074,8 +1269,14 @@ priv fn parse_and_store_ns(
     let declared: Set<str> = Set.new()
     let empty_lets: Vec<(u32, u32)> = []
     let assert_exprs: Vec<(str, str)> = []
+    let multimethods_out: Vec<(str, u32, u32)> = []
+    let method_impls_out: Vec<(str, u32, str)> = []
     for i in 0..forms.len() {
-        index_top_form(env, mut pool, decl, forms[i], empty_lets, mut macros, mut fns, mut defs, mut declared, mut assert_exprs)
+        index_top_form(
+            env, mut pool, decl, forms[i], empty_lets,
+            mut macros, mut fns, mut defs, mut declared, mut assert_exprs,
+            mut multimethods_out, mut method_impls_out,
+        )
     }
     let pool_idx = env.pools.len().to_u32()
     env.pools.push(move pool)
@@ -1087,6 +1288,27 @@ priv fn parse_and_store_ns(
         fns: move fns
         defs: move defs
         declared: move declared
+    }
+    for mi in 0..multimethods_out.len() {
+        let mm_fq = "$ns/${multimethods_out[mi].0}"
+        env.multimethods.insert(mm_fq, MacroMulti {
+            ns: ns.clone()
+            pool_idx
+            dispatch_form: multimethods_out[mi].1
+            default_form: multimethods_out[mi].2
+        })
+    }
+    for ii in 0..method_impls_out.len() {
+        let fq = method_impls_out[ii].0.clone()
+        let entry = MacroMultiMethod {
+            ns: ns.clone()
+            pool_idx
+            dval_form: method_impls_out[ii].1
+            fn_key: method_impls_out[ii].2.clone()
+        }
+        let existing = env.multimethod_impls.lookup(fq) ?? []
+        existing.push(move entry)
+        env.multimethod_impls.insert(fq, move existing)
     }
     if cljs_mode {
         env.cljs_loaded.insert(ns.clone(), move mns)
@@ -1404,7 +1626,7 @@ priv fn is_clojure_core_sym(name: str) -> bool {
         "rseq" | "subseq" | "rsubseq" | "sorted-map-by" | "sorted-set-by" |
         "compare-and-set!" | "reset-vals!" | "swap-vals!" | "add-watch" | "remove-watch" |
         "set-validator!" | "get-validator" | "alter-meta!" | "reset-meta!" |
-        "resolve" | "ns-resolve" | "macroexpand" | "macroexpand-1" | "memfn" | "locking" | "trampoline" |
+        "resolve" | "ns-resolve" | "requiring-resolve" | "var-get" | "macroexpand" | "macroexpand-1" | "memfn" | "locking" | "trampoline" |
         "uuid" | "uri?" | "var?" | "delay?" | "force" | "realized?" |
         "tagged-literal" | "tagged-literal?" | "reader-conditional" | "reader-conditional?" => true
         _ => false
@@ -3064,6 +3286,27 @@ priv fn call_builtin_cat0(
     }
     if raw_name == "clojure.string/split" && args.len() >= 2 {
         let s = cljs_ts.clj_val.val_to_str(st.vp, args[0])
+        let limit: i64 = if args.len() >= 3 {
+            match st.vp.nodes[args[2].to_u64()].kind {
+                .Int { val } => val
+                .Float { val } => val.to_i64()
+                _ => 0i64
+            }
+        } else {
+            0i64
+        }
+        if st.vp.nodes[args[1].to_u64()].kind is .Regex { pattern } {
+            let pat_str = pattern.clone()
+            let .Some(parts) = cljs_ts.shadow_config.regex_split(pat_str, s, limit) else {
+                fail EvalAbort.HostError {
+                    offending: "#\"$pat_str\""
+                    message: "unsupported regex pattern in clojure.string/split (#\"$pat_str\") during macro evaluation; add a pure .cljc override under :macro-paths in cljs-ts.edn"
+                }
+            }
+            let out: Vec<u32> = Vec.with_capacity(parts.len())
+            for i in 0..parts.len() { out.push(st.vp.str_val(parts[i])) }
+            return st.vp.vec(move out)
+        }
         let pat = cljs_ts.clj_val.val_to_str(st.vp, args[1])
         let parts = s.split(pat)
         let out: Vec<u32> = Vec.with_capacity(parts.len())
@@ -3239,10 +3482,10 @@ priv fn call_builtin_cat1(
             }
             st.vp.nil()
         }
-        "find-ns" | "the-ns" => {
+        "find-ns" | "the-ns" | "var-get" => {
             if args.len() >= 1 { args[0] } else { st.vp.nil() }
         }
-        "resolve" | "ns-resolve" => {
+        "resolve" | "ns-resolve" | "requiring-resolve" => {
             if args.len() == 0 { return st.vp.nil() }
             let sym_arg = args[args.len() - 1]
             if sym_arg.to_u64() >= st.vp.nodes.len() { return st.vp.nil() }
@@ -4432,13 +4675,9 @@ priv fn call_builtin_cat4(
             let ks = cljs_ts.clj_val.to_seq_vec(mut st.vp, args[1])
             let cur = args[0]
             for i in 0..ks.len() {
-                if cur.to_u64() < st.vp.nodes.len() && (st.vp.nodes[cur.to_u64()].kind is .Map { .. }) {
-                    match cljs_ts.clj_val.map_lookup(st.vp, cur, ks[i]) {
-                        .Some(nv) => cur = nv
-                        .None => return fb
-                    }
-                } else {
-                    return fb
+                match lookup_assoc_val(st.vp, cur, ks[i]) {
+                    .Some(nv) => cur = nv
+                    .None => return fb
                 }
             }
             cur
@@ -4548,11 +4787,7 @@ priv fn call_builtin_cat4(
             let ks = cljs_ts.clj_val.to_seq_vec(mut st.vp, args[1])
             let cur_v = args[0]
             for i in 0..ks.len() {
-                if cur_v.to_u64() < st.vp.nodes.len() && (st.vp.nodes[cur_v.to_u64()].kind is .Map { .. }) {
-                    cur_v = cljs_ts.clj_val.map_lookup(st.vp, cur_v, ks[i]) ?? st.vp.nil()
-                } else {
-                    cur_v = st.vp.nil()
-                }
+                cur_v = lookup_assoc_val(st.vp, cur_v, ks[i]) ?? st.vp.nil()
             }
             let f_args: Vec<u32> = [cur_v]
             for i in 3..args.len() { f_args.push(args[i]) }
@@ -5142,7 +5377,7 @@ priv fn classify_builtin(raw_name: str) -> Option<(u8, FastBuiltin)> {
         // Cat 1: Host/eval & higher-order
         "identity" | "memoize" | "transient" | "persistent!" | "doall" => .Some((1u8, FastBuiltin.Identity))
         "slurp" | "spit" | "eval" | "unreduced" | "reduced" | "reduced?" |
-        "find-ns" | "the-ns" | "resolve" | "ns-resolve" | "macroexpand-1" | "macroexpand" |
+        "find-ns" | "the-ns" | "resolve" | "ns-resolve" | "requiring-resolve" | "var-get" | "macroexpand-1" | "macroexpand" |
         "require" | "pr" | "print" | "println" | "prn" | "re-matches" | "re-find" |
         "constantly" | "complement" | "partial" | "comp" | "juxt" | "fnil" |
         "some-fn" | "every-pred" | "apply" => .Some((1u8, FastBuiltin.Generic))
@@ -5258,6 +5493,24 @@ priv fn call_builtin(
     }
 }
 
+priv fn lookup_assoc_val(vp: cljs_ts.clj_val.ValPool, coll_id: u32, key_id: u32) -> Option<u32> {
+    if coll_id.to_u64() >= vp.nodes.len() { return .None }
+    match vp.nodes[coll_id.to_u64()].kind {
+        .Map { .. } => cljs_ts.clj_val.map_lookup(vp, coll_id, key_id)
+        .Vector { items } => {
+            if key_id.to_u64() < vp.nodes.len() {
+                if vp.nodes[key_id.to_u64()].kind is .Int { val: ki } {
+                    if ki >= 0 && ki.to_u64() < items.len() {
+                        return .Some(items[ki.to_u64()])
+                    }
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
 priv fn assoc_in_helper(
     mut vp: cljs_ts.clj_val.ValPool,
     m_id: u32,
@@ -5266,15 +5519,18 @@ priv fn assoc_in_helper(
     val_id: u32,
 ) -> u32 {
     if idx >= ks.len() { return val_id }
-    let base = if m_id.to_u64() < vp.nodes.len() && (vp.nodes[m_id.to_u64()].kind is .Map { .. }) {
-        m_id
+    let base = if m_id.to_u64() < vp.nodes.len() {
+        match vp.nodes[m_id.to_u64()].kind {
+            .Map { .. } | .Vector { .. } => m_id
+            _ => vp.map([])
+        }
     } else {
         vp.map([])
     }
     if idx + 1 == ks.len() {
         return cljs_ts.clj_val.map_assoc_one(mut vp, base, ks[idx], val_id)
     }
-    let sub = cljs_ts.clj_val.map_lookup(vp, base, ks[idx]) ?? vp.map([])
+    let sub = lookup_assoc_val(vp, base, ks[idx]) ?? vp.map([])
     let new_sub = assoc_in_helper(mut vp, sub, ks, idx + 1, val_id)
     cljs_ts.clj_val.map_assoc_one(mut vp, base, ks[idx], new_sub)
 }
@@ -5545,6 +5801,35 @@ priv fn eval_list_expr(
                 offending: head_sym
                 message: "unsupported host-JVM constructor '$head_sym' in macro ($cur_ns); add a pure .cljc override under :macro-paths in cljs-ts.edn"
             }
+        }
+        if head_sym == ".substring" && (items.len() == 3 || items.len() == 4) {
+            let s_val = eval_expr(mut env, cp, mut st, cur_ns, pool_idx, items[1], locals)?
+            let lo_val = eval_expr(mut env, cp, mut st, cur_ns, pool_idx, items[2], locals)?
+            let s = cljs_ts.clj_val.val_to_str(st.vp, s_val)
+            // Compute scalar char boundary offsets (UTF-8 safe)
+            let char_offsets: Vec<u64> = [0u64]
+            let bpos: u64 = 0
+            while bpos < s.len() {
+                let dec = std.text.decode_char(s, bpos)
+                bpos += dec.len
+                char_offsets.push(bpos)
+            }
+            let clen = char_offsets.len() - 1
+            let lo = val_int(st.vp, lo_val)
+            let hi = if items.len() == 4 {
+                let hi_val = eval_expr(mut env, cp, mut st, cur_ns, pool_idx, items[3], locals)?
+                val_int(st.vp, hi_val)
+            } else {
+                clen.to_i64()
+            }
+            if lo < 0 || hi < lo || hi.to_u64() > clen {
+                fail EvalAbort.Thrown {
+                    val: cljs_ts.clj_val.VAL_NIL
+                    msg: "String index out of range in .substring($lo, $hi) for length $clen"
+                }
+            }
+            let sv: view str = s[char_offsets[lo.to_u64()]..char_offsets[hi.to_u64()]]
+            return st.vp.str_val(sv.to_owned())
         }
         if head_sym == "." || (head_sym.starts_with(".") && head_sym.len() > 1) {
             fail EvalAbort.HostError {
@@ -7936,6 +8221,54 @@ priv fn invoke_ns_fn_by_name_from_arg_buf(
         st.arg_buf.truncate(arg_start)
         return cljs_ts.clj_val.VAL_NIL
     }
+    let _ = ensure_ns_loaded_mode(mut env, cp, tns, st.cljs_mode)
+    let mm_fq = "$tns/$tnm"
+    if env.multimethods.lookup(mm_fq) is .Some(mm) {
+        let saved_args: Vec<u32> = Vec.with_capacity(argc)
+        for ai in 0..argc {
+            saved_args.push(st.arg_buf[arg_start + ai])
+        }
+        st.arg_buf.truncate(arg_start)
+        let disp_fn = eval_expr(mut env, cp, mut st, mm.ns, mm.pool_idx, mm.dispatch_form, Map.new())?
+        let d_start = st.arg_buf.len()
+        for ai in 0..saved_args.len() {
+            st.arg_buf.push(saved_args[ai])
+        }
+        let dval = apply_val_from_arg_buf(mut env, cp, mut st, disp_fn, d_start, saved_args.len())?
+        let def_val = if mm.default_form != cljs_ts.edn.NO_FORM {
+            eval_expr(mut env, cp, mut st, mm.ns, mm.pool_idx, mm.default_form, Map.new())?
+        } else {
+            st.vp.kw("", "default")
+        }
+        let impls = env.multimethod_impls.lookup(mm_fq) ?? []
+        let matched_opt: Option<MacroMultiMethod> = .None
+        let default_opt: Option<MacroMultiMethod> = .None
+        // Iterate newest-first so later defmethod registrations override earlier ones for the same dispatch value
+        let ii = impls.len()
+        while ii > 0 {
+            ii -= 1
+            let cand = eval_expr(mut env, cp, mut st, impls[ii].ns, impls[ii].pool_idx, impls[ii].dval_form, Map.new())?
+            if cljs_ts.clj_val.val_eq(st.vp, dval, cand) {
+                matched_opt = .Some(impls[ii].clone())
+                break
+            }
+            if default_opt.is_none() && cljs_ts.clj_val.val_eq(st.vp, def_val, cand) {
+                default_opt = .Some(impls[ii].clone())
+            }
+        }
+        let chosen_opt = if matched_opt.is_some() { matched_opt } else { default_opt }
+        let .Some(chosen) = chosen_opt else {
+            fail EvalAbort.Thrown {
+                val: cljs_ts.clj_val.VAL_NIL
+                msg: "No method in multimethod '$mm_fq' for dispatch value: ${cljs_ts.clj_val.val_pr_str(st.vp, dval)}"
+            }
+        }
+        let c_start = st.arg_buf.len()
+        for ai in 0..saved_args.len() {
+            st.arg_buf.push(saved_args[ai])
+        }
+        return invoke_ns_fn_by_name_from_arg_buf(mut env, cp, mut st, chosen.ns, chosen.fn_key, c_start, saved_args.len())?
+    }
     let .Some((fn_ir_id, enc_lets)) = ensure_compiled_top_fn(mut env, cp, tns, tnm, false, st.cljs_mode) else {
         st.arg_buf.truncate(arg_start)
         fail EvalAbort.HostError {
@@ -8510,6 +8843,9 @@ pub fn MacroEnv.preload_assert_expr_namespaces(
 ) needs { std.sys.Fs } {
     for i in 0..decl.require_macros.len() {
         maybe_load_assert_expr_ns(mut env, cp, decl.require_macros[i])
+    }
+    for i in 0..decl.req_ns.len() {
+        maybe_load_assert_expr_ns(mut env, cp, decl.req_ns[i])
     }
 }
 
@@ -10810,5 +11146,100 @@ test "cljs.test/assert-expr preserves qualified predicate namespace identity, an
         assert ms.contains(":absMin -9223372036854775808")
         assert ms.contains(":quotMin -9223372036854775808")
         assert ms.contains(":remMin 0")
+    }
+}
+
+test "clj_eval supports defmulti/defmethod, .substring, regex str/split, vector get-in/update-in/assoc-in, and when-let requiring-resolve assert-expr" {
+    provide { std.sys.MemFs } {
+        let root = "/mem/clj_eval_part_a"
+        std.sys.Fs.make_dir_all("$root/src/acme")?
+        std.sys.Fs.write_atomic(
+            "$root/src/acme/macros.cljc",
+            r##"(ns acme.macros
+              (:require [clojure.string :as str]))
+            (defmulti parse-tok (fn [s] (.substring s 0 1)) :default :other)
+            (defmethod parse-tok "$" [s]
+              (let [parts (str/split (.substring s 1) #"\.")]
+                (mapv keyword parts)))
+            (defmethod parse-tok :other [s] [:raw s])
+            (defmacro build-spec [tok]
+              (let [base {:stages [{:fields []}]}
+                    updated (update-in base [:stages 0 :fields] conj (parse-tok tok))
+                    read-back (get-in updated [:stages 0 :fields 0])]
+                `(quote ~{:updated updated :first read-back})))"##,
+        )?
+        std.sys.Fs.write_atomic(
+            "$root/src/acme/custom_assert.clj",
+            """
+            (ns acme.custom-assert)
+            (when-let [ae (try (requiring-resolve 'cljs.test/assert-expr) (catch Throwable _))]
+              (defmethod (var-get ae) 'approx= [_env msg [_ a b]]
+                `(cljs.test/do-report {:type :pass :msg ~msg :a ~a :b ~b})))
+            """,
+        )?
+        std.sys.Fs.write_atomic(
+            "$root/src/acme/custom_assert_rt.cljs",
+            """
+            (ns acme.custom-assert-rt
+              (:require-macros [acme.custom-assert]))
+            """,
+        )?
+        let cp = cljs_ts.classpath.Classpath.from_entries(root, ["src"])
+        let cfg = cljs_ts.project_config.ProjectConfig.default()
+        let env = cljs_ts.clj_eval.MacroEnv.with_malli_namespaces(root, [], cfg.malli_defn_ns, cfg.malli_registry_ns)
+
+        let p1 = cljs_ts.edn.FormPool.new()
+        let f1 = cljs_ts.reader.read_all("(build-spec \"$$orders.id\")", 1, ["cljs"], mut p1)?
+        let g: u64 = 0
+        let out1 = env.expand_macro_call(cp, "acme.macros", "build-spec", "acme.user", mut p1, f1[0], mut g)?
+        let s1 = p1.pr_str(out1)
+        assert s1.contains(":stages [{:fields [[:orders :id]]}]")
+        assert s1.contains(":first [:orders :id]")
+
+        // Preload assert-expr via :require-macros on custom-assert-rt, then expand (is (approx= 1 2))
+        let rt_src = std.sys.Fs.read_text("$root/src/acme/custom_assert_rt.cljs")?
+        let rt_pool = cljs_ts.edn.FormPool.new()
+        let rt_forms = cljs_ts.reader.read_all(rt_src, 2, ["cljs"], mut rt_pool)?
+        let rt_decl = cljs_ts.ns_graph.parse_ns_decl(rt_pool, rt_forms, "acme.custom-assert-rt")
+        let _ = cljs_ts.analyzer.analyze_unit_with_env(
+            cljs_ts.ns_graph.ParsedUnit {
+                ns: "acme.custom-assert-rt"
+                rel_path: "acme/custom_assert_rt.cljs"
+                source_hash: 0
+                decl: rt_decl
+                pool: rt_pool
+                forms: rt_forms
+            },
+            cfg,
+            cp,
+            mut env,
+        )
+        let t_src = """
+        (ns acme.my-test
+          (:require [cljs.test :refer [deftest is]]
+                    [acme.custom-assert-rt]))
+        (deftest check-approx
+          (is (approx= 1 2) "ok"))
+        """
+        let tp = cljs_ts.edn.FormPool.new()
+        let tf = cljs_ts.reader.read_all(t_src, 3, ["cljs"], mut tp)?
+        let tdecl = cljs_ts.ns_graph.parse_ns_decl(tp, tf, "acme.my-test")
+        let tir = cljs_ts.analyzer.analyze_unit_with_env(
+            cljs_ts.ns_graph.ParsedUnit {
+                ns: "acme.my-test"
+                rel_path: "acme/my_test.cljs"
+                source_hash: 0
+                decl: tdecl
+                pool: tp
+                forms: tf
+            },
+            cfg,
+            cp,
+            mut env,
+        )
+        assert tir.diagnostics.len() == 0
+        let tjs = cljs_ts.js_codegen.emit_module_js(tir, Set.new(), "acme.my_test.js", false).js
+        assert tjs.contains("do_report")
+        assert !tjs.contains("approx_EQ_")
     }
 }
