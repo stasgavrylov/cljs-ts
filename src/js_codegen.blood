@@ -1279,6 +1279,196 @@ priv fn push_mapped_req_str(
 }
 
 /// Emits a CommonJS JavaScript module for `ir`, optionally with a Source Map v3 (`.js.map`).
+priv fn is_js_ident_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$'
+}
+
+priv fn kw_allows_regex(kw: str) -> bool {
+    kw == "return" || kw == "case" || kw == "throw" || kw == "in" || kw == "of" ||
+    kw == "typeof" || kw == "void" || kw == "delete" || kw == "new" ||
+    kw == "else" || kw == "do" || kw == "yield" || kw == "await"
+}
+
+/// Rewrites Google Closure JSDoc block openings (`/**` other than `/**/`) to `/* ` outside
+/// strings, template literals, regex literals, and line comments. This prevents TypeScript
+/// (`allowJs: true`) from rejecting Closure-only JSDoc syntax such as nameless `@typedef {Type}`
+/// while preserving exact byte length and line/column offsets for Source Map v3.
+priv fn neutralize_closure_jsdoc(src: str) -> str {
+    if !src.contains("/**") {
+        return src.clone()
+    }
+    let b: [u8] = src
+    let n = b.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    let allows_regex = true
+    let tpl_brace_depths: Vec<u64> = []
+    while i < n {
+        let c = b[i]
+        // Whitespace does not change `allows_regex`
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+            out.push_byte(c)
+            i += 1
+            continue
+        }
+        // Line comment: copy verbatim to newline
+        if c == '/' && i + 1 < n && b[i + 1] == '/' {
+            while i < n && b[i] != '\n' {
+                out.push_byte(b[i])
+                i += 1
+            }
+            continue
+        }
+        // Block comment: rewrite `/**` (except `/**/`) to `/* `, copy body verbatim
+        if c == '/' && i + 1 < n && b[i + 1] == '*' {
+            out.push_byte('/')
+            out.push_byte('*')
+            i += 2
+            if i < n && b[i] == '*' && !(i + 1 < n && b[i + 1] == '/') {
+                out.push_byte(' ')
+                i += 1
+            }
+            while i < n {
+                let bc = b[i]
+                out.push_byte(bc)
+                i += 1
+                if bc == '*' && i < n && b[i] == '/' {
+                    out.push_byte('/')
+                    i += 1
+                    break
+                }
+            }
+            continue
+        }
+        // Single- or double-quoted string literal
+        if c == '"' || c == '\'' {
+            let q = c
+            out.push_byte(c)
+            i += 1
+            while i < n {
+                let sc = b[i]
+                out.push_byte(sc)
+                i += 1
+                if sc == '\\' && i < n {
+                    out.push_byte(b[i])
+                    i += 1
+                } else if sc == q {
+                    break
+                }
+            }
+            allows_regex = false
+            continue
+        }
+        // Template literal (tracking `${ ... }` nesting)
+        if c == '`' {
+            out.push_byte(c)
+            i += 1
+            let resume_tpl = true
+            while resume_tpl && i < n {
+                let tc = b[i]
+                out.push_byte(tc)
+                i += 1
+                if tc == '\\' && i < n {
+                    out.push_byte(b[i])
+                    i += 1
+                } else if tc == '$' && i < n && b[i] == '{' {
+                    out.push_byte('{')
+                    i += 1
+                    tpl_brace_depths.push(1)
+                    allows_regex = true
+                    resume_tpl = false
+                } else if tc == '`' {
+                    allows_regex = false
+                    resume_tpl = false
+                }
+            }
+            continue
+        }
+        // Track braces inside template `${ ... }` expressions
+        if c == '{' && tpl_brace_depths.len() > 0 {
+            let top = tpl_brace_depths.len() - 1
+            tpl_brace_depths[top] += 1
+            out.push_byte(c)
+            i += 1
+            allows_regex = true
+            continue
+        }
+        if c == '}' && tpl_brace_depths.len() > 0 {
+            let top = tpl_brace_depths.len() - 1
+            tpl_brace_depths[top] -= 1
+            out.push_byte(c)
+            i += 1
+            if tpl_brace_depths[top] == 0 {
+                let _ = try { tpl_brace_depths.pop()? } catch { NotFound { .. } => 0 }
+                // Resume template literal body after closing `}`
+                let resume_tpl = true
+                while resume_tpl && i < n {
+                    let tc = b[i]
+                    out.push_byte(tc)
+                    i += 1
+                    if tc == '\\' && i < n {
+                        out.push_byte(b[i])
+                        i += 1
+                    } else if tc == '$' && i < n && b[i] == '{' {
+                        out.push_byte('{')
+                        i += 1
+                        tpl_brace_depths.push(1)
+                        allows_regex = true
+                        resume_tpl = false
+                    } else if tc == '`' {
+                        allows_regex = false
+                        resume_tpl = false
+                    }
+                }
+            } else {
+                allows_regex = false
+            }
+            continue
+        }
+        // Regex literal when `/` appears in expression-start position
+        if c == '/' && allows_regex {
+            out.push_byte(c)
+            i += 1
+            let in_class = false
+            while i < n {
+                let rc = b[i]
+                out.push_byte(rc)
+                i += 1
+                if rc == '\\' && i < n {
+                    out.push_byte(b[i])
+                    i += 1
+                } else if rc == '[' {
+                    in_class = true
+                } else if rc == ']' {
+                    in_class = false
+                } else if rc == '/' && !in_class {
+                    break
+                } else if rc == '\n' {
+                    break
+                }
+            }
+            allows_regex = false
+            continue
+        }
+        // Identifier or keyword
+        if is_js_ident_byte(c) {
+            let start = i
+            while i < n && is_js_ident_byte(b[i]) {
+                out.push_byte(b[i])
+                i += 1
+            }
+            let wv: view str = src[start..i]
+            allows_regex = kw_allows_regex(wv.to_owned())
+            continue
+        }
+        // Punctuation / operator
+        out.push_byte(c)
+        i += 1
+        allows_regex = c != ')' && c != ']' && c != '}'
+    }
+    out.to_str() ?? src.clone()
+}
+
 pub fn emit_module_js(
     ir: cljs_ts.ir.NsIr,
     available_ns: Set<str>,
@@ -1326,20 +1516,21 @@ pub fn emit_module_js_with_local_map(
             }
         }
         e.mark(cljs_ts.span.Span { file_id: 1, start: 0, end: 0, line: 1, col: 1 }, "")
+        let emitted_closure_src = neutralize_closure_jsdoc(ir.source_text)
         if ir.closure_is_module {
             e.out.push_str("module.exports = (function() {\nlet exports = $$RT.beginClosureModule(")
             push_js_str(mut e.out, ir.ns)
             e.out.push_str(");\n")
-            e.out.push_str(ir.source_text)
-            if !ir.source_text.ends_with("\n") {
+            e.out.push_str(emitted_closure_src)
+            if !emitted_closure_src.ends_with("\n") {
                 e.out.push_byte('\n')
             }
             e.out.push_str("return $$RT.endClosureModule(")
             push_js_str(mut e.out, ir.ns)
             e.out.push_str(", exports);\n})();\n")
         } else {
-            e.out.push_str(ir.source_text)
-            if !ir.source_text.ends_with("\n") {
+            e.out.push_str(emitted_closure_src)
+            if !emitted_closure_src.ends_with("\n") {
                 e.out.push_byte('\n')
             }
             e.out.push_str("module.exports = $$RT.ensureNs(")
@@ -2042,4 +2233,46 @@ test "runtime syntax-quote unquotes expand built-in and classpath macros via ana
             let _ = std.sys.Process.run(cmd)?
         }?
     }
+}
+
+test "emit_module_js neutralizes Closure JSDoc comments while preserving literals, regexes, and line offsets" {
+    let closure_src = r##"goog.provide("demo.closure");
+/**
+ * @typedef {Map|demo.closure.MapLike}
+ */
+demo.closure.MapLike;
+var s1 = "/** in double quotes */";
+var s2 = '/** in single quotes */';
+var re = /\/\*\* in regex/;
+// /** in line comment
+/**/
+demo.closure.val = 42;
+"##
+    assert neutralize_closure_jsdoc(closure_src).len() == closure_src.len()
+    let ir = cljs_ts.ir.NsIr {
+        ns: "demo.closure"
+        rel_path: "demo/closure.js"
+        source_path: "demo/closure.js"
+        source_text: move closure_src
+        source_hash: 0
+        is_closure_js: true
+        closure_is_module: false
+        decl: cljs_ts.ns_graph.NsDecl.empty("demo.closure")
+        pool: cljs_ts.edn.FormPool.new()
+        exprs: cljs_ts.ir.ExprPool.new()
+        top_exprs: []
+        defs: []
+        schema_defs: []
+        defined_vars: Set.new()
+        diagnostics: []
+    }
+    let out = emit_module_js(ir, Set.new(), "demo.closure.js", false).js
+    assert out.contains("/* \n * @typedef {Map|demo.closure.MapLike}")
+    assert !out.contains("/**\n * @typedef")
+    assert out.contains(r##""/** in double quotes */""##)
+    assert out.contains(r##"'/** in single quotes */'"##)
+    assert out.contains(r##"/\/\*\* in regex/"##)
+    assert out.contains("// /** in line comment")
+    assert out.contains("/**/")
+    assert out.contains("demo.closure.val = 42;")
 }
