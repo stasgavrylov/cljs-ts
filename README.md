@@ -41,7 +41,7 @@ cljs_ts --version
 cljs_ts --skill
 ```
 
-`cljs_ts --skill` prints the built-in project integration manual (`cljs_ts --skill schemas` prints the Malli schema authoring manual; requires `v0.1.1+` or a build from `main`), so coding agents in another repository can set up `cljs_ts` without cloning this repo.
+`cljs_ts --skill` prints the built-in project integration manual (`cljs_ts --skill schemas` prints the Malli schema authoring manual), so coding agents in another repository can set up `cljs_ts` without cloning this repo.
 
 `mise`'s `github:` backend extracts release archives without running bundled install scripts. If you want `mise install` to print a short CLI overview automatically after installing `cljs_ts`, add `postinstall` to the tool entry in `mise.toml`:
 
@@ -213,18 +213,19 @@ Pass `--shared-dts <file>` to `check_exports.mjs` if you used a custom `--shared
 
 ## Benchmarks
 
-Measured on an Apple M3 Max compiling a 249-namespace ClojureScript application (18 entry modules, 349 exports, 19 `.d.ts` files, 448-JAR / 393 MB classpath) with `blood build --release --opt 3`.
+Measured on an Apple M3 Max compiling a 249-namespace ClojureScript application (18 entry modules, 349 exports, 19 `.d.ts` files, 448-JAR / 393 MB classpath) with `blood build --release --opt 3`. Release timings include whole-program dead-code elimination, constant folding, internal var mangling, cross-module keyword/literal interning, and runtime pruning.
 
 ### Cold and warm compile benchmarks (wall-clock time)
 
 | Scenario | `shadow-cljs compile app` | Blood `cljs_ts` (`--release --opt 3`) | Speedup |
 |---|---:|---:|---:|
-| **True cold** *(no daemon, no `.shadow-cljs` cache, empty output dir)* | **20,529 ms** *(20.53 s; build 11.77 s + JVM ~8.76 s)* | **232 ms** *(median of 10: 230-248 ms)* | **88.5x** *(50.7x ex-JVM)* |
-| **Cold JVM + warm cache** *(no daemon, `.shadow-cljs` cached, empty output dir)* | **14,167 ms** *(14.17 s; build 8.30 s + JVM ~5.87 s)* | **232 ms** *(fresh process, no disk cache)* | **61.1x** |
-| **Warm daemon, empty output dir** *(after 6.33 s daemon startup)* | **3,320 ms** *(3.32 s; build 3.26 s)* | **232 ms** *(no daemon)* | **14.3x** |
-| **Warm, no-change (populated dir)** | **3,219 ms** *(median of 3: 3.11-3.37 s; build 3.06 s)* | **192 ms** *(0 files rewritten; median of 10: 189-207 ms)* | **16.8x** |
+| **True cold** *(no daemon, no `.shadow-cljs` cache, empty output dir)* | **20,529 ms** *(20.53 s; build 11.77 s + JVM ~8.76 s)* | **354 ms** *(median of 10: 346-409 ms; `--mode dev`: 296 ms)* | **58.0x** *(33.2x ex-JVM)* |
+| **Cold JVM + warm cache** *(no daemon, `.shadow-cljs` cached, empty output dir)* | **14,167 ms** *(14.17 s; build 8.30 s + JVM ~5.87 s)* | **354 ms** *(fresh process, no disk cache)* | **40.0x** |
+| **Warm daemon, empty output dir** *(after 6.33 s daemon startup)* | **3,320 ms** *(3.32 s; build 3.26 s)* | **354 ms** *(no daemon)* | **9.4x** |
+| **Warm, no-change (populated dir)** | **3,219 ms** *(median of 3: 3.11-3.37 s; build 3.06 s)* | **305 ms** *(0 files rewritten; median of 10: 301-319 ms)* | **10.6x** |
+| **Watch single-file edit** *(dev mode + source map)* | **~3,300 ms** | **3 ms** *(median of 5: 3-4 ms)* | **~1,100x** |
 
-Enabling `--source-map` (250 `.js.map` files with embedded `sourcesContent`) takes `293 ms` (`+61 ms`, median of 10: `280-341 ms`) on a clean build. Resolving the classpath directly from `deps.edn`, `~/.m2/repository`, and `~/.gitlibs/libs` without a `.cpcache` file takes `250 ms` (median of 10: `240-429 ms`) and produces byte-identical output.
+Enabling `--source-map` (242 `.js.map` files with embedded `sourcesContent`) takes `415 ms` (`+61 ms`, median of 10: `407-447 ms`) on a clean release build. Resolving the classpath directly from `deps.edn`, `~/.m2/repository`, and `~/.gitlibs/libs` without a `.cpcache` file takes `362 ms` (median of 10: `354-379 ms`) and produces byte-identical output.
 
 To measure timings on your own project, pass `--timings` (or wrap the command in `hyperfine`):
 

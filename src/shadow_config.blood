@@ -1669,11 +1669,23 @@ const __endDispatch = $RT.vecLit([$RT.kw("cljs.test", "default"), $RT.kw(null, "
 const __prevEndReport = $T.report.getMethod(__endDispatch);
 $T.report.addMethod(__endDispatch, function(m) {
   if (__prevEndReport) $RT.invoke(__prevEndReport, m);
+  const test = $C.get(m, $RT.kw(null, "test"), 0) || 0;
   const fail = $C.get(m, $RT.kw(null, "fail"), 0) || 0;
   const error = $C.get(m, $RT.kw(null, "error"), 0) || 0;
   __testsFinished = true;
-  process.exitCode = (fail > 0 || error > 0) ? 1 : 0;
-  process.nextTick(function() { process.exit(process.exitCode); });
+  if (test <= 0) {
+    console.error("ERROR: cljs.test ran 0 tests (no test vars executed).");
+    process.exitCode = 1;
+  } else {
+    process.exitCode = (fail > 0 || error > 0) ? 1 : 0;
+  }
+  process.nextTick(function() {
+    process.stdout.write("", function() {
+      process.stderr.write("", function() {
+        process.exit(process.exitCode);
+      });
+    });
+  });
   return null;
 });
 
@@ -1764,7 +1776,7 @@ function __testNsBlock(env, nsSym) {
     $RT.invoke($T.do_report, $RT.mapLit([$RT.kw(null, "type"), $RT.kw(null, "end-test-ns"), $RT.kw(null, "ns"), nsSym]));
     return null;
   };
-  return $RT.vecLit([f1, f2]);
+  return [f1, f2];
 }
 
 const __testNsSyms = [
@@ -1791,7 +1803,7 @@ const __summary = $C.volatile_BANG_($RT.mapLit([
   $RT.kw(null, "type"), $RT.kw(null, "summary")
 ]));
 const __mergePlus = $C.partial($C.merge_with, $C._PLUS_);
-let __steps = $RT.vecLit([]);
+const __stepsArr = [];
 for (const nsSym of __testNsSyms) {
   const accum = function() {
     const curEnv = $RT.invoke($T.get_and_clear_env_BANG_);
@@ -1799,7 +1811,8 @@ for (const nsSym of __testNsSyms) {
     $C.vswap_BANG_(__summary, __mergePlus, rc);
     return null;
   };
-  __steps = $C.concat(__steps, __testNsBlock(__env, nsSym), $RT.vecLit([accum]));
+  const nsSteps = __testNsBlock(__env, nsSym);
+  __stepsArr.push(nsSteps[0], nsSteps[1], accum);
 }
 const __finish = function() {
   $RT.invoke($T.set_env_BANG_, __env);
@@ -1809,7 +1822,8 @@ const __finish = function() {
   $RT.invoke($T.clear_env_BANG_);
   return null;
 };
-$RT.invoke($T.run_block, $C.concat(__steps, $RT.vecLit([__finish])));
+__stepsArr.push(__finish);
+$RT.invoke($T.run_block, $RT.vecLit(__stepsArr));
 "##)
 
     out.to_str() ?? ""
@@ -1994,8 +2008,13 @@ test "emit_node_test_runner_js emits CommonJS runner with fail-closed exitCode, 
     assert js.contains("clearTimeout(")
     assert js.contains("end-run-tests")
     assert js.contains("__testsFinished = true;")
+    assert js.contains("if (test <= 0)")
+    assert js.contains("cljs.test ran 0 tests")
     assert js.contains("process.exitCode = (fail > 0 || error > 0) ? 1 : 0;")
-    assert js.contains("process.nextTick(function() { process.exit(process.exitCode); });")
+    assert js.contains("process.stdout.write(\"\", function()")
+    assert js.contains("process.exit(process.exitCode);")
+    assert js.contains("const __stepsArr = [];")
+    assert !js.contains("__steps = $$C.concat")
     assert js.contains("sym(null, \"demo.my-lib-test\")")
     assert js.contains("sym(null, \"demo.async-test\")")
     assert js.contains("run_block")

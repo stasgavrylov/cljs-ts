@@ -3555,6 +3555,62 @@ function $googProvide(name) {
   return cur;
 }
 
+const $uaStr = () => (typeof navigator !== "undefined" && navigator && typeof navigator.userAgent === "string") ? navigator.userAgent : "";
+const $uaBrandMatch = (pattern) => {
+  if (typeof navigator !== "undefined" && navigator && navigator.userAgentData && Array.isArray(navigator.userAgentData.brands)) {
+    for (const b of navigator.userAgentData.brands) {
+      if (b && typeof b.brand === "string" && pattern.test(b.brand)) return b;
+    }
+  }
+  return null;
+};
+const $uaIsEdgeChromium = () => /Edg\/|EdgA\/|EdgiOS\//.test($uaStr()) || !!$uaBrandMatch(/Edge/i);
+const $uaIsEdge = () => /Edge\//.test($uaStr());
+const $uaIsFirefox = () => /Firefox\/|FxiOS\//.test($uaStr());
+const $uaIsOpera = () => /OPR\/|Opera/.test($uaStr()) || !!$uaBrandMatch(/Opera/i);
+const $uaIsChrome = () => {
+  const ua = $uaStr();
+  if ($uaIsEdge() || $uaIsEdgeChromium() || $uaIsOpera()) return false;
+  return /Chrome\/|CriOS\//.test(ua) || !!$uaBrandMatch(/Chrom(e|ium)/i);
+};
+const $uaIsSafari = () => {
+  const ua = $uaStr();
+  if ($uaIsChrome() || $uaIsEdge() || $uaIsEdgeChromium() || $uaIsFirefox() || $uaIsOpera()) return false;
+  return /Safari\//.test(ua);
+};
+const $uaGetVersion = () => {
+  const ua = $uaStr();
+  let m = null;
+  if ($uaIsFirefox()) m = ua.match(/(?:Firefox|FxiOS)\/([0-9]+(?:\.[0-9]+)*)/);
+  else if ($uaIsEdge()) m = ua.match(/Edge\/([0-9]+(?:\.[0-9]+)*)/);
+  else if ($uaIsEdgeChromium()) {
+    m = ua.match(/(?:Edg|EdgA|EdgiOS)\/([0-9]+(?:\.[0-9]+)*)/);
+    if (!m) { const b = $uaBrandMatch(/Edge/i); if (b && b.version) return String(b.version); }
+  } else if ($uaIsChrome()) {
+    m = ua.match(/(?:Chrome|CriOS)\/([0-9]+(?:\.[0-9]+)*)/);
+    if (!m) { const b = $uaBrandMatch(/Chrom(e|ium)/i); if (b && b.version) return String(b.version); }
+  } else if ($uaIsSafari()) m = ua.match(/Version\/([0-9]+(?:\.[0-9]+)*)/);
+  return m ? m[1] : "";
+};
+const $uaCompareVersions = (v1, v2) => {
+  const a = String(v1 == null ? "" : v1).split(".").map((s) => parseInt(s, 10) || 0);
+  const b = String(v2 == null ? "" : v2).split(".").map((s) => parseInt(s, 10) || 0);
+  const len = Math.max(a.length, b.length);
+  for (let i = 0; i < len; i++) {
+    const d = (a[i] || 0) - (b[i] || 0);
+    if (d !== 0) return d < 0 ? -1 : 1;
+  }
+  return 0;
+};
+const $uaIsVersionOrHigher = (minVer) => {
+  const cur = $uaGetVersion();
+  return cur !== "" && $uaCompareVersions(cur, minVer) >= 0;
+};
+const $uaIsVersionOrLower = (maxVer) => {
+  const cur = $uaGetVersion();
+  return cur !== "" && $uaCompareVersions(cur, maxVer) <= 0;
+};
+
 const goog = {
   DEBUG: false,
   object: {
@@ -4058,16 +4114,20 @@ const goog = {
     IE: false, EDGE: false, GECKO: false, WEBKIT: false, OPERA: false, SAFARI: false,
     PLATFORM: "", VERSION: "",
     product: { CHROME: false },
-    getUserAgentString: () => (typeof navigator !== "undefined" && navigator && navigator.userAgent) ? navigator.userAgent : "",
+    getUserAgentString: $uaStr,
   },
   labs: {
     userAgent: {
       browser: {
-        isFirefox: () => false,
-        isChrome: () => false,
-        isEdge: () => false,
-        isEdgeChromium: () => false,
-        isVersionOrHigher: () => false,
+        isFirefox: $uaIsFirefox,
+        isChrome: $uaIsChrome,
+        isEdge: $uaIsEdge,
+        isEdgeChromium: $uaIsEdgeChromium,
+        isSafari: $uaIsSafari,
+        isOpera: $uaIsOpera,
+        getVersion: $uaGetVersion,
+        isVersionOrHigher: $uaIsVersionOrHigher,
+        isVersionOrLower: $uaIsVersionOrLower,
       },
     },
   },
@@ -5795,6 +5855,40 @@ test "runtime supports lazy partition/cons/reductions over iterate, MultiFn Var 
             const withSetter = { set boom(_) { throw new Error('setter-boom'); } };
             assert.throws(() => rt.setProp(withSetter, 'boom', 1), /setter-boom/);
             assert.equal($C.uri_QMARK_(null), false);
+
+            // 9. goog.labs.userAgent.browser detection (Chrome, Firefox, Edge Chromium, Safari, version comparison)
+            const origNav = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+            const setUA = (ua) => Object.defineProperty(globalThis, 'navigator', { value: { userAgent: ua }, configurable: true });
+            try {
+              const b = rt.goog.labs.userAgent.browser;
+              setUA('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.6778.86 Safari/537.36');
+              assert.equal(b.isChrome(), true);
+              assert.equal(b.isFirefox(), false);
+              assert.equal(b.isSafari(), false);
+              assert.equal(b.isEdgeChromium(), false);
+              assert.equal(b.getVersion(), '131.0.6778.86');
+              assert.equal(b.isVersionOrHigher(47), true);
+              assert.equal(b.isVersionOrHigher('132'), false);
+              setUA('Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:133.0) Gecko/20100101 Firefox/133.0');
+              assert.equal(b.isFirefox(), true);
+              assert.equal(b.isChrome(), false);
+              assert.equal(b.isVersionOrHigher(100), true);
+              setUA('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.2903.51');
+              assert.equal(b.isEdgeChromium(), true);
+              assert.equal(b.isChrome(), false);
+              assert.equal(b.isVersionOrHigher(131), true);
+              setUA('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Safari/605.1.15');
+              assert.equal(b.isSafari(), true);
+              assert.equal(b.isChrome(), false);
+              assert.equal(b.isVersionOrHigher('18.0'), true);
+              setUA('Node.js/22');
+              assert.equal(b.isChrome(), false);
+              assert.equal(b.isFirefox(), false);
+              assert.equal(b.isVersionOrHigher(1), false);
+            } finally {
+              if (origNav) Object.defineProperty(globalThis, 'navigator', origNav);
+              else delete globalThis.navigator;
+            }
             "##
             let cmd = std.sys.command("node")
             cmd.cwd = dir
