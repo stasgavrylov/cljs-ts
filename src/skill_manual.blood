@@ -1,0 +1,207 @@
+namespace cljs_ts.skill_manual
+
+priv const HELP_MANUAL: str = r##"cljs_ts: ClojureScript-to-JavaScript and TypeScript (.d.ts) compiler
+
+Usage:
+  cljs_ts compile --project DIR --out DIR [options]
+  cljs_ts --skill [integrate|schemas]
+  cljs_ts --version
+  cljs_ts --help
+
+Compile options:
+  --project DIR             Project root directory (default: .)
+  --out DIR                 JavaScript output directory (default: ./out)
+  --build ID                shadow-cljs.edn build ID (default: :app or sole build)
+  --mode release|dev        Target mode for reader features and defines (default: release)
+  --features FEAT,...       Explicit reader-conditional features (overrides --mode)
+  --define KEY=VAL          Override a closure-define / goog-define constant (repeatable)
+  --entry NS                Explicit entry namespace when not using shadow-cljs.edn (repeatable)
+  --config FILE             Explicit cljs-ts.edn configuration file
+  --cp FILE                 Explicit classpath file (auto-resolved when omitted)
+  --dts / --no-dts          Enable or skip .d.ts declaration output (default: --dts)
+  --dts-out DIR             Emit .d.ts files and cljs-dts-modules.txt into DIR
+  --shared-dts FILE         Shared declaration filename (default: cljs.shared.d.ts)
+  --opaque SCHEMA           Mark a registered schema opaque in .d.ts (repeatable)
+  --readonly-dts            Emit readonly array/object modifiers in .d.ts
+  --source-map              Emit Source Map v3 (.js.map) files
+  --no-source-map           Disable source map output (default)
+  --timings                 Print phase timings and written/skipped artifact counts
+
+Agent skills (built-in Markdown manuals for coding agents):
+  cljs_ts --skill           Print project integration and cljs-ts.edn setup guide (integrate)
+  cljs_ts --skill schemas   Print Malli schema and JS/TS boundary authoring guide (schemas)"##
+
+priv const INTEGRATE_SKILL_MD: str = r##"# Integrating `cljs_ts` into a ClojureScript project
+
+Set up `cljs_ts` on an existing `shadow-cljs` or `deps.edn` repository with the smallest configuration that compiles every reachable namespace cleanly and passes export and TypeScript 7 checks.
+
+## Workflow
+
+1. **Install `cljs_ts` (if needed) and run a zero-config compile first.**
+   If `cljs_ts` is not already on `PATH`, add `"github:stasgavrylov/cljs-ts" = "latest"` under `[tools]` in `mise.toml` (or run `mise use github:stasgavrylov/cljs-ts@latest`). Inspect `shadow-cljs.edn` (`:builds`) and `deps.edn`, then run `cljs_ts` directly:
+   ```bash
+   cljs_ts compile --project <project-dir> --out <out-dir> --timings
+   ```
+   Pass `--build <id>` when `shadow-cljs.edn` has multiple builds without `:app`, `--mode dev` to merge `:dev` `:reader-features` and `:closure-defines` (both `release` and `dev` emit `.d.ts` by default; pass `--no-dts` to skip declarations on JS-only test runs or `--dts-out <dir>` to separate them), `--features <f1,f2>` or `--define <k=v>` for explicit CLI overrides, or `--entry <ns>` when `shadow-cljs.edn` is absent. Standard ClojureScript projects and pure Clojure `.clj`/`.cljc` `defmacro` definitions on the classpath compile with zero configuration.
+
+2. **Fix `MacroExpand` host-JVM diagnostics with focused `.cljc` shims.**
+   `cljs_ts` interprets `.clj` and `.cljc` `defmacro` definitions in Blood with no JVM. When a macro or a compile-time helper calls a Java class, constructor, or host-only library (`System/nanoTime`, `clojure.lang.RT`, `java.util.*`, `potemkin`), compilation stops with a `MacroExpand` error naming the caller, entry macro, leaf namespace (`in macro (<leaf-ns>)`), and offending host construct.
+   - Add `:macro-paths ["cljs/macro-shims"]` (or similar directory) to `cljs-ts.edn`.
+   - Shim the **leaf helper namespace** named in `in macro (<leaf-ns>)` rather than duplicating every macro that calls it: place a pure-Clojure `.cljc` override at `<macro-path>/<leaf_ns_path>.cljc` implementing only the compile-time functions or macros of that namespace using `clojure.core`, `clojure.string`, `clojure.walk`, or `clojure.set`.
+   - `:macro-paths` applies only during compile-time macro and schema evaluation; runtime JS codegen still compiles the project's real `.cljs`/`.cljc` source paths unchanged.
+
+3. **Configure custom Malli wrappers, schema registrars, open unions, and opaques only where needed.**
+   Create `<project-dir>/cljs-ts.edn` (or put the same map under `:cljs-ts` in `shadow-cljs.edn`) only for project conventions that cannot be inferred from standard Malli alone:
+   ```clojure
+   {:macro-paths ["cljs/macro-shims"]
+    :malli {:defn-namespaces [acme.util.malli]
+            :registry-namespaces [acme.util.malli.registry]}
+    :schema-registrars [acme.schema.clause/define-clause
+                        acme.schema.clause/define-tuple-clause]
+    :open-unions [{:target :acme.schema/clause
+                   :member-ns "acme.clause"}
+                  {:target :acme.schema/event
+                   :member-ns "acme.event"
+                   :dispatch-key :type}]
+    :opaque [acme.schema/query]
+    :features [:cljs :cljs-release]
+    :closure-defines {goog.debug.LOGGING_ENABLED true}
+    :dts {:enabled true
+          :module-prefix "cljs"
+          :shared-dts "cljs.shared.d.ts"
+          :readonly false}
+    :source-map false}
+   ```
+   - `:malli`: registers custom macro namespaces that use `defn Name :- Ret [arg :- Schema]` or `(def ::k Schema)` syntax alongside `malli.experimental` and `malli.registry`.
+   - `:schema-registrars`: names top-level helper functions (including calls inside `doseq`) that compute and register Malli schemas at load time; `cljs_ts` evaluates them in pure ClojureScript mode and captures their registrations into the `.d.ts` index.
+   - `:open-unions`: synthesizes a discriminated union at `:target` from all registered schemas in `:member-ns` (omit `:dispatch-key` for tuple-tag unions; set `:dispatch-key` for map unions).
+   - `:opaque`: marks registered schemas that cross into JS as unconverted ClojureScript structures so `.d.ts` emits unique-symbol branded handles instead of plain object shapes.
+   - `:features` and `:closure-defines`: override reader-conditional feature sets (`:cljs-dev`, `:cljs-test`) and compile-time constants (`goog.DEBUG`, `goog.debug.LOGGING_ENABLED`, `(goog-define ...)` vars) when not already specified in `shadow-cljs.edn` for the selected `--mode`.
+   - `:dts`: controls declaration output (`:enabled`, `:module-prefix`, `:shared-dts`, `:readonly`, and optional `:out-dir` when `.d.ts` files must live in a separate directory from `--out`).
+
+4. **Verify runtime exports, TypeScript 7 declarations, and Node execution.**
+   Load the compiled entry modules in Node and type-check the emitted `.d.ts` declarations:
+   ```bash
+   NODE_PATH=<project-dir>/node_modules node -e 'const m = require("<out-dir>/<entry>.js"); console.log(Object.keys(m));'
+   ```
+   When the `cljs-ts` repository is available locally (or cloned from `https://github.com/stasgavrylov/cljs-ts`), run the bundled export-parity and TypeScript 7 declaration verifiers sequentially (if `:dts {:out-dir ...}` or `--dts-out` separates declarations from `<out-dir>`, pass `<dts-out-dir>` to `check_dts.mjs` and compile with `--dts-out <out-dir>` for `check_exports.mjs`):
+   ```bash
+   node <cljs-ts-repo>/verify/check_exports.mjs <out-dir> --node-modules <project-dir>/node_modules
+   node <cljs-ts-repo>/verify/check_dts.mjs <out-dir> --project <project-dir>
+   ```
+   To verify discriminant narrowing or opaque handle rejection, write a consumer `.ts` test with `// @ts-expect-error [TSxxxx]` directives and pass `--consumer <consumer.ts>` to `check_dts.mjs`.
+
+## Next steps and related skills
+
+- **Malli schema authoring skill.** Run `cljs_ts --skill schemas` to print the bundled `cljs-ts-schemas` guide (`skills/cljs-ts-schemas/SKILL.md`) for typing `^:export` vars and replacing `unknown` slots in emitted `.d.ts` files.
+- **Reference docs and verifier scripts:**
+  - Project configuration reference: [`docs/project-configuration.md`](https://github.com/stasgavrylov/cljs-ts/blob/main/docs/project-configuration.md)
+  - Malli-to-TypeScript syntax reference: [`docs/malli-typescript.md`](https://github.com/stasgavrylov/cljs-ts/blob/main/docs/malli-typescript.md)
+  - Schema audit and verifier scripts (`skills/cljs-ts-schemas/scripts/audit_unknowns.mjs`, `verify/check_exports.mjs`, `verify/check_dts.mjs`): [`https://github.com/stasgavrylov/cljs-ts`](https://github.com/stasgavrylov/cljs-ts)"##
+
+priv const SCHEMAS_SKILL_MD: str = r##"# Malli schemas for `cljs_ts` TypeScript coverage
+
+Add or tighten Malli schemas on `^:export` ClojureScript definitions so `cljs_ts` emits accurate TypeScript declarations without breaking runtime Malli validation or misrepresenting ClojureScript values as plain JavaScript objects.
+
+## Workflow
+
+1. **Measure baseline `unknown` slots.**
+   Compile the project and count `unknown` slots in `<out-dir>/*.d.ts`. Run `skills/cljs-ts-schemas/scripts/audit_unknowns.mjs` from [`https://github.com/stasgavrylov/cljs-ts`](https://github.com/stasgavrylov/cljs-ts) if you have a checkout, or search the emitted `.d.ts` signatures directly:
+   ```bash
+   cljs_ts compile --project <project-dir> --out <out-dir>
+   node <skill-dir>/scripts/audit_unknowns.mjs <out-dir>
+   ```
+   Only `^:export` vars in the entry namespaces of the selected build (or `--entry`) emit declarations.
+
+2. **Trace the actual runtime value before writing a schema.**
+   Read the ClojureScript function body and classify every parameter and return value by what actually crosses the JS boundary:
+   - **Unconverted CLJS map, record, vector, or domain value.** Mark the registered schema `{:ts/opaque true}` (or pass `--opaque ns/name`). Never type an unconverted CLJS map as plain `[:map ...]`; JS callers cannot read `val.foo` on a `PersistentArrayMap`, and passing a plain JS `{}` into CLJS `merge`/`assoc` without `js->clj` throws at runtime.
+   - **Native JS array (`to-array`, `into-array`, `#js [...]`).**
+     - Standard Malli-safe (works even when `:js/array` is not registered at runtime): `[:and [:fn array?] [:any {:ts/array-of ElemSchema}]]`
+     - Lean syntax (when `:js/array` is registered or no runtime instrumentation runs): `[:js/array ElemSchema]`
+   - **Native JS object (`#js {...}`, `clj->js`).**
+     - Standard Malli-safe: `[:and [:fn object?] [:any {:ts/object-of [:map {:closed true} ...] :ts/key-transform :camelCase}]]`
+     - Lean syntax: `[:js/object {:keys :camelCase} [:map {:closed true} ...]]`
+     - Only set `:camelCase` or `:snake_case` when the runtime code actually converts keys; omit it (or reset nested values with `:ts/key-transform :none`) when keys stay unchanged.
+   - **Cross-platform `.cljc` exports.** When `:clj` keeps a Clojure map/set/vector while `:cljs` converts via `clj->js` or `js->clj`, branch the schema with `#?(:clj ... :cljs ...)` so JVM Malli validation and `.d.ts` output both match runtime values.
+   - **ClojureScript set.** `[:set T]` compiles to `T[]` in emitted declarations (never `Set<T>`). If an export returns an unconverted ClojureScript `PersistentHashSet` without `clj->js`, mark its schema `{:ts/opaque true}` (or `[:ts/opaque ...]`).
+   - **Callback parameters.** Top-level parameter context widens `[:maybe T]` to `T | null | undefined`. Inside a callback parameter `[:=> [:cat Val] Ret]` that ClojureScript invokes with `null` for `nil` (never `undefined`), use `[:or T :nil]` so TypeScript callers do not have to handle `undefined`.
+   - **JS Promise or host class.** `[:and [:fn #(instance? js/Promise %)] [:any {:ts/promise-of T}]]` (or `[:js/promise T]`), and `[:fn {:typescript "RegExp"} #(instance? js/RegExp %)]` (or `:ts/type`). `:typescript` and `:ts/type` values must be string literals.
+
+3. **Apply TypeScript relationship annotations soundly.**
+   - **Type guards (`:ts/predicate-of`).** Put `[:boolean {:ts/predicate-of Target}]` (or `{:param idx :schema Target}`) on a boolean return only when `true` guarantees `Target` and `false` excludes `Target`. Otherwise use `:boolean`.
+   - **Exact input-preserving functions (`:ts/same-as` / `^{:ts/preserves-kind true}`).** Use `[:schema {:ts/same-as 0} ::T]` (with optional `:ts/generic-bound`) only when the exact input subtype survives unchanged.
+   - **Finite kind-to-kind transforms (`:ts/overloads`).** Put `:ts/overloads` `[[:=> [:cat ::A] ::A] [:=> [:cat ::B] ::B]]` on the return `:schema` or var metadata when each input variant produces a matching output variant.
+   - **Function-dispatched `:multi` (`:ts/dispatch-key`).** Add `:ts/dispatch-key :k` when `:dispatch` is a function reading map key `:k`.
+   - **Genuinely untyped values.** Leave dynamic payloads as `:any` (`unknown`) rather than guessing an unverified shape.
+
+4. **Verify declarations and runtime parity.**
+   Recompile and check all three gates (when `--dts-out` or `:dts {:out-dir ...}` separates declarations from `<out-dir>`, pass `<dts-out-dir>` to `audit_unknowns.mjs` and `check_dts.mjs`, and compile with `--dts-out <out-dir>` before running `check_exports.mjs`):
+   ```bash
+   cljs_ts compile --project <project-dir> --out <out-dir>
+   node <skill-dir>/scripts/audit_unknowns.mjs <out-dir>
+   node <cljs-ts-repo>/verify/check_exports.mjs <out-dir> --node-modules <project-dir>/node_modules
+   node <cljs-ts-repo>/verify/check_dts.mjs <out-dir> --project <project-dir>
+   ```
+   If the target project runs runtime Malli instrumentation (`malli.experimental/defn` or custom `:malli {:defn-namespaces [...]}` wrappers) or frontend `tsc` / unit tests, run the affected tests to confirm runtime validation accepts real values.
+
+## Project setup and full syntax reference
+
+- For initial `cljs_ts` project setup, `cljs-ts.edn` configuration (`:malli`, `:macro-paths`, `:schema-registrars`, `:open-unions`, `:opaque`, `:features`, `:closure-defines`, `:dts`), and host-JVM macro shimming, run `cljs_ts --skill` (or see [`skills/cljs-ts-integrate/SKILL.md`](https://github.com/stasgavrylov/cljs-ts/blob/main/skills/cljs-ts-integrate/SKILL.md)).
+- See [`docs/malli-typescript.md`](https://github.com/stasgavrylov/cljs-ts/blob/main/docs/malli-typescript.md) for the complete table of supported Malli primitives, bare predicates, sequence expressions (`:cat`, `:catn`, `:?`, `:*`), `:merge` overrides, `Input_*` nullable parameter aliases, and compiler flags."##
+
+pub fn help_manual() -> str {
+    HELP_MANUAL
+}
+
+pub fn lookup_skill_markdown(topic: str) -> Option<str> {
+    let t = topic.trim()
+    if t == "integrate" || t == "cljs-ts-integrate" {
+        return .Some(INTEGRATE_SKILL_MD)
+    }
+    if t == "schemas" || t == "cljs-ts-schemas" {
+        return .Some(SCHEMAS_SKILL_MD)
+    }
+    .None
+}
+
+priv fn strip_yaml_frontmatter_exact(md: str) -> Option<str> {
+    if !md.starts_with("---\n") {
+        return .None
+    }
+    let end_opt: Option<u64> = try { .Some(md.find_from("\n---\n\n", 3)?) } catch { NotFound => .None }
+    let .Some(end_idx) = end_opt else { return .None }
+    let v: view str = md[(end_idx + 6)..md.len()]
+    .Some(v.to_owned())
+}
+
+test "embedded --skill manuals stay byte-identical to skills/cljs-ts-integrate/SKILL.md and skills/cljs-ts-schemas/SKILL.md" {
+    provide { std.sys.Host } {
+        let raw_integrate = std.sys.Fs.read_text("skills/cljs-ts-integrate/SKILL.md")?
+        let raw_schemas = std.sys.Fs.read_text("skills/cljs-ts-schemas/SKILL.md")?
+        let disk_integrate = strip_yaml_frontmatter_exact(raw_integrate)
+        let disk_schemas = strip_yaml_frontmatter_exact(raw_schemas)
+
+        let emitted_integrate = "${INTEGRATE_SKILL_MD}\n"
+        let emitted_schemas = "${SCHEMAS_SKILL_MD}\n"
+        assert disk_integrate == .Some(emitted_integrate.clone())
+        assert disk_schemas == .Some(emitted_schemas.clone())
+
+        assert lookup_skill_markdown("integrate") == .Some(INTEGRATE_SKILL_MD)
+        assert lookup_skill_markdown("cljs-ts-integrate") == .Some(INTEGRATE_SKILL_MD)
+        assert lookup_skill_markdown("schemas") == .Some(SCHEMAS_SKILL_MD)
+        assert lookup_skill_markdown("cljs-ts-schemas") == .Some(SCHEMAS_SKILL_MD)
+        assert lookup_skill_markdown("").is_none()
+        assert lookup_skill_markdown("nonexistent").is_none()
+
+        // Boundary whitespace differences and frontmatter-only edits behave strictly
+        let extra_trailing = "${raw_integrate}\n"
+        assert strip_yaml_frontmatter_exact(extra_trailing) != .Some(emitted_integrate.clone())
+        let missing_trailing_view: view str = raw_integrate[0..(raw_integrate.len() - 1)]
+        assert strip_yaml_frontmatter_exact(missing_trailing_view.to_owned()) != .Some(emitted_integrate.clone())
+        let extra_leading = "---\nname: x\n---\n\n\n${INTEGRATE_SKILL_MD}\n"
+        assert strip_yaml_frontmatter_exact(extra_leading) != .Some(emitted_integrate.clone())
+        let edited_frontmatter = "---\nname: renamed\ndescription: updated metadata only\n---\n\n${INTEGRATE_SKILL_MD}\n"
+        assert strip_yaml_frontmatter_exact(edited_frontmatter) == .Some(emitted_integrate)
+    }
+}

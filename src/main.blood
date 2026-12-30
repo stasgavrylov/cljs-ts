@@ -14,17 +14,25 @@ priv fn write_if_changed(path: str, content: str) -> bool needs { std.sys.Fs } f
     true
 }
 
-priv fn println_out(s: str) needs { std.sys.Stdio } {
+priv fn write_stdout_line(s: str) -> bool needs { std.sys.Stdio } {
     let line = "$s\n"
-    let ok = try {
-        std.sys.Stdio.write_out(line)?
+    try {
+        std.sys.Stdio.write_out_no_sigpipe(line)?
         true
     } catch {
-        std.sys.IoError { .. } => false
+        std.sys.IoError { kind, .. } => {
+            if kind is .BrokenPipe {
+                true
+            } else {
+                std.sys.Stdio.eprintln("error: failed to write stdout")
+                false
+            }
+        }
     }
-    if !ok {
-        std.sys.Stdio.eprintln("warning: failed to write stdout")
-    }
+}
+
+priv fn println_out(s: str) needs { std.sys.Stdio } {
+    let _ = write_stdout_line(s)
 }
 
 pub struct CompileOptions {
@@ -619,166 +627,199 @@ pub fn compile_project(
 
 pub const CLJS_TS_VERSION: str = "0.1.0"
 
+priv fn emit_skill_topic(raw_topic: str) -> u8 needs { std.sys.Stdio } {
+    let topic = raw_topic.trim()
+    if topic.is_empty() {
+        std.sys.Stdio.eprintln("error: empty --skill topic (expected 'integrate' or 'schemas')")
+        return 1u8
+    }
+    let .Some(md) = cljs_ts.skill_manual.lookup_skill_markdown(topic) else {
+        std.sys.Stdio.eprintln("error: unknown --skill topic '$topic' (expected 'integrate' or 'schemas')")
+        return 1u8
+    }
+    if write_stdout_line(md) { 0u8 } else { 1u8 }
+}
+
+pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if args.len() == 0 {
+        return if write_stdout_line(cljs_ts.skill_manual.help_manual()) { 0u8 } else { 1u8 }
+    }
+    let cmd = args[0]
+    if cmd == "--version" || cmd == "-V" || cmd == "version" {
+        return if write_stdout_line("cljs_ts $CLJS_TS_VERSION") { 0u8 } else { 1u8 }
+    }
+    if cmd == "--help" || cmd == "-h" || cmd == "help" {
+        return if write_stdout_line(cljs_ts.skill_manual.help_manual()) { 0u8 } else { 1u8 }
+    }
+    if cmd == "--skill" || cmd == "skill" {
+        if args.len() > 2 {
+            std.sys.Stdio.eprintln("error: unexpected extra argument '${args[2]}' after $cmd (usage: cljs_ts --skill [integrate|schemas])")
+            return 1u8
+        }
+        if args.len() == 1 {
+            return emit_skill_topic("integrate")
+        }
+        return emit_skill_topic(args[1])
+    }
+    if cmd.starts_with("--skill=") {
+        if args.len() > 1 {
+            std.sys.Stdio.eprintln("error: unexpected extra argument '${args[1]}' after $cmd (usage: cljs_ts --skill [integrate|schemas])")
+            return 1u8
+        }
+        let v: view str = cmd[8..cmd.len()]
+        return emit_skill_topic(v.to_owned())
+    }
+    if cmd == "compile" {
+        let project_dir = "."
+        let build_id = ""
+        let mode = "release"
+        let has_explicit_features = false
+        let explicit_features: Vec<str> = []
+        let cli_defines: Vec<(str, cljs_ts.project_config.DefineVal)> = []
+        let explicit_entries: Vec<str> = []
+        let config_file = ""
+        let cp_file = ""
+        let out_dir = "./out"
+        let emit_source_maps = false
+        let source_maps_override: Option<bool> = .None
+        let dts_enabled_override: Option<bool> = .None
+        let dts_out_dir = ""
+        let print_timings = false
+        let readonly_dts = false
+        let shared_dts_name = ""
+        let extra_opaque: Vec<str> = []
+        let i: u64 = 1
+        while i < args.len() {
+            let a = args[i]
+            if (a == "--project" || a == "--root" || a == "--worktree") && i + 1 < args.len() {
+                project_dir = args[i + 1].clone()
+                i += 2
+            } else if a == "--build" && i + 1 < args.len() {
+                build_id = args[i + 1].clone()
+                i += 2
+            } else if a == "--mode" && i + 1 < args.len() {
+                mode = args[i + 1].clone()
+                i += 2
+            } else if (a == "--features" || a == "--feature") && i + 1 < args.len() {
+                has_explicit_features = true
+                let parts = args[i + 1].split(",")
+                for pi in 0..parts.len() {
+                    let raw_f = parts[pi].trim()
+                    let f = if raw_f.starts_with(":") {
+                        let v: view str = raw_f[1..raw_f.len()]
+                        v.to_owned()
+                    } else {
+                        raw_f
+                    }
+                    if !f.is_empty() && f != "cljs" {
+                        push_unique_entry(mut explicit_features, f)
+                    }
+                }
+                i += 2
+            } else if a == "--define" && i + 1 < args.len() {
+                let spec = args[i + 1]
+                let eq_opt: Option<u64> = try { .Some(spec.find("=")?) } catch { NotFound { .. } => .None }
+                let .Some(eq_pos) = eq_opt else {
+                    std.sys.Stdio.eprintln("error: invalid --define '$spec' (expected KEY=VAL)")
+                    return 1u8
+                }
+                let kv: view str = spec[0..eq_pos]
+                let vv: view str = spec[(eq_pos + 1)..spec.len()]
+                let k_raw = kv.to_owned().trim()
+                let k = if k_raw.starts_with(":") {
+                    let sub: view str = k_raw[1..k_raw.len()]
+                    sub.to_owned()
+                } else {
+                    k_raw
+                }
+                if k.is_empty() {
+                    std.sys.Stdio.eprintln("error: invalid --define '$spec' (empty key)")
+                    return 1u8
+                }
+                cli_defines.push((k, cljs_ts.project_config.parse_cli_define_str(vv.to_owned())))
+                i += 2
+            } else if a == "--entry" && i + 1 < args.len() {
+                explicit_entries.push(args[i + 1].clone())
+                i += 2
+            } else if a == "--config" && i + 1 < args.len() {
+                config_file = args[i + 1].clone()
+                i += 2
+            } else if a == "--cp" && i + 1 < args.len() {
+                cp_file = args[i + 1].clone()
+                i += 2
+            } else if a == "--out" && i + 1 < args.len() {
+                out_dir = args[i + 1].clone()
+                i += 2
+            } else if a == "--shared-dts" && i + 1 < args.len() {
+                if !cljs_ts.incremental.is_safe_shared_dts_filename(args[i + 1]) {
+                    std.sys.Stdio.eprintln("error: invalid --shared-dts filename '${args[i + 1]}': must be a plain .d.ts filename without path separators, '..', or control characters")
+                    return 1u8
+                }
+                shared_dts_name = args[i + 1].clone()
+                i += 2
+            } else if a == "--opaque" && i + 1 < args.len() {
+                extra_opaque.push(args[i + 1].clone())
+                i += 2
+            } else if a == "--readonly-dts" {
+                readonly_dts = true
+                i += 1
+            } else if a == "--dts" {
+                dts_enabled_override = .Some(true)
+                i += 1
+            } else if a == "--no-dts" {
+                dts_enabled_override = .Some(false)
+                i += 1
+            } else if a == "--dts-out" && i + 1 < args.len() {
+                dts_out_dir = args[i + 1].clone()
+                i += 2
+            } else if a == "--source-map" {
+                emit_source_maps = true
+                source_maps_override = .Some(true)
+                i += 1
+            } else if a == "--no-source-map" {
+                emit_source_maps = false
+                source_maps_override = .Some(false)
+                i += 1
+            } else if a == "--timings" {
+                print_timings = true
+                i += 1
+            } else if a == "--help" || a == "-h" {
+                return if write_stdout_line(cljs_ts.skill_manual.help_manual()) { 0u8 } else { 1u8 }
+            } else {
+                i += 1
+            }
+        }
+        return compile_project(
+            project_dir,
+            cp_file,
+            out_dir,
+            ["cljs", "cljs-release"],
+            CompileOptions {
+                build_id
+                mode
+                has_explicit_features
+                explicit_features
+                cli_defines
+                explicit_entries
+                config_file
+                emit_source_maps
+                source_maps_override
+                dts_enabled_override
+                dts_out_dir
+                print_timings
+                readonly_dts
+                shared_dts_name
+                extra_opaque
+            },
+        )
+    }
+    std.sys.Stdio.eprintln("unknown command: $cmd")
+    1u8
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
-        let args = std.os.args()
-        if args.len() == 0 {
-            println_out("usage: cljs_ts compile --project DIR [--build ID] [--mode release|dev] [--features FEAT,...] [--define KEY=VAL]... [--entry NS]... [--config FILE] [--cp FILE] --out DIR [--dts | --no-dts] [--dts-out DIR] [--shared-dts FILE] [--opaque SCHEMA]... [--readonly-dts] [--source-map | --no-source-map] [--timings]")
-            return 0u8
-        }
-        let cmd = args[0]
-        if cmd == "--version" || cmd == "-V" || cmd == "version" {
-            println_out("cljs_ts $CLJS_TS_VERSION")
-            return 0u8
-        }
-        if cmd == "--help" || cmd == "-h" || cmd == "help" {
-            println_out("usage: cljs_ts compile --project DIR [--build ID] [--mode release|dev] [--features FEAT,...] [--define KEY=VAL]... [--entry NS]... [--config FILE] [--cp FILE] --out DIR [--dts | --no-dts] [--dts-out DIR] [--shared-dts FILE] [--opaque SCHEMA]... [--readonly-dts] [--source-map | --no-source-map] [--timings]")
-            return 0u8
-        }
-        if cmd == "compile" {
-            let project_dir = "."
-            let build_id = ""
-            let mode = "release"
-            let has_explicit_features = false
-            let explicit_features: Vec<str> = []
-            let cli_defines: Vec<(str, cljs_ts.project_config.DefineVal)> = []
-            let explicit_entries: Vec<str> = []
-            let config_file = ""
-            let cp_file = ""
-            let out_dir = "./out"
-            let emit_source_maps = false
-            let source_maps_override: Option<bool> = .None
-            let dts_enabled_override: Option<bool> = .None
-            let dts_out_dir = ""
-            let print_timings = false
-            let readonly_dts = false
-            let shared_dts_name = ""
-            let extra_opaque: Vec<str> = []
-            let i: u64 = 1
-            while i < args.len() {
-                let a = args[i]
-                if (a == "--project" || a == "--root" || a == "--worktree") && i + 1 < args.len() {
-                    project_dir = args[i + 1].clone()
-                    i += 2
-                } else if a == "--build" && i + 1 < args.len() {
-                    build_id = args[i + 1].clone()
-                    i += 2
-                } else if a == "--mode" && i + 1 < args.len() {
-                    mode = args[i + 1].clone()
-                    i += 2
-                } else if (a == "--features" || a == "--feature") && i + 1 < args.len() {
-                    has_explicit_features = true
-                    let parts = args[i + 1].split(",")
-                    for pi in 0..parts.len() {
-                        let raw_f = parts[pi].trim()
-                        let f = if raw_f.starts_with(":") {
-                            let v: view str = raw_f[1..raw_f.len()]
-                            v.to_owned()
-                        } else {
-                            raw_f
-                        }
-                        if !f.is_empty() && f != "cljs" {
-                            push_unique_entry(mut explicit_features, f)
-                        }
-                    }
-                    i += 2
-                } else if a == "--define" && i + 1 < args.len() {
-                    let spec = args[i + 1]
-                    let eq_opt: Option<u64> = try { .Some(spec.find("=")?) } catch { NotFound { .. } => .None }
-                    let .Some(eq_pos) = eq_opt else {
-                        std.sys.Stdio.eprintln("error: invalid --define '$spec' (expected KEY=VAL)")
-                        return 1u8
-                    }
-                    let kv: view str = spec[0..eq_pos]
-                    let vv: view str = spec[(eq_pos + 1)..spec.len()]
-                    let k_raw = kv.to_owned().trim()
-                    let k = if k_raw.starts_with(":") {
-                        let sub: view str = k_raw[1..k_raw.len()]
-                        sub.to_owned()
-                    } else {
-                        k_raw
-                    }
-                    if k.is_empty() {
-                        std.sys.Stdio.eprintln("error: invalid --define '$spec' (empty key)")
-                        return 1u8
-                    }
-                    cli_defines.push((k, cljs_ts.project_config.parse_cli_define_str(vv.to_owned())))
-                    i += 2
-                } else if a == "--entry" && i + 1 < args.len() {
-                    explicit_entries.push(args[i + 1].clone())
-                    i += 2
-                } else if a == "--config" && i + 1 < args.len() {
-                    config_file = args[i + 1].clone()
-                    i += 2
-                } else if a == "--cp" && i + 1 < args.len() {
-                    cp_file = args[i + 1].clone()
-                    i += 2
-                } else if a == "--out" && i + 1 < args.len() {
-                    out_dir = args[i + 1].clone()
-                    i += 2
-                } else if a == "--shared-dts" && i + 1 < args.len() {
-                    if !cljs_ts.incremental.is_safe_shared_dts_filename(args[i + 1]) {
-                        std.sys.Stdio.eprintln("error: invalid --shared-dts filename '${args[i + 1]}': must be a plain .d.ts filename without path separators, '..', or control characters")
-                        return 1u8
-                    }
-                    shared_dts_name = args[i + 1].clone()
-                    i += 2
-                } else if a == "--opaque" && i + 1 < args.len() {
-                    extra_opaque.push(args[i + 1].clone())
-                    i += 2
-                } else if a == "--readonly-dts" {
-                    readonly_dts = true
-                    i += 1
-                } else if a == "--dts" {
-                    dts_enabled_override = .Some(true)
-                    i += 1
-                } else if a == "--no-dts" {
-                    dts_enabled_override = .Some(false)
-                    i += 1
-                } else if a == "--dts-out" && i + 1 < args.len() {
-                    dts_out_dir = args[i + 1].clone()
-                    i += 2
-                } else if a == "--source-map" {
-                    emit_source_maps = true
-                    source_maps_override = .Some(true)
-                    i += 1
-                } else if a == "--no-source-map" {
-                    emit_source_maps = false
-                    source_maps_override = .Some(false)
-                    i += 1
-                } else if a == "--timings" {
-                    print_timings = true
-                    i += 1
-                } else {
-                    i += 1
-                }
-            }
-            return compile_project(
-                project_dir,
-                cp_file,
-                out_dir,
-                ["cljs", "cljs-release"],
-                CompileOptions {
-                    build_id
-                    mode
-                    has_explicit_features
-                    explicit_features
-                    cli_defines
-                    explicit_entries
-                    config_file
-                    emit_source_maps
-                    source_maps_override
-                    dts_enabled_override
-                    dts_out_dir
-                    print_timings
-                    readonly_dts
-                    shared_dts_name
-                    extra_opaque
-                },
-            )
-        }
-        std.sys.Stdio.eprintln("unknown command: $cmd")
-        1u8
+        run_cli(std.os.args())
     }
 }
 
@@ -1568,4 +1609,118 @@ test "compile_project preserves symlink-equivalent --dts-out declarations, valid
             assert dev_js.contains("\"dev-slash\"")
         }?
     }
+}
+
+test "run_cli prints --skill manuals, --help overview, and rejects invalid --skill topics" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture } {
+        let rc_default = run_cli(["--skill"])
+        assert rc_default == 0u8
+        let out_default = std.sys.Stdio.Capture.stdout_text()?
+        let err_default = std.sys.Stdio.Capture.stderr_text()?
+        assert err_default == ""
+        assert out_default.starts_with("# Integrating `cljs_ts` into a ClojureScript project\n")
+        assert out_default.contains("cljs_ts --skill schemas")
+        assert out_default.ends_with("\n")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_sub = run_cli(["skill"])
+        assert rc_sub == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == out_default
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_int = run_cli(["--skill", "integrate"])
+        assert rc_int == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == out_default
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_schemas = run_cli(["--skill", "schemas"])
+        assert rc_schemas == 0u8
+        let out_schemas = std.sys.Stdio.Capture.stdout_text()?
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        assert out_schemas.starts_with("# Malli schemas for `cljs_ts` TypeScript coverage\n")
+        assert out_schemas.contains("cljs_ts --skill")
+        assert out_schemas.ends_with("\n")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_eq = run_cli(["--skill=schemas"])
+        assert rc_eq == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == out_schemas
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_alias = run_cli(["--skill", "cljs-ts-schemas"])
+        assert rc_alias == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == out_schemas
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_bad = run_cli(["--skill", "unknown"])
+        assert rc_bad == 1u8
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        let err_bad = std.sys.Stdio.Capture.stderr_text()?
+        assert err_bad.contains("unknown")
+        assert err_bad.contains("integrate")
+        assert err_bad.contains("schemas")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_empty_arg = run_cli(["--skill", ""])
+        assert rc_empty_arg == 1u8
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_empty_eq = run_cli(["--skill="])
+        assert rc_empty_eq == 1u8
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_extra_eq = run_cli(["--skill=integrate", "extra"])
+        assert rc_extra_eq == 1u8
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_extra = run_cli(["--skill", "integrate", "extra"])
+        assert rc_extra == 1u8
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_help = run_cli(["--help"])
+        assert rc_help == 0u8
+        let out_help = std.sys.Stdio.Capture.stdout_text()?
+        assert out_help.contains("cljs_ts compile")
+        assert out_help.contains("--skill")
+        assert out_help.contains("schemas")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_no_args = run_cli([])
+        assert rc_no_args == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == out_help
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_compile_help = run_cli(["compile", "--help"])
+        assert rc_compile_help == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == out_help
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_ver = run_cli(["--version"])
+        assert rc_ver == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == "cljs_ts $CLJS_TS_VERSION\n"
+    }
+
+    let rc_broken = provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.BrokenPipe } {
+        run_cli(["--skill"])
+    }
+    assert rc_broken == 0u8
+
+    let rc_full = provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Full } {
+        run_cli(["--skill"])
+    }
+    assert rc_full == 1u8
 }

@@ -30,14 +30,24 @@ Add `cljs_ts` to your project's `mise.toml`:
 
 ```toml
 [tools]
-"github:stasgavrylov/cljs-ts" = "0.1.0"
+"github:stasgavrylov/cljs-ts" = "latest"
 ```
 
 Or install it globally from the terminal:
 
 ```bash
-mise use -g github:stasgavrylov/cljs-ts@0.1.0
+mise use -g github:stasgavrylov/cljs-ts@latest
 cljs_ts --version
+cljs_ts --skill
+```
+
+`cljs_ts --skill` prints the built-in project integration manual (`cljs_ts --skill schemas` prints the Malli schema authoring manual; requires `v0.1.1+` or a build from `main`), so coding agents in another repository can set up `cljs_ts` without cloning this repo.
+
+`mise`'s `github:` backend extracts release archives without running bundled install scripts. If you want `mise install` to print a short CLI overview automatically after installing `cljs_ts`, add `postinstall` to the tool entry in `mise.toml`:
+
+```toml
+[tools]
+"github:stasgavrylov/cljs-ts" = { version = "latest", postinstall = "cljs_ts --help" }
 ```
 
 ### Build from source
@@ -93,6 +103,8 @@ blood build --release --opt 3 -o ./cljs_ts
 | `--readonly-dts` | off | Emit `readonly` arrays and `Readonly<...>` objects in `.d.ts` files. Also enabled when `CLJS_TS_READONLY=1` is set. |
 | `--source-map`, `--no-source-map` | off | Enable or disable `<module>.js.map` Source Map v3 files and `//# sourceMappingURL=...` trailers. Disabling removes stale `.js.map` files tracked in `.cljs-ts-manifest.txt`. |
 | `--timings` | off | Print namespace counts, written/skipped/stale file counts, and per-phase millisecond timings. |
+| `--skill [TOPIC]` | `integrate` | Top-level command (`cljs_ts --skill [integrate\|schemas]`). Print the built-in Markdown agent skill for project setup (`integrate`) or Malli schema authoring (`schemas`) and exit. |
+| `--help`, `-h` | — | Print the CLI usage summary (including `compile` options and `--skill` topics) and exit. |
 | `--version`, `-V` | — | Print the `cljs_ts` version and exit. |
 
 ### Running compiled output in Node
@@ -169,9 +181,9 @@ Example:
   #js {:displayName "ok" :tagIds #js [1 2]})
 ```
 
-See [docs/project-configuration.md](docs/project-configuration.md) for configuring an existing project and [docs/malli-typescript.md](docs/malli-typescript.md) for the complete Malli-to-TypeScript reference, rules, and examples. Two agent skills ship in `skills/`:
-- [skills/cljs-ts-integrate](skills/cljs-ts-integrate/SKILL.md) guides coding agents through setting up, configuring (`cljs-ts.edn` / `:macro-paths`), and verifying `cljs_ts` on an existing ClojureScript repository.
-- [skills/cljs-ts-schemas](skills/cljs-ts-schemas/SKILL.md) guides coding agents through adding or tightening Malli JS/TS boundary schemas on `^:export` definitions.
+See [docs/project-configuration.md](docs/project-configuration.md) for configuring an existing project and [docs/malli-typescript.md](docs/malli-typescript.md) for the complete Malli-to-TypeScript reference, rules, and examples. Two agent skills ship in `skills/` and are also compiled into the binary for standalone `mise` installs:
+- [skills/cljs-ts-integrate](skills/cljs-ts-integrate/SKILL.md) (`cljs_ts --skill`) guides coding agents through setting up, configuring (`cljs-ts.edn` / `:macro-paths`), and verifying `cljs_ts` on an existing ClojureScript repository.
+- [skills/cljs-ts-schemas](skills/cljs-ts-schemas/SKILL.md) (`cljs_ts --skill schemas`) guides coding agents through adding or tightening Malli JS/TS boundary schemas on `^:export` definitions.
 
 ### Verification helpers
 

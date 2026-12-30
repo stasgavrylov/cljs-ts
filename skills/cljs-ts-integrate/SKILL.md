@@ -10,7 +10,7 @@ Set up `cljs_ts` on an existing `shadow-cljs` or `deps.edn` repository with the 
 ## Workflow
 
 1. **Install `cljs_ts` (if needed) and run a zero-config compile first.**
-   If `cljs_ts` is not already on `PATH`, add `"github:stasgavrylov/cljs-ts" = "0.1.0"` under `[tools]` in `mise.toml` (or run `mise use github:stasgavrylov/cljs-ts@0.1.0`). Inspect `shadow-cljs.edn` (`:builds`) and `deps.edn`, then run `cljs_ts` directly:
+   If `cljs_ts` is not already on `PATH`, add `"github:stasgavrylov/cljs-ts" = "latest"` under `[tools]` in `mise.toml` (or run `mise use github:stasgavrylov/cljs-ts@latest`). Inspect `shadow-cljs.edn` (`:builds`) and `deps.edn`, then run `cljs_ts` directly:
    ```bash
    cljs_ts compile --project <project-dir> --out <out-dir> --timings
    ```
@@ -39,7 +39,6 @@ Set up `cljs_ts` on an existing `shadow-cljs` or `deps.edn` repository with the 
     :features [:cljs :cljs-release]
     :closure-defines {goog.debug.LOGGING_ENABLED true}
     :dts {:enabled true
-          :out-dir "target/cljs-types"
           :module-prefix "cljs"
           :shared-dts "cljs.shared.d.ts"
           :readonly false}
@@ -50,17 +49,24 @@ Set up `cljs_ts` on an existing `shadow-cljs` or `deps.edn` repository with the 
    - `:open-unions`: synthesizes a discriminated union at `:target` from all registered schemas in `:member-ns` (omit `:dispatch-key` for tuple-tag unions; set `:dispatch-key` for map unions).
    - `:opaque`: marks registered schemas that cross into JS as unconverted ClojureScript structures so `.d.ts` emits unique-symbol branded handles instead of plain object shapes.
    - `:features` and `:closure-defines`: override reader-conditional feature sets (`:cljs-dev`, `:cljs-test`) and compile-time constants (`goog.DEBUG`, `goog.debug.LOGGING_ENABLED`, `(goog-define ...)` vars) when not already specified in `shadow-cljs.edn` for the selected `--mode`.
-   - `:dts`: controls declaration output (`:enabled`, optional separate `:out-dir`, `:module-prefix`, `:shared-dts`, and `:readonly`). Omit `:out-dir` to emit `.d.ts` files beside `.js` in `--out`.
+   - `:dts`: controls declaration output (`:enabled`, `:module-prefix`, `:shared-dts`, `:readonly`, and optional `:out-dir` when `.d.ts` files must live in a separate directory from `--out`).
 
 4. **Verify runtime exports, TypeScript 7 declarations, and Node execution.**
-   Run all three checks sequentially against `<out-dir>`:
+   Load the compiled entry modules in Node and type-check the emitted `.d.ts` declarations:
+   ```bash
+   NODE_PATH=<project-dir>/node_modules node -e 'const m = require("<out-dir>/<entry>.js"); console.log(Object.keys(m));'
+   ```
+   When the `cljs-ts` repository is available locally (or cloned from `https://github.com/stasgavrylov/cljs-ts`), run the bundled export-parity and TypeScript 7 declaration verifiers sequentially (if `:dts {:out-dir ...}` or `--dts-out` separates declarations from `<out-dir>`, pass `<dts-out-dir>` to `check_dts.mjs` and compile with `--dts-out <out-dir>` for `check_exports.mjs`):
    ```bash
    node <cljs-ts-repo>/verify/check_exports.mjs <out-dir> --node-modules <project-dir>/node_modules
    node <cljs-ts-repo>/verify/check_dts.mjs <out-dir> --project <project-dir>
-   NODE_PATH=<project-dir>/node_modules node -e 'const m = require("<out-dir>/<entry>.js"); console.log(Object.keys(m));'
    ```
-   When verifying discriminant narrowing or opaque handle rejection, write a consumer `.ts` test with `// @ts-expect-error [TSxxxx]` directives and pass `--consumer <consumer.ts>` to `check_dts.mjs`.
+   To verify discriminant narrowing or opaque handle rejection, write a consumer `.ts` test with `// @ts-expect-error [TSxxxx]` directives and pass `--consumer <consumer.ts>` to `check_dts.mjs`.
 
-## Next steps
+## Next steps and related skills
 
-See [`../../docs/project-configuration.md`](../../docs/project-configuration.md) for the full `cljs-ts.edn` key reference, configuration precedence, and troubleshooting table. To add or tighten Malli boundary schemas on `^:export` vars and reduce `unknown` types in generated `.d.ts` files, use [`../cljs-ts-schemas/SKILL.md`](../cljs-ts-schemas/SKILL.md) and [`../../docs/malli-typescript.md`](../../docs/malli-typescript.md).
+- **Malli schema authoring skill.** Run `cljs_ts --skill schemas` to print the bundled `cljs-ts-schemas` guide (`skills/cljs-ts-schemas/SKILL.md`) for typing `^:export` vars and replacing `unknown` slots in emitted `.d.ts` files.
+- **Reference docs and verifier scripts:**
+  - Project configuration reference: [`docs/project-configuration.md`](https://github.com/stasgavrylov/cljs-ts/blob/main/docs/project-configuration.md)
+  - Malli-to-TypeScript syntax reference: [`docs/malli-typescript.md`](https://github.com/stasgavrylov/cljs-ts/blob/main/docs/malli-typescript.md)
+  - Schema audit and verifier scripts (`skills/cljs-ts-schemas/scripts/audit_unknowns.mjs`, `verify/check_exports.mjs`, `verify/check_dts.mjs`): [`https://github.com/stasgavrylov/cljs-ts`](https://github.com/stasgavrylov/cljs-ts)
