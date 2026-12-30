@@ -1059,6 +1059,52 @@ priv fn expand_dotimes(mut ctx: ExpandCtx, mut pool: cljs_ts.edn.FormPool, items
     mk_let1(mut pool, n_sym, b[1], lp, span)
 }
 
+/// Expands `(amap a idx ret expr)`.
+priv fn expand_amap(mut ctx: ExpandCtx, mut pool: cljs_ts.edn.FormPool, items: Vec<u32>, span: cljs_ts.span.Span) -> u32 {
+    if items.len() < 5 { return mk_nil(mut pool, span) }
+    let arr_expr = items[1]
+    let idx_sym = items[2]
+    let ret_sym = items[3]
+    let body_expr = items[4]
+    let a_sym = ctx.gensym(mut pool, "a", span)
+    let len_sym = ctx.gensym(mut pool, "l", span)
+    let zero = pool.add(cljs_ts.edn.FormKind.Int { raw: "0" }, span)
+    let cloned = mk_call(mut pool, "cljs.core", "aclone", [a_sym], span)
+    let alen = mk_call(mut pool, "cljs.core", "alength", [a_sym], span)
+    let cond = mk_call(mut pool, "cljs.core", "<", [idx_sym, len_sym], span)
+    let set_call = mk_call(mut pool, "cljs.core", "aset", [ret_sym, idx_sym, body_expr], span)
+    let next_idx = mk_call(mut pool, "cljs.core", "inc", [idx_sym], span)
+    let rec = mk_call(mut pool, "", "recur", [next_idx], span)
+    let step = mk_do(mut pool, [set_call, rec], span)
+    let loop_body = mk_if(mut pool, cond, step, ret_sym, span)
+    let loop_bv = pool.vec([idx_sym, zero], span)
+    let lp = mk_call(mut pool, "", "loop*", [loop_bv, loop_body], span)
+    let let_bv = pool.vec([a_sym, arr_expr, ret_sym, cloned, len_sym, alen], span)
+    mk_call(mut pool, "", "let*", [let_bv, lp], span)
+}
+
+/// Expands `(areduce a idx ret init expr)`.
+priv fn expand_areduce(mut ctx: ExpandCtx, mut pool: cljs_ts.edn.FormPool, items: Vec<u32>, span: cljs_ts.span.Span) -> u32 {
+    if items.len() < 6 { return mk_nil(mut pool, span) }
+    let arr_expr = items[1]
+    let idx_sym = items[2]
+    let ret_sym = items[3]
+    let init_expr = items[4]
+    let body_expr = items[5]
+    let a_sym = ctx.gensym(mut pool, "a", span)
+    let len_sym = ctx.gensym(mut pool, "l", span)
+    let zero = pool.add(cljs_ts.edn.FormKind.Int { raw: "0" }, span)
+    let alen = mk_call(mut pool, "cljs.core", "alength", [a_sym], span)
+    let cond = mk_call(mut pool, "cljs.core", "<", [idx_sym, len_sym], span)
+    let next_idx = mk_call(mut pool, "cljs.core", "inc", [idx_sym], span)
+    let rec = mk_call(mut pool, "", "recur", [next_idx, body_expr], span)
+    let loop_body = mk_if(mut pool, cond, rec, ret_sym, span)
+    let loop_bv = pool.vec([idx_sym, zero, ret_sym, init_expr], span)
+    let lp = mk_call(mut pool, "", "loop*", [loop_bv, loop_body], span)
+    let let_bv = pool.vec([a_sym, arr_expr, len_sym, alen], span)
+    mk_call(mut pool, "", "let*", [let_bv, lp], span)
+}
+
 /// Expands `(while test body...)`.
 priv fn expand_while(mut pool: cljs_ts.edn.FormPool, items: Vec<u32>, span: cljs_ts.span.Span) -> u32 {
     if items.len() < 2 { return mk_nil(mut pool, span) }
@@ -1106,7 +1152,7 @@ priv fn is_core_builtin_macro_name(rname: str) -> bool {
         "defn" | "defn-" | "defonce" | "declare" | "comment" | "when" | "when-not" | "if-not" |
         "if-let" | "when-let" | "if-some" | "when-some" | "when-first" | "and" | "or" | "cond" |
         "condp" | "->" | "->>" | "cond->" | "cond->>" | "some->" | "some->>" | "as->" | "doto" |
-        ".." | "for" | "doseq" | "dotimes" | "while" | "delay" | "lazy-seq" | "lazy-cat" |
+        ".." | "for" | "doseq" | "dotimes" | "while" | "amap" | "areduce" | "delay" | "lazy-seq" | "lazy-cat" |
         "assert" | "goog-define" | "memfn" | "this-as" | "with-out-str" | "time" | "locking" |
         "if-bb" => true
         _ => false
@@ -1257,6 +1303,8 @@ priv fn macroexpand_1_resolved(
             }
             "dotimes" => return (expand_dotimes(mut ctx, mut pool, items, span), true)
             "while" => return (expand_while(mut pool, items, span), true)
+            "amap" => return (expand_amap(mut ctx, mut pool, items, span), true)
+            "areduce" => return (expand_areduce(mut ctx, mut pool, items, span), true)
             "delay" => {
                 let body = mk_do(mut pool, slice_u32(items, 1), span)
                 let ev = pool.vec([], span)
@@ -1445,7 +1493,7 @@ priv fn macroexpand_1_resolved(
     }
 
     if rns == "cljs.reader" && rname == "add-data-readers" {
-        return (pool.map([], span), true)
+        return (if items.len() >= 2 { items[1] } else { pool.map([], span) }, true)
     }
 
     if rns == "cljs.tools.reader.reader-types" && rname == "log-source" && items.len() >= 2 {
@@ -1689,7 +1737,7 @@ priv fn pll_rewrite_form(
             let lspan = pool.span_of(exp_id)
             let h = pool.sym_full_name(li[0]) ?? ""
             if h == "loop*" || h == "loop" || h == "fn*" || h == "fn" ||
-               h == "letfn" || h == "letfn*" || h == "reify" ||
+               h == "letfn" || h == "letfn*" || h == "reify" || h == "specify" || h == "specify!" ||
                h == "deftype" || h == "defrecord" || h == "extend-type" ||
                h == "extend-protocol" || h == "quote" || h == "syntax-quote" {
                 return exp_id
@@ -2661,7 +2709,7 @@ priv fn is_callable_pred_form(
         "if" | "do" | "let" | "let*" | "fn" | "fn*" | "loop" | "loop*" | "recur" |
         "quote" | "syntax-quote" | "var" | "set!" | "try" | "catch" | "finally" |
         "throw" | "new" | "." | "js*" | "case" | "letfn" | "letfn*" | "deftype" |
-        "defrecord" | "reify" | "defprotocol" | "extend-type" | "extend-protocol" |
+        "defrecord" | "reify" | "specify" | "specify!" | "defprotocol" | "extend-type" | "extend-protocol" |
         "defmulti" | "defmethod" | "def" | "ns" | "defmacro" | "binding" |
         "with-redefs" | "exists?" | "cljs.core/exists?" => true
         _ => false
@@ -3183,11 +3231,79 @@ pub fn macroexpand_1_with_env(
     if is_special_head(rns, rname) {
         return (form_id, false)
     }
+    if (rns == "cljs.test" || rns == "clojure.test" || rns == "cljs.test$$macros") && rname == "try-expr" && pool.list_len(form_id) >= 3 {
+        let msg_id = pool.list_nth(form_id, 1)
+        let assert_id = pool.list_nth(form_id, 2)
+        if pool.list_len(assert_id) > 0 {
+            let pred_sym_id = pool.list_nth(assert_id, 0)
+            let pred_head = pool.sym_full_name(pred_sym_id) ?? ""
+            if !pred_head.is_empty() {
+                let resolved_pred_fq = if pred_head.contains("/") {
+                    let sl = pred_head.find("/") catch { NotFound { .. } => 0u64 }
+                    if sl > 0 && sl + 1 < pred_head.len() {
+                        let pns_v: view str = pred_head[0..sl]
+                        let pnm_v: view str = pred_head[(sl + 1)..pred_head.len()]
+                        let pns = pns_v.to_owned()
+                        let pnm = pnm_v.to_owned()
+                        if ctx.decl.macro_aliases.lookup(pns) is .Some(mfull) {
+                            "$mfull/$pnm"
+                        } else if ctx.decl.aliases.lookup(pns) is .Some(afull) {
+                            "$afull/$pnm"
+                        } else {
+                            pred_head.clone()
+                        }
+                    } else {
+                        pred_head.clone()
+                    }
+                } else if ctx.decl.macro_refers.lookup(pred_head) is .Some(mp) {
+                    "${mp.0}/${mp.1}"
+                } else if ctx.decl.refers.lookup(pred_head) is .Some(rp) {
+                    "${rp.0}/${rp.1}"
+                } else {
+                    ""
+                }
+                let span = pool.span_of(form_id)
+                let fspan = pool.span_of(assert_id)
+                let eff_span = if fspan.line > 0 { fspan } else { span }
+                let custom_opt: Option<u32> = try {
+                    macro_env.expand_test_assert_expr(
+                        cp, ctx.ns, pred_head, resolved_pred_fq, msg_id, assert_id, mut pool, mut ctx.gensym_counter,
+                    )?
+                } catch {
+                    cljs_ts.clj_eval.MacroEvalError { macro_fq, offending, message } => {
+                        ctx.diagnostics.push(cljs_ts.span.Diagnostic.new(
+                            cljs_ts.span.Severity.Error,
+                            cljs_ts.span.Phase.MacroExpand,
+                            cljs_ts.span.DiagnosticDetail {
+                                ns: ctx.ns.clone()
+                                construct: macro_fq
+                                message
+                                context: "offending construct: $offending"
+                            },
+                            eff_span,
+                        ))
+                        .Some(mk_nil(mut pool, eff_span))
+                    }
+                }
+                if custom_opt is .Some(inner) {
+                    let t_sym = ctx.gensym(mut pool, "terr", eff_span)
+                    let err_rep = mk_test_report_call(mut pool, "error", msg_id, assert_id, t_sym, eff_span)
+                    let c_sym = pool.sym("", "catch", eff_span)
+                    let d_kw = pool.kw("", "default", eff_span)
+                    let catch_cl = pool.list([c_sym, d_kw, t_sym, err_rep], eff_span)
+                    return (mk_call(mut pool, "", "try", [inner, catch_cl], eff_span), true)
+                }
+            }
+        }
+    }
     let (next, changed) = macroexpand_1_resolved(mut ctx, mut pool, form_id, rns, rname)
     if changed {
         return (next, true)
     }
     if rns == "cljs.core" || rns == "clojure.core" {
+        return (form_id, false)
+    }
+    if rns == ctx.ns && !ctx.self_macros.contains(rname) && !ctx.decl.require_macros.contains(ctx.ns) {
         return (form_id, false)
     }
     if !macro_env.has_macro(cp, rns, rname) {

@@ -209,6 +209,8 @@ pub struct MacroEnv {
     ir_arities: Vec<CompiledArity>
     ir_fns: Vec<CompiledFn>
     compiled_fn_by_sym: Map<u64, (u32, bool)>
+    test_assert_exprs: Map<str, (str, str)>
+    checked_assert_expr_ns: Set<str>
     build_mode_dev: bool = false
     cljs_features: Vec<str> = ["cljs", "cljs-release"]
 }
@@ -270,6 +272,8 @@ pub fn MacroEnv.with_malli_namespaces(
         ir_arities: Vec.with_capacity<CompiledArity>(256)
         ir_fns: Vec.with_capacity<CompiledFn>(256)
         compiled_fn_by_sym: Map.new()
+        test_assert_exprs: Map.new()
+        checked_assert_expr_ns: Set.new()
     }
 }
 
@@ -596,6 +600,7 @@ priv fn index_top_form(
     mut fns: Map<str, CljFnDef>,
     mut defs: Map<str, u32>,
     mut declared: Set<str>,
+    mut assert_exprs: Vec<(str, str)>,
 ) {
     if !f_is_list(pool, form_id) { return }
     let items = f_list_items(pool, form_id)
@@ -604,7 +609,7 @@ priv fn index_top_form(
     let is_core = hns == "clojure.core" || hns == "cljs.core" || hns == ""
     if is_core && hname == "do" {
         for i in 1..items.len() {
-            index_top_form(env, mut pool, decl, items[i], enclosing_lets, mut macros, mut fns, mut defs, mut declared)
+            index_top_form(env, mut pool, decl, items[i], enclosing_lets, mut macros, mut fns, mut defs, mut declared, mut assert_exprs)
         }
         return
     }
@@ -617,7 +622,43 @@ priv fn index_top_form(
             bi += 2
         }
         for i in 2..items.len() {
-            index_top_form(env, mut pool, decl, items[i], next_lets, mut macros, mut fns, mut defs, mut declared)
+            index_top_form(env, mut pool, decl, items[i], next_lets, mut macros, mut fns, mut defs, mut declared, mut assert_exprs)
+        }
+        return
+    }
+    if is_core && hname == "defmethod" && items.len() >= 5 {
+        let (mns, mname) = resolve_decl_head(decl, pool, items[1])
+        if (mns == "cljs.test" || mns == "clojure.test" || mns == "cljs.test$$macros") && mname == "assert-expr" {
+            let dval_id = items[2]
+            let dkey = if f_is_list(pool, dval_id) {
+                let qi = f_list_items(pool, dval_id)
+                if qi.len() == 2 && pool.is_sym(qi[0], "quote") {
+                    pool.sym_full_name(qi[1]) ?? ""
+                } else {
+                    ""
+                }
+            } else if f_is_sym(pool, dval_id) {
+                pool.sym_full_name(dval_id) ?? ""
+            } else if dval_id.to_u64() < pool.nodes.len() {
+                match pool.nodes[dval_id.to_u64()].kind {
+                    .Keyword { ns: kns, name: knm, .. } => if kns.is_empty() { knm.clone() } else { "$kns/$knm" }
+                    _ => ""
+                }
+            } else {
+                ""
+            }
+            if !dkey.is_empty() {
+                let fn_key = "__assert_expr__$$$dkey"
+                let sp = pool.span_of(form_id)
+                let syn_items: Vec<u32> = [pool.sym("", "defn", sp), pool.sym("", fn_key, sp)]
+                for k in 3..items.len() {
+                    syn_items.push(items[k])
+                }
+                if parse_fn_or_macro_def(mut pool, syn_items, false, false, enclosing_lets) is .Some(d) {
+                    fns.insert(fn_key.clone(), move d)
+                    assert_exprs.push((dkey, fn_key))
+                }
+            }
         }
         return
     }
@@ -998,8 +1039,9 @@ priv fn parse_and_store_ns(
     let defs: Map<str, u32> = Map.new()
     let declared: Set<str> = Set.new()
     let empty_lets: Vec<(u32, u32)> = []
+    let assert_exprs: Vec<(str, str)> = []
     for i in 0..forms.len() {
-        index_top_form(env, mut pool, decl, forms[i], empty_lets, mut macros, mut fns, mut defs, mut declared)
+        index_top_form(env, mut pool, decl, forms[i], empty_lets, mut macros, mut fns, mut defs, mut declared, mut assert_exprs)
     }
     let pool_idx = env.pools.len().to_u32()
     env.pools.push(move pool)
@@ -1015,6 +1057,11 @@ priv fn parse_and_store_ns(
     if cljs_mode {
         env.cljs_loaded.insert(ns.clone(), move mns)
     } else {
+        for ai in 0..assert_exprs.len() {
+            let dk = assert_exprs[ai].0.clone()
+            let fk = assert_exprs[ai].1.clone()
+            env.test_assert_exprs.insert(dk, (ns.clone(), fk))
+        }
         env.loaded.insert(ns.clone(), move mns)
     }
     true
@@ -1268,7 +1315,7 @@ priv fn is_clojure_core_sym(name: str) -> bool {
         "merge" | "merge-with" | "into" | "concat" | "flatten" | "reverse" | "distinct" |
         "distinct?" | "sort" | "sort-by" | "group-by" | "zipmap" | "interpose" | "interleave" |
         "subvec" | "map" | "mapv" | "mapcat" | "map-indexed" | "filter" | "filterv" | "remove" |
-        "keep" | "keep-indexed" | "take" | "drop" | "take-while" | "drop-while" | "take-nth" |
+        "keep" | "keep-indexed" | "take" | "drop" | "nthnext" | "nthrest" | "take-while" | "drop-while" | "take-nth" |
         "split-at" | "split-with" | "partition" | "partition-all" | "repeat" | "range" |
         "some" | "every?" | "not-any?" | "not-every?" | "reduce" | "reduce-kv" | "transduce" |
         "reduced" | "reduced?" | "unreduced" | "dorun" | "doall" | "run!" | "apply" |
@@ -1287,7 +1334,45 @@ priv fn is_clojure_core_sym(name: str) -> bool {
         "inst?" | "uuid?" | "random-uuid" | "parse-long" | "parse-double" | "parse-boolean" |
         "parse-uuid" | "identical?" | "instance?" | "type" | "isa?" | "=" | "not=" | "not" |
         "+" | "-" | "*" | "/" | "quot" | "rem" | "mod" | "inc" | "dec" | "max" | "min" | "abs" |
-        "<" | "<=" | ">" | ">=" | "==" | "int" | "long" | "double" | "compare" | "hash" => true
+        "<" | "<=" | ">" | ">=" | "==" | "int" | "long" | "double" | "float" | "short" | "byte" | "num" |
+        "char" | "bigint" | "bigdec" | "rationalize" | "numerator" | "denominator" |
+        "ratio?" | "rational?" | "decimal?" | "NaN?" | "infinite?" |
+        "compare" | "-compare" | "hash" | "hash-combine" | "hash-ordered-coll" | "hash-unordered-coll" |
+        "bit-and" | "bit-or" | "bit-xor" | "bit-not" | "bit-and-not" | "bit-clear" | "bit-set" |
+        "bit-flip" | "bit-test" | "bit-shift-left" | "bit-shift-right" | "unsigned-bit-shift-right" |
+        "unchecked-add" | "unchecked-add-int" | "unchecked-subtract" | "unchecked-subtract-int" |
+        "unchecked-multiply" | "unchecked-multiply-int" | "unchecked-divide-int" | "unchecked-remainder-int" |
+        "unchecked-inc" | "unchecked-inc-int" | "unchecked-dec" | "unchecked-dec-int" |
+        "unchecked-negate" | "unchecked-negate-int" | "unchecked-byte" | "unchecked-short" |
+        "unchecked-char" | "unchecked-int" | "unchecked-long" | "unchecked-float" | "unchecked-double" |
+        "unchecked-get" | "unchecked-set" |
+        "array" | "make-array" | "object-array" | "into-array" | "to-array" | "to-array-2d" |
+        "aclone" | "aget" | "aset" | "alength" | "amap" | "areduce" | "array?" |
+        "boolean-array" | "byte-array" | "char-array" | "short-array" | "int-array" | "long-array" |
+        "float-array" | "double-array" | "ints" | "longs" | "floats" | "doubles" | "bytes" | "chars" | "shorts" | "booleans" |
+        "clj->js" | "js->clj" | "js-obj" | "js-keys" | "js-delete" | "js-in" | "js-mod" | "js-invoke" |
+        "js-arguments" | "this-as" | "exists?" | "undefined?" | "object?" |
+        "satisfies?" | "implements?" | "specify!" | "specify" | "clone" |
+        "-lookup" | "-nth" | "-assoc" | "-dissoc" | "-conj" | "-disj" | "-count" | "-empty" |
+        "-equiv" | "-hash" | "-seq" | "-first" | "-rest" | "-next" | "-rseq" |
+        "-deref" | "-reset!" | "-swap!" | "-meta" | "-with-meta" | "-invoke" | "-pr-writer" | "-write" |
+        "pr-writer" | "pr-sequential-writer" | "pr-str*" | "print-dup" | "print-method" |
+        "newline" | "flush" | "enable-console-print!" |
+        "*print-fn*" | "*print-err-fn*" | "*print-newline*" | "*print-readably*" | "*print-meta*" |
+        "*print-length*" | "*print-level*" | "*print-namespace-maps*" | "*flush-on-newline*" |
+        "*target*" | "*clojurescript-version*" | "*assert*" | "*command-line-args*" |
+        "ITER_SYMBOL" | "ES6Iterator" | "ES6EntriesIterator" | "es6-iterator" | "es6-entries-iterator" | "es6-iterator-seq" |
+        "ExceptionInfo" | "->Eduction" | "eduction" | "sequence" | "completing" | "ensure-reduced" |
+        "cat" | "dedupe" | "halt-when" | "partition-by" | "random-sample" | "replace" | "bounded-count" |
+        "cycle" | "iterate" | "repeatedly" | "tree-seq" | "xml-seq" | "line-seq" | "iterator-seq" |
+        "re-seq" | "re-pattern" | "re-matcher" | "re-groups" | "rand" | "rand-int" | "rand-nth" | "shuffle" |
+        "frequencies" | "reductions" | "take-last" | "drop-last" |
+        "rseq" | "subseq" | "rsubseq" | "sorted-map-by" | "sorted-set-by" |
+        "compare-and-set!" | "reset-vals!" | "swap-vals!" | "add-watch" | "remove-watch" |
+        "set-validator!" | "get-validator" | "alter-meta!" | "reset-meta!" |
+        "resolve" | "ns-resolve" | "macroexpand" | "macroexpand-1" | "memfn" | "locking" | "trampoline" |
+        "uuid" | "uri?" | "var?" | "delay?" | "force" | "realized?" |
+        "tagged-literal" | "tagged-literal?" | "reader-conditional" | "reader-conditional?" => true
         _ => false
     }
 }
@@ -1956,6 +2041,22 @@ priv fn resolve_symbol_val(
     }
 
     if !sym_ns.is_empty() {
+        if (rns == "Long" || rns == "java.lang.Long") {
+            if rname == "MAX_VALUE" { return st.vp.int_val(9223372036854775807i64) }
+            if rname == "MIN_VALUE" { return st.vp.int_val((-9223372036854775807i64) - 1i64) }
+        }
+        if (rns == "Integer" || rns == "java.lang.Integer") {
+            if rname == "MAX_VALUE" { return st.vp.int_val(2147483647i64) }
+            if rname == "MIN_VALUE" { return st.vp.int_val(-2147483648i64) }
+        }
+        if (rns == "Short" || rns == "java.lang.Short") {
+            if rname == "MAX_VALUE" { return st.vp.int_val(32767i64) }
+            if rname == "MIN_VALUE" { return st.vp.int_val(-32768i64) }
+        }
+        if (rns == "Byte" || rns == "java.lang.Byte") {
+            if rname == "MAX_VALUE" { return st.vp.int_val(127i64) }
+            if rname == "MIN_VALUE" { return st.vp.int_val(-128i64) }
+        }
         if get_loaded_ns(env, cur_ns, st.cljs_mode) is .Some(mns) {
             if is_host_class_ns(rns, mns.decl) {
                 fail EvalAbort.HostError {
@@ -3107,6 +3208,134 @@ priv fn call_builtin_cat1(
         "find-ns" | "the-ns" => {
             if args.len() >= 1 { args[0] } else { st.vp.nil() }
         }
+        "resolve" | "ns-resolve" => {
+            if args.len() == 0 { return st.vp.nil() }
+            let sym_arg = args[args.len() - 1]
+            if sym_arg.to_u64() >= st.vp.nodes.len() { return st.vp.nil() }
+            let (sns, snm) = match st.vp.nodes[sym_arg.to_u64()].kind {
+                .Symbol { ns, name } => (ns.clone(), name.clone())
+                _ => return st.vp.nil()
+            }
+            if args.len() >= 2 && sns.is_empty() {
+                let env_arg = args[args.len() - 2]
+                if env_arg.to_u64() < st.vp.nodes.len() && (st.vp.nodes[env_arg.to_u64()].kind is .Map { .. }) {
+                    if cljs_ts.clj_val.map_contains(st.vp, env_arg, sym_arg) {
+                        return st.vp.nil()
+                    }
+                }
+            }
+            let sl_opt: Option<u64> = try { .Some(st.active_macro_fq.find("/")?) } catch { NotFound => .None }
+            let host_ns = if raw_name == "ns-resolve" && args.len() >= 2 {
+                match st.vp.nodes[args[0].to_u64()].kind {
+                    .Symbol { ns: n1, name: n2 } => if n1.is_empty() { n2.clone() } else { "$n1/$n2" }
+                    _ => st.caller_ns.clone()
+                }
+            } else if sl_opt is .Some(sl) {
+                let v: view str = st.active_macro_fq[0..sl]
+                v.to_owned()
+            } else {
+                st.caller_ns.clone()
+            }
+            let resolved_opt: Option<(str, str)> = if !sns.is_empty() {
+                let target_ns = if get_loaded_ns(env, host_ns, st.cljs_mode) is .Some(mns) {
+                    mns.decl.aliases.lookup(sns) ?? (mns.decl.macro_aliases.lookup(sns) ?? sns.clone())
+                } else {
+                    sns.clone()
+                }
+                if (target_ns == "clojure.core" || target_ns == "cljs.core") && is_clojure_core_sym(snm) {
+                    .Some((target_ns, snm))
+                } else {
+                    let _ = ensure_ns_loaded_mode(mut env, cp, target_ns, st.cljs_mode)
+                    if get_loaded_ns(env, target_ns, st.cljs_mode) is .Some(tmns) &&
+                       (tmns.macros.contains(snm) || tmns.fns.contains(snm) || tmns.defs.contains(snm) || tmns.declared.contains(snm)) {
+                        .Some((target_ns, snm))
+                    } else {
+                        .None
+                    }
+                }
+            } else if get_loaded_ns(env, host_ns, st.cljs_mode) is .Some(mns) {
+                if mns.macros.contains(snm) || mns.fns.contains(snm) || mns.defs.contains(snm) || mns.declared.contains(snm) {
+                    .Some((host_ns, snm))
+                } else if mns.decl.refers.lookup(snm) is .Some(p) {
+                    .Some((p.0.clone(), p.1.clone()))
+                } else if mns.decl.macro_refers.lookup(snm) is .Some(p) {
+                    .Some((p.0.clone(), p.1.clone()))
+                } else if !mns.decl.excluded_core.contains(snm) && is_clojure_core_sym(snm) {
+                    .Some(("clojure.core", snm))
+                } else {
+                    .None
+                }
+            } else if is_clojure_core_sym(snm) {
+                .Some(("clojure.core", snm))
+            } else {
+                .None
+            }
+            let .Some((rns, rnm)) = resolved_opt else { return st.vp.nil() }
+            let k_ns = st.vp.kw("", "ns")
+            let v_ns = st.vp.sym("", rns.clone())
+            let k_nm = st.vp.kw("", "name")
+            let v_nm = st.vp.sym("", rnm.clone())
+            let mm = st.vp.map([k_ns, v_ns, k_nm, v_nm])
+            let sv = st.vp.sym(rns, rnm)
+            st.vp.with_meta(sv, mm)
+        }
+        "macroexpand-1" | "macroexpand" => {
+            if args.len() == 0 { return st.vp.nil() }
+            let cur_v = args[0]
+            let steps: u64 = if raw_name == "macroexpand" { 16 } else { 1 }
+            let sl_opt: Option<u64> = try { .Some(st.active_macro_fq.find("/")?) } catch { NotFound => .None }
+            let host_ns = if sl_opt is .Some(sl) {
+                let v: view str = st.active_macro_fq[0..sl]
+                v.to_owned()
+            } else {
+                st.caller_ns.clone()
+            }
+            for _ in 0..steps {
+                if cur_v.to_u64() >= st.vp.nodes.len() { break }
+                let xs: Vec<u32> = match st.vp.nodes[cur_v.to_u64()].kind {
+                    .List { items } => items.clone()
+                    _ => break
+                }
+                if xs.len() == 0 || xs[0].to_u64() >= st.vp.nodes.len() { break }
+                let (hns_raw, hnm_raw) = match st.vp.nodes[xs[0].to_u64()].kind {
+                    .Symbol { ns, name } => (ns.clone(), name.clone())
+                    _ => break
+                }
+                let (mns_t, mnm_t) = if !hns_raw.is_empty() {
+                    if get_loaded_ns(env, host_ns, false) is .Some(hm) {
+                        (hm.decl.macro_aliases.lookup(hns_raw) ?? (hm.decl.aliases.lookup(hns_raw) ?? hns_raw), hnm_raw)
+                    } else {
+                        (hns_raw, hnm_raw)
+                    }
+                } else if get_loaded_ns(env, host_ns, false) is .Some(hm) {
+                    if hm.macros.contains(hnm_raw) {
+                        (host_ns.clone(), hnm_raw)
+                    } else if hm.decl.macro_refers.lookup(hnm_raw) is .Some(p) {
+                        (p.0.clone(), p.1.clone())
+                    } else if hm.decl.refers.lookup(hnm_raw) is .Some(p) {
+                        (p.0.clone(), p.1.clone())
+                    } else {
+                        break
+                    }
+                } else {
+                    break
+                }
+                if !env.has_macro(cp, mns_t, mnm_t) || !ensure_macros_ns_loaded(mut env, cp, mns_t) {
+                    break
+                }
+                let amp_env = make_cljs_amp_env(mut st.vp, st.caller_ns, env.build_mode_dev)
+                let arg_start = st.arg_buf.len()
+                for i in 1..xs.len() {
+                    st.arg_buf.push(xs[i])
+                }
+                let next_v = invoke_macro_by_name_from_arg_buf(
+                    mut env, cp, mut st, mns_t, mnm_t, cur_v, amp_env, arg_start, xs.len() - 1,
+                )?
+                if next_v == cur_v { break }
+                cur_v = next_v
+            }
+            cur_v
+        }
         "require" => {
             let sl_opt: Option<u64> = try { .Some(st.active_macro_fq.find("/")?) } catch { NotFound => .None }
             let target_host_ns = if sl_opt is .Some(sl) {
@@ -3458,6 +3687,55 @@ priv fn val_num_eq(vp: cljs_ts.clj_val.ValPool, a: u32, b: u32) -> bool {
     val_f64(vp, a) == val_f64(vp, b)
 }
 
+@overflow(wrap)
+priv fn wrap_add_i64(a: i64, b: i64) -> i64 { a + b }
+
+@overflow(wrap)
+priv fn wrap_sub_i64(a: i64, b: i64) -> i64 { a - b }
+
+@overflow(wrap)
+priv fn wrap_mul_i64(a: i64, b: i64) -> i64 { a * b }
+
+@overflow(wrap)
+priv fn wrap_neg_i64(a: i64) -> i64 { 0i64 - a }
+
+priv fn safe_div_i64(n: i64, d: i64) -> i64 {
+    let min_i64 = (-9223372036854775807i64) - 1i64
+    if n == min_i64 && d == -1i64 { min_i64 } else { n / d }
+}
+
+priv fn safe_rem_i64(n: i64, d: i64) -> i64 {
+    let min_i64 = (-9223372036854775807i64) - 1i64
+    if n == min_i64 && d == -1i64 { 0i64 } else { n % d }
+}
+
+priv fn wrap_i32(a: i64) -> i64 {
+    let low = (a.to_u64()) & 0xFFFF_FFFFu64
+    if (low & 0x8000_0000u64) != 0u64 {
+        (low | 0xFFFF_FFFF_0000_0000u64).to_i64()
+    } else {
+        low.to_i64()
+    }
+}
+
+priv fn wrap_i16(a: i64) -> i64 {
+    let low = (a.to_u64()) & 0xFFFFu64
+    if (low & 0x8000u64) != 0u64 {
+        (low | 0xFFFF_FFFF_FFFF_0000u64).to_i64()
+    } else {
+        low.to_i64()
+    }
+}
+
+priv fn wrap_i8(a: i64) -> i64 {
+    let low = (a.to_u64()) & 0xFFu64
+    if (low & 0x80u64) != 0u64 {
+        (low | 0xFFFF_FFFF_FFFF_FF00u64).to_i64()
+    } else {
+        low.to_i64()
+    }
+}
+
 @inline(never)
 priv fn call_builtin_cat3(
     mut st: EvalState,
@@ -3465,7 +3743,7 @@ priv fn call_builtin_cat3(
     args: Vec<u32>,
 ) -> u32 fails { EvalAbort } {
     match raw_name {
-        "+" => {
+        "+" | "unchecked-add" => {
             let has_f = false
             for i in 0..args.len() { if val_is_float(st.vp, args[i]) { has_f = true } }
             if has_f {
@@ -3474,10 +3752,15 @@ priv fn call_builtin_cat3(
                 return st.vp.add(cljs_ts.clj_val.ValKind.Float { val: acc, raw: "$acc" })
             }
             let acc: i64 = 0
-            for i in 0..args.len() { acc += val_int(st.vp, args[i]) }
+            for i in 0..args.len() { acc = wrap_add_i64(acc, val_int(st.vp, args[i])) }
             st.vp.int_val(acc)
         }
-        "-" => {
+        "unchecked-add-int" => {
+            let acc: i64 = 0
+            for i in 0..args.len() { acc = wrap_i32(wrap_add_i64(acc, wrap_i32(val_int(st.vp, args[i])))) }
+            st.vp.int_val(acc)
+        }
+        "-" | "unchecked-subtract" | "unchecked-negate" => {
             if args.len() == 0 { return st.vp.int_val(0) }
             let has_f = false
             for i in 0..args.len() { if val_is_float(st.vp, args[i]) { has_f = true } }
@@ -3490,12 +3773,19 @@ priv fn call_builtin_cat3(
                 for i in 1..args.len() { acc -= val_f64(st.vp, args[i]) }
                 return st.vp.add(cljs_ts.clj_val.ValKind.Float { val: acc, raw: "$acc" })
             }
-            if args.len() == 1 { return st.vp.int_val(-val_int(st.vp, args[0])) }
+            if args.len() == 1 { return st.vp.int_val(wrap_neg_i64(val_int(st.vp, args[0]))) }
             let acc = val_int(st.vp, args[0])
-            for i in 1..args.len() { acc -= val_int(st.vp, args[i]) }
+            for i in 1..args.len() { acc = wrap_sub_i64(acc, val_int(st.vp, args[i])) }
             st.vp.int_val(acc)
         }
-        "*" => {
+        "unchecked-subtract-int" | "unchecked-negate-int" => {
+            if args.len() == 0 { return st.vp.int_val(0) }
+            if args.len() == 1 { return st.vp.int_val(wrap_i32(wrap_neg_i64(wrap_i32(val_int(st.vp, args[0]))))) }
+            let acc = wrap_i32(val_int(st.vp, args[0]))
+            for i in 1..args.len() { acc = wrap_i32(wrap_sub_i64(acc, wrap_i32(val_int(st.vp, args[i])))) }
+            st.vp.int_val(acc)
+        }
+        "*" | "unchecked-multiply" => {
             let has_f = false
             for i in 0..args.len() { if val_is_float(st.vp, args[i]) { has_f = true } }
             if has_f {
@@ -3504,7 +3794,12 @@ priv fn call_builtin_cat3(
                 return st.vp.add(cljs_ts.clj_val.ValKind.Float { val: acc, raw: "$acc" })
             }
             let acc: i64 = 1
-            for i in 0..args.len() { acc *= val_int(st.vp, args[i]) }
+            for i in 0..args.len() { acc = wrap_mul_i64(acc, val_int(st.vp, args[i])) }
+            st.vp.int_val(acc)
+        }
+        "unchecked-multiply-int" => {
+            let acc: i64 = 1
+            for i in 0..args.len() { acc = wrap_i32(wrap_mul_i64(acc, wrap_i32(val_int(st.vp, args[i])))) }
             st.vp.int_val(acc)
         }
         "/" => {
@@ -3533,8 +3828,8 @@ priv fn call_builtin_cat3(
                 let acc_i = val_int(st.vp, args[0])
                 for i in 1..args.len() {
                     let di = val_int(st.vp, args[i])
-                    if acc_i % di == 0 {
-                        acc_i = acc_i / di
+                    if safe_rem_i64(acc_i, di) == 0 {
+                        acc_i = safe_div_i64(acc_i, di)
                     } else {
                         exact = false
                         break
@@ -3560,7 +3855,7 @@ priv fn call_builtin_cat3(
                 let qf = qi.to_f64()
                 return st.vp.add(cljs_ts.clj_val.ValKind.Float { val: qf, raw: "$qf" })
             }
-            st.vp.int_val(val_int(st.vp, args[0]) / val_int(st.vp, args[1]))
+            st.vp.int_val(safe_div_i64(val_int(st.vp, args[0]), val_int(st.vp, args[1])))
         }
         "rem" | "mod" => {
             if args.len() < 2 { return st.vp.int_val(0) }
@@ -3581,15 +3876,77 @@ priv fn call_builtin_cat3(
             }
             let d = val_int(st.vp, args[1])
             let n = val_int(st.vp, args[0])
-            let r = n % d
+            let r = safe_rem_i64(n, d)
             if raw_name == "mod" && r != 0 && ((r < 0) != (d < 0)) {
-                st.vp.int_val(r + d)
+                st.vp.int_val(wrap_add_i64(r, d))
             } else {
                 st.vp.int_val(r)
             }
         }
-        "inc" => st.vp.int_val(if args.len() >= 1 { val_int(st.vp, args[0]) + 1 } else { 1i64 })
-        "dec" => st.vp.int_val(if args.len() >= 1 { val_int(st.vp, args[0]) - 1 } else { -1i64 })
+        "inc" | "unchecked-inc" => st.vp.int_val(if args.len() >= 1 { wrap_add_i64(val_int(st.vp, args[0]), 1) } else { 1i64 })
+        "unchecked-inc-int" => st.vp.int_val(if args.len() >= 1 { wrap_i32(wrap_add_i64(wrap_i32(val_int(st.vp, args[0])), 1)) } else { 1i64 })
+        "dec" | "unchecked-dec" => st.vp.int_val(if args.len() >= 1 { wrap_sub_i64(val_int(st.vp, args[0]), 1) } else { -1i64 })
+        "unchecked-dec-int" => st.vp.int_val(if args.len() >= 1 { wrap_i32(wrap_sub_i64(wrap_i32(val_int(st.vp, args[0])), 1)) } else { -1i64 })
+        "bit-and" => {
+            if args.len() == 0 { return st.vp.int_val(-1i64) }
+            let acc = val_int(st.vp, args[0])
+            for i in 1..args.len() { acc = acc & val_int(st.vp, args[i]) }
+            st.vp.int_val(acc)
+        }
+        "bit-or" => {
+            if args.len() == 0 { return st.vp.int_val(0i64) }
+            let acc = val_int(st.vp, args[0])
+            for i in 1..args.len() { acc = acc | val_int(st.vp, args[i]) }
+            st.vp.int_val(acc)
+        }
+        "bit-xor" => {
+            if args.len() == 0 { return st.vp.int_val(0i64) }
+            let acc = val_int(st.vp, args[0])
+            for i in 1..args.len() { acc = acc ^ val_int(st.vp, args[i]) }
+            st.vp.int_val(acc)
+        }
+        "bit-not" => st.vp.int_val(if args.len() >= 1 { ((val_int(st.vp, args[0]).to_u64()) ^ 0xFFFF_FFFF_FFFF_FFFFu64).to_i64() } else { -1i64 })
+        "bit-and-not" => {
+            if args.len() == 0 { return st.vp.int_val(0i64) }
+            let acc = val_int(st.vp, args[0]).to_u64()
+            for i in 1..args.len() { acc = acc & ((val_int(st.vp, args[i]).to_u64()) ^ 0xFFFF_FFFF_FFFF_FFFFu64) }
+            st.vp.int_val(acc.to_i64())
+        }
+        "bit-shift-left" => {
+            if args.len() < 2 { return st.vp.int_val(0i64) }
+            let sh = (val_int(st.vp, args[1]).to_u64()) & 63u64
+            st.vp.int_val(((val_int(st.vp, args[0]).to_u64()) << sh).to_i64())
+        }
+        "bit-shift-right" => {
+            if args.len() < 2 { return st.vp.int_val(0i64) }
+            let sh = (val_int(st.vp, args[1]).to_u64()) & 63u64
+            st.vp.int_val(val_int(st.vp, args[0]) >> sh.to_i64())
+        }
+        "unsigned-bit-shift-right" => {
+            if args.len() < 2 { return st.vp.int_val(0i64) }
+            let sh = (val_int(st.vp, args[1]).to_u64()) & 63u64
+            st.vp.int_val(((val_int(st.vp, args[0]).to_u64()) >> sh).to_i64())
+        }
+        "bit-clear" => {
+            if args.len() < 2 { return st.vp.int_val(0i64) }
+            let sh = (val_int(st.vp, args[1]).to_u64()) & 63u64
+            st.vp.int_val(((val_int(st.vp, args[0]).to_u64()) & ((1u64 << sh) ^ 0xFFFF_FFFF_FFFF_FFFFu64)).to_i64())
+        }
+        "bit-set" => {
+            if args.len() < 2 { return st.vp.int_val(0i64) }
+            let sh = (val_int(st.vp, args[1]).to_u64()) & 63u64
+            st.vp.int_val(((val_int(st.vp, args[0]).to_u64()) | (1u64 << sh)).to_i64())
+        }
+        "bit-flip" => {
+            if args.len() < 2 { return st.vp.int_val(0i64) }
+            let sh = (val_int(st.vp, args[1]).to_u64()) & 63u64
+            st.vp.int_val(((val_int(st.vp, args[0]).to_u64()) ^ (1u64 << sh)).to_i64())
+        }
+        "bit-test" => {
+            if args.len() < 2 { return st.vp.bool_val(false) }
+            let sh = (val_int(st.vp, args[1]).to_u64()) & 63u64
+            st.vp.bool_val((((val_int(st.vp, args[0]).to_u64()) >> sh) & 1u64) != 0u64)
+        }
         "max" => {
             if args.len() == 0 { return st.vp.int_val(0) }
             let m = val_int(st.vp, args[0])
@@ -3604,9 +3961,25 @@ priv fn call_builtin_cat3(
         }
         "abs" => {
             let v = if args.len() >= 1 { val_int(st.vp, args[0]) } else { 0i64 }
-            st.vp.int_val(if v < 0 { -v } else { v })
+            st.vp.int_val(if v < 0 { wrap_neg_i64(v) } else { v })
         }
-        "int" | "long" => st.vp.int_val(if args.len() >= 1 { val_int(st.vp, args[0]) } else { 0i64 })
+        "int" | "unchecked-int" => st.vp.int_val(if args.len() >= 1 { wrap_i32(val_int(st.vp, args[0])) } else { 0i64 })
+        "long" | "unchecked-long" => st.vp.int_val(if args.len() >= 1 { val_int(st.vp, args[0]) } else { 0i64 })
+        "short" | "unchecked-short" => st.vp.int_val(if args.len() >= 1 { wrap_i16(val_int(st.vp, args[0])) } else { 0i64 })
+        "byte" | "unchecked-byte" => st.vp.int_val(if args.len() >= 1 { wrap_i8(val_int(st.vp, args[0])) } else { 0i64 })
+        "double" | "float" => {
+            let fv = if args.len() >= 1 { val_f64(st.vp, args[0]) } else { 0.0 }
+            st.vp.add(cljs_ts.clj_val.ValKind.Float { val: fv, raw: "$fv" })
+        }
+        "num" => {
+            if args.len() == 0 {
+                st.vp.int_val(0i64)
+            } else if st.vp.nodes[args[0].to_u64()].kind is .Float { .. } {
+                args[0]
+            } else {
+                st.vp.int_val(val_int(st.vp, args[0]))
+            }
+        }
         "<" => {
             for i in 1..args.len() {
                 if !val_num_lt(st.vp, args[i - 1], args[i]) { return st.vp.bool_val(false) }
@@ -4429,6 +4802,22 @@ priv fn call_builtin_cat5(
             for i in n..xs.len() { out.push(xs[i]) }
             st.vp.list(move out)
         }
+        "nthnext" | "nthrest" => {
+            if args.len() < 2 {
+                return if raw_name == "nthnext" { st.vp.nil() } else { st.vp.list([]) }
+            }
+            let xs = cljs_ts.clj_val.to_seq_vec(mut st.vp, args[0])
+            let n_i = val_int(st.vp, args[1])
+            let n = if n_i > 0 { n_i.to_u64() } else { 0u64 }
+            if raw_name == "nthnext" && (xs.len() == 0 || n >= xs.len()) {
+                return st.vp.nil()
+            }
+            let out: Vec<u32> = []
+            if n < xs.len() {
+                for i in n..xs.len() { out.push(xs[i]) }
+            }
+            st.vp.list(move out)
+        }
         "take-while" => {
             if args.len() < 2 { return st.vp.list([]) }
             let xs = cljs_ts.clj_val.to_seq_vec(mut st.vp, args[1])
@@ -4719,7 +5108,8 @@ priv fn classify_builtin(raw_name: str) -> Option<(u8, FastBuiltin)> {
         // Cat 1: Host/eval & higher-order
         "identity" | "memoize" | "transient" | "persistent!" | "doall" => .Some((1u8, FastBuiltin.Identity))
         "slurp" | "spit" | "eval" | "unreduced" | "reduced" | "reduced?" |
-        "find-ns" | "the-ns" | "require" | "pr" | "print" | "println" | "prn" | "re-matches" | "re-find" |
+        "find-ns" | "the-ns" | "resolve" | "ns-resolve" | "macroexpand-1" | "macroexpand" |
+        "require" | "pr" | "print" | "println" | "prn" | "re-matches" | "re-find" |
         "constantly" | "complement" | "partial" | "comp" | "juxt" | "fnil" |
         "some-fn" | "every-pred" | "apply" => .Some((1u8, FastBuiltin.Generic))
         // Cat 2: Equality & type predicates
@@ -4757,7 +5147,13 @@ priv fn classify_builtin(raw_name: str) -> Option<(u8, FastBuiltin)> {
         ">" => .Some((3u8, FastBuiltin.Gt))
         ">=" => .Some((3u8, FastBuiltin.Ge))
         "==" => .Some((3u8, FastBuiltin.NumEq))
-        "quot" | "rem" | "mod" | "max" | "min" | "abs" | "int" | "long" |
+        "quot" | "rem" | "mod" | "max" | "min" | "abs" | "int" | "long" | "short" | "byte" | "double" | "float" | "num" |
+        "bit-and" | "bit-or" | "bit-xor" | "bit-not" | "bit-and-not" | "bit-clear" | "bit-set" |
+        "bit-flip" | "bit-test" | "bit-shift-left" | "bit-shift-right" | "unsigned-bit-shift-right" |
+        "unchecked-add" | "unchecked-add-int" | "unchecked-subtract" | "unchecked-subtract-int" |
+        "unchecked-multiply" | "unchecked-multiply-int" | "unchecked-inc" | "unchecked-inc-int" |
+        "unchecked-dec" | "unchecked-dec-int" | "unchecked-negate" | "unchecked-negate-int" |
+        "unchecked-int" | "unchecked-long" | "unchecked-short" | "unchecked-byte" |
         "str" | "pr-str" | "print-str" | "format" | "subs" | "name" |
         "namespace" | "keyword" | "symbol" | "gensym" => .Some((3u8, FastBuiltin.Generic))
         // Cat 4: Collections, seq accessors, maps/sets
@@ -4784,7 +5180,7 @@ priv fn classify_builtin(raw_name: str) -> Option<(u8, FastBuiltin)> {
         "deref" => .Some((5u8, FastBuiltin.Deref))
         "concat" | "reverse" | "distinct" | "distinct?" | "interpose" |
         "map" | "mapv" | "mapcat" | "map-indexed" | "filter" | "filterv" | "remove" |
-        "keep" | "keep-indexed" | "take" | "drop" | "take-while" | "drop-while" |
+        "keep" | "keep-indexed" | "take" | "drop" | "nthnext" | "nthrest" | "take-while" | "drop-while" |
         "take-nth" | "split-with" | "partition" | "partition-all" | "repeat" | "range" |
         "some" | "every?" | "not-any?" | "not-every?" | "reduce" | "reduce-kv" |
         "dorun" | "run!" | "meta" | "with-meta" | "vary-meta" |
@@ -5162,6 +5558,37 @@ priv fn eval_list_expr(
                 } else {
                     ("clojure.core", head_sym.clone())
                 }
+            }
+
+            if (rns == "Long" || rns == "java.lang.Long" || rns == "Integer" || rns == "java.lang.Integer") && rname == "bitCount" {
+                let v = if items.len() >= 2 {
+                    let ev = eval_expr(mut env, cp, mut st, cur_ns, pool_idx, items[1], locals)?
+                    val_int(st.vp, ev)
+                } else {
+                    0i64
+                }
+                let mask = if rns == "Integer" || rns == "java.lang.Integer" {
+                    (v.to_u64()) & 0xFFFF_FFFFu64
+                } else {
+                    v.to_u64()
+                }
+                let cnt: i64 = 0
+                let cur = mask
+                while cur != 0u64 {
+                    cnt += (cur & 1u64).to_i64()
+                    cur = cur >> 1
+                }
+                return st.vp.int_val(cnt)
+            }
+            if (rns == "System" || rns == "java.lang.System") && (rname == "getProperty" || rname == "getenv") {
+                let evaled: Vec<u32> = Vec.with_capacity(items.len() - 1)
+                for i in 1..items.len() {
+                    evaled.push(eval_expr(mut env, cp, mut st, cur_ns, pool_idx, items[i], locals)?)
+                }
+                if rname == "getProperty" {
+                    return if evaled.len() >= 2 { evaled[1] } else { st.vp.nil() }
+                }
+                return if evaled.len() == 0 { st.vp.map([]) } else { st.vp.nil() }
             }
 
             if get_loaded_ns(env, cur_ns, st.cljs_mode) is .Some(mns) {
@@ -6908,15 +7335,15 @@ priv fn eval_builtin1_fast(
     match fast {
         .Inc => {
             if st.vp.nodes[v0.to_u64()].kind is .Int { val } {
-                return st.vp.int_val(val + 1i64)
+                return st.vp.int_val(wrap_add_i64(val, 1i64))
             }
-            return st.vp.int_val(val_int(st.vp, v0) + 1i64)
+            return st.vp.int_val(wrap_add_i64(val_int(st.vp, v0), 1i64))
         }
         .Dec => {
             if st.vp.nodes[v0.to_u64()].kind is .Int { val } {
-                return st.vp.int_val(val - 1i64)
+                return st.vp.int_val(wrap_sub_i64(val, 1i64))
             }
-            return st.vp.int_val(val_int(st.vp, v0) - 1i64)
+            return st.vp.int_val(wrap_sub_i64(val_int(st.vp, v0), 1i64))
         }
         .Not => return if st.vp.is_truthy(v0) { cljs_ts.clj_val.VAL_FALSE } else { cljs_ts.clj_val.VAL_TRUE }
         .BooleanCast => return if st.vp.is_truthy(v0) { cljs_ts.clj_val.VAL_TRUE } else { cljs_ts.clj_val.VAL_FALSE }
@@ -6998,7 +7425,7 @@ priv fn eval_builtin1_fast(
             if st.vp.nodes[v0.to_u64()].kind is .Int { .. } { return v0 }
         }
         .Sub => {
-            if st.vp.nodes[v0.to_u64()].kind is .Int { val } { return st.vp.int_val(-val) }
+            if st.vp.nodes[v0.to_u64()].kind is .Int { val } { return st.vp.int_val(wrap_neg_i64(val)) }
         }
         _ => ()
     }
@@ -7019,17 +7446,17 @@ priv fn eval_builtin2_fast(
     match fast {
         .Add => {
             if (st.vp.nodes[v0.to_u64()].kind is .Int { val: a }) && (st.vp.nodes[v1.to_u64()].kind is .Int { val: b }) {
-                return st.vp.int_val(a + b)
+                return st.vp.int_val(wrap_add_i64(a, b))
             }
         }
         .Sub => {
             if (st.vp.nodes[v0.to_u64()].kind is .Int { val: a }) && (st.vp.nodes[v1.to_u64()].kind is .Int { val: b }) {
-                return st.vp.int_val(a - b)
+                return st.vp.int_val(wrap_sub_i64(a, b))
             }
         }
         .Mul => {
             if (st.vp.nodes[v0.to_u64()].kind is .Int { val: a }) && (st.vp.nodes[v1.to_u64()].kind is .Int { val: b }) {
-                return st.vp.int_val(a * b)
+                return st.vp.int_val(wrap_mul_i64(a, b))
             }
         }
         .Lt => return if val_num_lt(st.vp, v0, v1) { cljs_ts.clj_val.VAL_TRUE } else { cljs_ts.clj_val.VAL_FALSE }
@@ -7088,7 +7515,7 @@ priv fn eval_builtin3_fast(
             if (st.vp.nodes[v0.to_u64()].kind is .Int { val: a }) &&
                (st.vp.nodes[v1.to_u64()].kind is .Int { val: b }) &&
                (st.vp.nodes[v2.to_u64()].kind is .Int { val: c }) {
-                return st.vp.int_val(a + b + c)
+                return st.vp.int_val(wrap_add_i64(wrap_add_i64(a, b), c))
             }
         }
         .Assoc => {
@@ -8022,6 +8449,139 @@ priv fn make_cljs_amp_env(mut vp: cljs_ts.clj_val.ValPool, caller_ns: str, is_de
     let k_mode = vp.kw("shadow.build", "mode")
     let v_mode = vp.kw("", if is_dev { "dev" } else { "release" })
     vp.map([k_ns, ns_map, k_mode, v_mode])
+}
+
+priv fn maybe_load_assert_expr_ns(
+    mut env: MacroEnv,
+    cp: cljs_ts.classpath.Classpath,
+    ns: str,
+) needs { std.sys.Fs } {
+    if ns.is_empty() || ns == "cljs.core" || ns == "clojure.core" ||
+       ns == "cljs.test" || ns == "clojure.test" || ns == "cljs.test$$macros" ||
+       env.loaded.contains(ns) || env.missing.contains(ns) || env.checked_assert_expr_ns.contains(ns) {
+        return
+    }
+    let _ = env.checked_assert_expr_ns.insert(ns.clone())
+    let .Some(src) = read_macro_source(mut env, cp, ns) else { return }
+    if src.contains("assert-expr") {
+        let _ = parse_and_store_ns(mut env, ns, src, false)
+    }
+}
+
+pub fn MacroEnv.preload_assert_expr_namespaces(
+    mut env: MacroEnv,
+    cp: cljs_ts.classpath.Classpath,
+    _cur_ns: str,
+    decl: cljs_ts.ns_graph.NsDecl,
+) needs { std.sys.Fs } {
+    for i in 0..decl.require_macros.len() {
+        maybe_load_assert_expr_ns(mut env, cp, decl.require_macros[i])
+    }
+}
+
+pub fn MacroEnv.expand_test_assert_expr(
+    mut env: MacroEnv,
+    cp: cljs_ts.classpath.Classpath,
+    caller_ns: str,
+    pred_head: str,
+    resolved_pred_fq: str,
+    msg_id: u32,
+    assert_form_id: u32,
+    mut caller_pool: cljs_ts.edn.FormPool,
+    mut gensym_counter: u64,
+) -> Option<u32> needs { std.sys.Fs } fails { MacroEvalError } {
+    if env.test_assert_exprs.len() == 0 || pred_head.is_empty() {
+        return .None
+    }
+    let entry_opt: Option<(str, str)> = if env.test_assert_exprs.lookup(pred_head) is .Some(p) {
+        .Some((p.0.clone(), p.1.clone()))
+    } else if !resolved_pred_fq.is_empty() && resolved_pred_fq != pred_head {
+        env.test_assert_exprs.lookup(resolved_pred_fq)
+    } else {
+        .None
+    }
+    let .Some((def_ns, fn_key)) = entry_opt else { return .None }
+    let arity_pref: u64 = if env.loaded.get_view(def_ns) is .Some(mns) {
+        if mns.fns.get_view(fn_key) is .Some(fdef) {
+            if fdef.arities.len() > 0 && !fdef.arities[0].has_rest && fdef.arities[0].params.len() == 2 {
+                2u64
+            } else {
+                3u64
+            }
+        } else {
+            return .None
+        }
+    } else {
+        return .None
+    }
+
+    let macro_fq = "$def_ns/assert-expr($pred_head)"
+    let is_dev = env.build_mode_dev
+    let st = take_eval_state(mut env, caller_ns, macro_fq, false, gensym_counter, 100_000, 128, false)
+    let span = caller_pool.span_of(assert_form_id)
+    let amp_env = make_cljs_amp_env(mut st.vp, caller_ns, is_dev)
+    let msg_val = cljs_ts.clj_val.form_to_val(caller_pool, msg_id, mut st.vp, false)
+    let form_val = cljs_ts.clj_val.form_to_val(caller_pool, assert_form_id, mut st.vp, true)
+    let ns_sym = intern_ir_sym(mut env, def_ns)
+    let fn_sym = intern_ir_sym(mut env, fn_key)
+    let arg_start = st.arg_buf.len()
+    if arity_pref == 2u64 {
+        st.arg_buf.push(msg_val)
+        st.arg_buf.push(form_val)
+    } else {
+        st.arg_buf.push(amp_env)
+        st.arg_buf.push(msg_val)
+        st.arg_buf.push(form_val)
+    }
+    let out_res: Result<u32, MacroEvalError> = try {
+        .Ok(invoke_ns_fn_by_sym_from_arg_buf(mut env, cp, mut st, ns_sym, fn_sym, arg_start, arity_pref)?)
+    } catch {
+        EvalAbort.HostError { offending, message } => {
+            .Err(MacroEvalError { macro_fq: macro_fq.clone(), offending, message })
+        }
+        EvalAbort.BudgetExceeded { message } => {
+            .Err(MacroEvalError { macro_fq: macro_fq.clone(), offending: macro_fq.clone(), message })
+        }
+        EvalAbort.Thrown { msg, .. } => {
+            .Err(MacroEvalError {
+                macro_fq: macro_fq.clone()
+                offending: macro_fq.clone()
+                message: "exception thrown during cljs.test/assert-expr expansion of $pred_head: $msg"
+            })
+        }
+        EvalAbort.Recur => {
+            .Err(MacroEvalError {
+                macro_fq: macro_fq.clone()
+                offending: "recur"
+                message: "unguarded recur outside loop/fn in $macro_fq"
+            })
+        }
+    }
+    let out_val = match move out_res {
+        .Ok(v) => v
+        .Err(err) => {
+            recycle_eval_state(mut env, move st)
+            fail move err
+        }
+    }
+    gensym_counter = st.gensym_counter
+    let out_budget: u64 = 200_000
+    let form_res: Result<u32, MacroEvalError> = try {
+        .Ok(cljs_ts.clj_val.val_to_form_bounded(st.vp, out_val, mut caller_pool, span, mut out_budget)?)
+    } catch {
+        cljs_ts.clj_val.FormBudgetError { .. } => {
+            .Err(MacroEvalError {
+                macro_fq
+                offending: pred_head.clone()
+                message: "cljs.test/assert-expr output form budget exceeded (200000 forms)"
+            })
+        }
+    }
+    recycle_eval_state(mut env, move st)
+    match move form_res {
+        .Ok(fid) => .Some(fid)
+        .Err(err) => fail move err
+    }
 }
 
 pub fn MacroEnv.expand_macro_call(
@@ -9889,5 +10449,332 @@ test "MacroEnv handles UTF-8 and capture groups in re-find/re-matches, bounds cy
             MacroEvalError { message, .. } => message
         }
         assert !hex_re_err.is_empty()
+    }
+}
+
+test "syntax-quote full cljs.core symbols, num/resolve/macroexpand-1/System.getProperty built-ins, and cljs.test/assert-expr extensions" {
+    provide { std.sys.MemFs } {
+        let root = "/proj_sq_builtins_assert"
+        std.sys.Fs.make_dir_all("$root/src/acme")?
+        std.sys.Fs.write_atomic(
+            "$root/src/acme/bits.cljc",
+            """
+            (ns acme.bits
+              (:refer-clojure :exclude [aget]))
+
+            (defn aget [arr i] (nth arr i))
+
+            (defmacro half-and-wrap [x arr]
+              `[(unsigned-bit-shift-right ~x 1)
+                (bit-and ~x 31)
+                (clj->js {:v (aget ~arr 0)})])
+
+            (defmacro probe-clj-builtins [x]
+              (let [zero-n (num 0)
+                    dbl-n  (double 4)
+                    res-core (or (some->> 'map resolve meta :ns str) "fallback")
+                    res-unk  (or (some->> 'not-a-core-method resolve meta :ns str) "clojure.core")
+                    me-rec   (first (macroexpand-1 '(defrecord Sample [a])))
+                    dbg-prop (System/getProperty "acme.debug")
+                    def-prop (System/getProperty "acme.mode" "release-default")
+                    env-val  (System/getenv "ACME_FLAG")
+                    nn-hit   (vec (nthnext [10 20 30 40] 2))
+                    nr-empty (nthrest [10 20] 5)]
+                {:zero zero-n
+                 :dbl dbl-n
+                 :res-core res-core
+                 :res-unk res-unk
+                 :me-head (str me-rec)
+                 :dbg-nil (nil? dbg-prop)
+                 :def-prop def-prop
+                 :env-nil (nil? env-val)
+                 :nn-hit nn-hit
+                 :nr-empty (empty? nr-empty)
+                 :expr `(+ ~zero-n ~x)}))
+
+            (defmacro bad-sys-clock []
+              (System/nanoTime))
+            """,
+        )?
+        std.sys.Fs.write_atomic(
+            "$root/src/acme/test_ext.cljc",
+            """
+            (ns acme.test-ext
+              (:require [cljs.test :as t])
+              #?(:cljs (:require-macros [acme.test-ext])))
+
+            #?(:clj
+               (defmethod t/assert-expr 'thrown-exact? [menv msg form]
+                 (let [[_ expected & body] form]
+                   `(try
+                      ~@body
+                      (t/do-report {:type :fail :message ~msg :expected '~form :actual nil})
+                      (catch :default e#
+                        (if (= ~expected (.-message e#))
+                          (t/do-report {:type :pass :message ~msg :expected '~form :actual e#})
+                          (t/do-report {:type :fail :message ~msg :expected '~form :actual e#}))
+                        e#)))))
+            """,
+        )?
+        let sample_src = """
+        (ns acme.sample-test
+          (:require [cljs.test :as t :refer [deftest is]]
+                    [acme.test-ext]))
+
+        (deftest check-custom
+          (is (thrown-exact? "boom" (throw (js/Error. "boom")))))
+        """
+        std.sys.Fs.write_atomic("$root/src/acme/sample_test.cljs", sample_src)?
+
+        let cp = cljs_ts.classpath.Classpath.from_entries(root, ["src"])
+        let env = MacroEnv.new(root, [], Set.new())
+        let pool = cljs_ts.edn.FormPool.new()
+        let forms = cljs_ts.reader.read_all("(half-and-wrap 48 xs) (probe-clj-builtins 7) (bad-sys-clock)", 1, ["cljs"], mut pool)?
+        let g: u64 = 0
+
+        let out_sq = env.expand_macro_call(cp, "acme.bits", "half-and-wrap", "acme.caller", mut pool, forms[0], mut g)?
+        let sq_s = pool.pr_str(out_sq)
+        assert sq_s.contains("cljs.core/unsigned-bit-shift-right")
+        assert !sq_s.contains("acme.bits/unsigned-bit-shift-right")
+        assert sq_s.contains("cljs.core/bit-and")
+        assert sq_s.contains("cljs.core/clj->js")
+        assert sq_s.contains("acme.bits/aget")
+
+        let out_bi = env.expand_macro_call(cp, "acme.bits", "probe-clj-builtins", "acme.caller", mut pool, forms[1], mut g)?
+        let bi_s = pool.pr_str(out_bi)
+        assert bi_s.contains(":zero 0")
+        assert bi_s.contains(":res-core \"cljs.core\"") || bi_s.contains(":res-core \"clojure.core\"")
+        assert bi_s.contains(":res-unk \"clojure.core\"")
+        assert bi_s.contains(":me-head \"defrecord\"")
+        assert bi_s.contains(":dbg-nil true")
+        assert bi_s.contains(":def-prop \"release-default\"")
+        assert bi_s.contains(":env-nil true")
+        assert bi_s.contains(":nn-hit [30 40]")
+        assert bi_s.contains(":nr-empty true")
+
+        let clock_err = try {
+            let _ = env.expand_macro_call(cp, "acme.bits", "bad-sys-clock", "acme.caller", mut pool, forms[2], mut g)?
+            ""
+        } catch {
+            MacroEvalError { message, .. } => message
+        }
+        assert clock_err.contains("System/nanoTime")
+
+        // Analyze acme.test-ext first (just as topological compilation does), then acme.sample-test
+        let ext_txt = std.sys.Fs.read_text("$root/src/acme/test_ext.cljc")?
+        let ext_pool = cljs_ts.edn.FormPool.new()
+        let ext_forms = cljs_ts.reader.read_all(ext_txt, 1, ["cljs"], mut ext_pool)?
+        let ext_decl = cljs_ts.ns_graph.parse_ns_decl(ext_pool, ext_forms, "acme.test-ext")
+        let cfg = cljs_ts.project_config.ProjectConfig.default()
+        let ext_ir = cljs_ts.analyzer.analyze_unit_with_env(
+            cljs_ts.ns_graph.ParsedUnit {
+                ns: "acme.test-ext"
+                rel_path: "acme/test_ext.cljc"
+                source_hash: 0
+                decl: ext_decl
+                pool: ext_pool
+                forms: ext_forms
+            },
+            cfg,
+            cp,
+            mut env,
+        )
+        assert ext_ir.diagnostics.len() == 0
+
+        let t_pool = cljs_ts.edn.FormPool.new()
+        let t_forms = cljs_ts.reader.read_all(sample_src, 2, ["cljs"], mut t_pool)?
+        let t_decl = cljs_ts.ns_graph.parse_ns_decl(t_pool, t_forms, "acme.sample-test")
+        let t_ir = cljs_ts.analyzer.analyze_unit_with_env(
+            cljs_ts.ns_graph.ParsedUnit {
+                ns: "acme.sample-test"
+                rel_path: "acme/sample_test.cljs"
+                source_hash: 0
+                decl: t_decl
+                pool: t_pool
+                forms: t_forms
+            },
+            cfg,
+            cp,
+            mut env,
+        )
+        assert t_ir.diagnostics.len() == 0
+        let t_js = cljs_ts.js_codegen.emit_module_js(t_ir, Set.new(), "acme.sample_test.js", false).js
+        assert !t_js.contains("thrown_exact_QMARK_")
+        assert t_js.contains("do_report")
+    }
+}
+
+test ".cljs units without :require-macros do not implicitly load sibling .clj JVM macros, and numeric Long/Integer constants evaluate" {
+    provide { std.sys.MemFs } {
+        let root = "/mem/cljs_sibling_clj_guard"
+        std.sys.Fs.make_dir_all("$root/src/acme")?
+        std.sys.Fs.write_atomic(
+            "$root/src/acme/rng.clj",
+            """
+            (ns acme.rng)
+            (defmacro ^:private mix [x]
+              (JvmOnlyRngClass/explode x))
+            """,
+        )?
+        let cljs_rng_src = """
+        (ns acme.rng
+          (:refer-clojure :exclude [unsigned-bit-shift-right]))
+
+        (defn ^:private unsigned-bit-shift-right [x n] (bit-shift-right x n))
+        (defn ^:private mix [x] (unsigned-bit-shift-right (+ x 1) 1))
+        (defn ^:export next-val [seed] (mix seed))
+        """
+        std.sys.Fs.write_atomic("$root/src/acme/rng.cljs", cljs_rng_src)?
+        std.sys.Fs.write_atomic(
+            "$root/src/acme/bounds.cljc",
+            """
+            (ns acme.bounds)
+            #?(:clj
+               (defmacro numeric-limits [x]
+                 {:big (> x Long/MAX_VALUE)
+                  :min-long Long/MIN_VALUE
+                  :max-int Integer/MAX_VALUE
+                  :min-int Integer/MIN_VALUE
+                  :bits (Long/bitCount 0xF0F)}))
+            """,
+        )?
+
+        let cp = cljs_ts.classpath.Classpath.from_entries(root, ["src"])
+        let env = MacroEnv.new(root, [], Set.new())
+        let cfg = cljs_ts.project_config.ProjectConfig.default()
+
+        let rng_pool = cljs_ts.edn.FormPool.new()
+        let rng_forms = cljs_ts.reader.read_all(cljs_rng_src, 1, ["cljs"], mut rng_pool)?
+        let rng_decl = cljs_ts.ns_graph.parse_ns_decl(rng_pool, rng_forms, "acme.rng")
+        let rng_ir = cljs_ts.analyzer.analyze_unit_with_env(
+            cljs_ts.ns_graph.ParsedUnit {
+                ns: "acme.rng"
+                rel_path: "acme/rng.cljs"
+                source_hash: 0
+                decl: rng_decl
+                pool: rng_pool
+                forms: rng_forms
+            },
+            cfg,
+            cp,
+            mut env,
+        )
+        assert rng_ir.diagnostics.len() == 0
+
+        let b_pool = cljs_ts.edn.FormPool.new()
+        let b_forms = cljs_ts.reader.read_all("(numeric-limits 42)", 2, ["cljs"], mut b_pool)?
+        let g: u64 = 0
+        let out_b = env.expand_macro_call(cp, "acme.bounds", "numeric-limits", "acme.caller", mut b_pool, b_forms[0], mut g)?
+        let bs = b_pool.pr_str(out_b)
+        assert bs.contains(":big false")
+        assert bs.contains(":min-long -9223372036854775808")
+        assert bs.contains(":max-int 2147483647")
+        assert bs.contains(":min-int -2147483648")
+        assert bs.contains(":bits 8")
+    }
+}
+
+test "cljs.test/assert-expr preserves qualified predicate namespace identity, and 32-bit unchecked-*-int wraps at i32" {
+    provide { std.sys.MemFs } {
+        let root = "/mem/assert_expr_ns_and_i32"
+        std.sys.Fs.make_dir_all("$root/src/acme")?
+        std.sys.Fs.write_atomic(
+            "$root/src/acme/alpha.cljc",
+            """
+            (ns acme.alpha
+              (:require [cljs.test :as t]))
+            #?(:clj
+               (defmethod t/assert-expr 'acme.alpha/check? [_ msg form]
+                 `(t/do-report {:type :pass :message ~msg :expected '~form :actual :from-alpha})))
+            """,
+        )?
+        std.sys.Fs.write_atomic(
+            "$root/src/acme/beta.cljc",
+            """
+            (ns acme.beta
+              (:require [cljs.test :as t]))
+            #?(:clj
+               (defmethod t/assert-expr 'acme.beta/check? [_ msg form]
+                 `(t/do-report {:type :pass :message ~msg :expected '~form :actual :from-beta})))
+            """,
+        )?
+        std.sys.Fs.write_atomic(
+            "$root/src/acme/int32_math.cljc",
+            """
+            (ns acme.int32-math)
+            #?(:clj
+               (defmacro probe-int-widths []
+                 {:inc32 (unchecked-inc-int 2147483647)
+                  :dec32 (unchecked-dec-int -2147483648)
+                  :add32 (unchecked-add-int 2147483647 1)
+                  :sub32 (unchecked-subtract-int -2147483648 1)
+                  :mul32 (unchecked-multiply-int 65536 65536)
+                  :neg32 (unchecked-negate-int -2147483648)
+                  :cast32 (int 4294967295)
+                  :inc64 (inc 9223372036854775807)
+                  :dec64 (dec -9223372036854775808)
+                  :add3Wrap (+ 9223372036854775807 1 0)
+                  :absMin (abs -9223372036854775808)
+                  :quotMin (quot -9223372036854775808 -1)
+                  :remMin (rem -9223372036854775808 -1)}))
+            """,
+        )?
+        let caller_src = """
+        (ns acme.caller-test
+          (:require [cljs.test :refer [deftest is]])
+          (:require-macros [acme.alpha :as a]
+                           [acme.beta :as b]))
+        (defn gamma-check [x] x)
+        (deftest verify-isolated-assert-exprs
+          (is (a/check? 1))
+          (is (b/check? 2))
+          (is (gamma/check? 3)))
+        """
+        std.sys.Fs.write_atomic("$root/src/acme/caller_test.cljs", caller_src)?
+
+        let cp = cljs_ts.classpath.Classpath.from_entries(root, ["src"])
+        let env = MacroEnv.new(root, [], Set.new())
+        let cfg = cljs_ts.project_config.ProjectConfig.default()
+
+        let c_pool = cljs_ts.edn.FormPool.new()
+        let c_forms = cljs_ts.reader.read_all(caller_src, 1, ["cljs"], mut c_pool)?
+        let c_decl = cljs_ts.ns_graph.parse_ns_decl(c_pool, c_forms, "acme.caller-test")
+        let c_ir = cljs_ts.analyzer.analyze_unit_with_env(
+            cljs_ts.ns_graph.ParsedUnit {
+                ns: "acme.caller-test"
+                rel_path: "acme/caller_test.cljs"
+                source_hash: 0
+                decl: c_decl
+                pool: c_pool
+                forms: c_forms
+            },
+            cfg,
+            cp,
+            mut env,
+        )
+        assert c_ir.diagnostics.len() == 0
+        let c_js = cljs_ts.js_codegen.emit_module_js(c_ir, Set.new(), "acme.caller_test.js", false).js
+        assert c_js.contains("from-alpha")
+        assert c_js.contains("from-beta")
+        assert c_js.contains("ensureNs(\"gamma\").check_QMARK_")
+
+        let m_pool = cljs_ts.edn.FormPool.new()
+        let m_forms = cljs_ts.reader.read_all("(probe-int-widths)", 2, ["cljs"], mut m_pool)?
+        let g: u64 = 0
+        let out_m = env.expand_macro_call(cp, "acme.int32-math", "probe-int-widths", "acme.caller-test", mut m_pool, m_forms[0], mut g)?
+        let ms = m_pool.pr_str(out_m)
+        assert ms.contains(":inc32 -2147483648")
+        assert ms.contains(":dec32 2147483647")
+        assert ms.contains(":add32 -2147483648")
+        assert ms.contains(":sub32 2147483647")
+        assert ms.contains(":mul32 0")
+        assert ms.contains(":neg32 -2147483648")
+        assert ms.contains(":cast32 -1")
+        assert ms.contains(":inc64 -9223372036854775808")
+        assert ms.contains(":dec64 9223372036854775807")
+        assert ms.contains(":add3Wrap -9223372036854775808")
+        assert ms.contains(":absMin -9223372036854775808")
+        assert ms.contains(":quotMin -9223372036854775808")
+        assert ms.contains(":remMin 0")
     }
 }

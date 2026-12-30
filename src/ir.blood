@@ -82,9 +82,10 @@ pub enum ExprKind {
     Case { expr: u32, clauses: Vec<CaseClause>, default_e: u32 }
     DefMulti { name: str, dispatch_fn: u32, hierarchy: u32, is_export: bool }
     DefMethod { multi: u32, dispatch_val: u32, fn_e: u32 }
-    DefProtocol { name: str, methods: Vec<str> }
+    DefProtocol { name: str, methods: Vec<str>, extend_via_meta: bool }
     DefType { name: str, fields: Vec<str>, is_record: bool, impls: Vec<ProtoImpl> }
     Reify { impls: Vec<ProtoImpl> }
+    Specify { target: u32, clone_target: bool, impls: Vec<ProtoImpl> }
     ExtendType { target_expr: u32, target_name: str, impls: Vec<ProtoImpl> }
     Binding { pairs: Vec<BindPair>, body: u32 }
     VarObj { ns: str, name: str }

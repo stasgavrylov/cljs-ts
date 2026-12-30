@@ -187,21 +187,30 @@ function hashCombine(seed, h) {
 // ---- Protocol dispatch tables ----
 const PROTO_IMPL = Object.create(null); // protoKey -> Map<ctorOrTag, methodsObj>
 const PROTO_METHOD_OWNER = Object.create(null); // methodName -> protoKey
+const PROTO_VIA_META = Object.create(null); // protoKey -> Array<Sym>
+const PROTO_METHOD_SYM = Object.create(null); // "protoKey/methodMunged" -> Sym
 const PROTO_TAG = Symbol("cljs.proto");
 
-function defProtocol(nsName, protoName, methodNames) {
+function defProtocol(nsName, protoName, methodNames, extendViaMeta) {
   const key = nsName + "/" + protoName;
   if (!PROTO_IMPL[key]) PROTO_IMPL[key] = new Map();
   const nsObj = ensureNs(nsName);
   const protoObj = { __protoKey: key, name: protoName, ns: nsName };
   nsObj[protoName] = protoObj;
+  const metaSyms = extendViaMeta ? [] : null;
   for (const m of methodNames) {
     PROTO_METHOD_OWNER[m.munged] = key;
+    if (extendViaMeta) {
+      const msym = sym(nsName, m.name);
+      PROTO_METHOD_SYM[key + "/" + m.munged] = msym;
+      metaSyms.push(msym);
+    }
     nsObj[m.munged] = function(target) {
       const args = Array.prototype.slice.call(arguments, 1);
       return protoCall(key, m.munged, target, args);
     };
   }
+  if (extendViaMeta) PROTO_VIA_META[key] = metaSyms;
   return protoObj;
 }
 
@@ -245,6 +254,16 @@ function satisfies(protoRef, x) {
   const tag = getTypeTag(x);
   if (PROTO_IMPL[key]) {
     if (PROTO_IMPL[key].has(tag)) return true;
+  }
+  if (PROTO_VIA_META[key] && x != null) {
+    const m = core.meta(x);
+    if (m != null) {
+      for (const msym of PROTO_VIA_META[key]) {
+        if (contains(m, msym)) return true;
+      }
+    }
+  }
+  if (PROTO_IMPL[key]) {
     if (tag !== "nil" && PROTO_IMPL[key].has("object") && typeof x === "object") return true;
     if (PROTO_IMPL[key].has("default")) return true;
   }
@@ -267,11 +286,29 @@ function protoCall(protoKey, methodMunged, target, args) {
     }
   }
   const table = PROTO_IMPL[key];
+  const tag = getTypeTag(target);
   if (table) {
-    const tag = getTypeTag(target);
-    const entry = table.get(tag) || (typeof target === "object" && target !== null ? table.get("object") : null) || table.get("default");
-    if (entry && entry[methodMunged]) {
-      return entry[methodMunged].apply(target, [target, ...args]);
+    const directEntry = table.get(tag);
+    if (directEntry && directEntry[methodMunged]) {
+      return directEntry[methodMunged].apply(target, [target, ...args]);
+    }
+  }
+  if (PROTO_VIA_META[key] && target != null) {
+    const m = core.meta(target);
+    if (m != null) {
+      const msym = PROTO_METHOD_SYM[key + "/" + methodMunged];
+      if (msym) {
+        const mfn = get(m, msym, NOT_FOUND);
+        if (mfn !== NOT_FOUND && mfn != null) {
+          return invoke(mfn, target, ...args);
+        }
+      }
+    }
+  }
+  if (table) {
+    const fallbackEntry = (typeof target === "object" && target !== null ? table.get("object") : null) || table.get("default");
+    if (fallbackEntry && fallbackEntry[methodMunged]) {
+      return fallbackEntry[methodMunged].apply(target, [target, ...args]);
     }
   }
   // Fallback to built-in core protocol dispatch
@@ -292,7 +329,7 @@ class Keyword {
   }
   toString() { return ":" + this.fqn; }
   _invoke(coll, notFound) {
-    return get(coll, this, notFound === undefined ? null : notFound);
+    return arguments.length >= 2 ? get(coll, this, notFound) : get(coll, this);
   }
 }
 const KW_CACHE = new Map();
@@ -308,6 +345,7 @@ class Sym {
     this.ns = ns || null;
     this.name = name;
     this.fqn = ns ? (ns + "/" + name) : name;
+    this.str = this.fqn;
     this._meta = meta || null;
     this._hash = hashStr(this.fqn) ^ 0x1b873593;
   }
@@ -401,13 +439,30 @@ const EMPTY_VEC = new PersistentVector([], null);
 function vecLit(arr) { return arr.length === 0 ? EMPTY_VEC : new PersistentVector(arr, null); }
 
 class PersistentList {
-  constructor(arr, meta) {
-    this._arr = arr;
+  constructor(arr, meta, offset) {
+    this._base = arr;
+    this._offset = offset || 0;
+    this._arrCache = this._offset === 0 ? arr : null;
     this._meta = meta || null;
     this._hash = null;
   }
-  get length() { return this._arr.length; }
-  [Symbol.iterator]() { return this._arr[Symbol.iterator](); }
+  get _arr() {
+    if (!this._arrCache) {
+      this._arrCache = this._base.slice(this._offset);
+    }
+    return this._arrCache;
+  }
+  get length() { return this._base.length - this._offset; }
+  [Symbol.iterator]() {
+    const b = this._base;
+    let i = this._offset;
+    return {
+      next() {
+        if (i >= b.length) return { done: true, value: undefined };
+        return { done: false, value: b[i++] };
+      }
+    };
+  }
 }
 const EMPTY_LIST = new PersistentList([], null);
 function listLit(arr) { return arr.length === 0 ? EMPTY_LIST : new PersistentList(arr, null); }
@@ -461,74 +516,395 @@ class Cons {
 }
 
 class MapEntry {
-  constructor(k, v) { this.key = k; this.val = v; this._arr = [k, v]; }
+  constructor(k, v, h) {
+    this.key = k;
+    this.val = v;
+    this._arr = [k, v];
+    this._hash = h || null;
+  }
   get length() { return 2; }
+  _invoke(idx, notFound) {
+    if (idx === 0) return this.key;
+    if (idx === 1) return this.val;
+    if (notFound !== undefined) return notFound;
+    throw new Error("Index out of bounds: " + idx);
+  }
   [Symbol.iterator]() { return this._arr[Symbol.iterator](); }
 }
 
-// PersistentHashMap using bucketed hash table for O(1) structural key lookup
-class PersistentMap {
-  constructor(entries, meta, cmp) {
-    this._entries = entries; // Array of [k, v]
+class RSeq {
+  constructor(v, i, meta) {
+    this.v = v;
+    this.i = i;
     this._meta = meta || null;
-    this._cmp = cmp || null;
-    this._index = null; // lazy hash -> indices
     this._hash = null;
   }
-  _buildIndex() {
-    if (this._index) return this._index;
-    const idx = new Map();
-    for (let i = 0; i < this._entries.length; i++) {
-      const h = hash(this._entries[i][0]);
-      let b = idx.get(h);
-      if (!b) { b = [i]; idx.set(h, b); } else { b.push(i); }
-    }
-    this._index = idx;
-    return idx;
-  }
-  _findIdx(k) {
-    if (this._entries.length <= 8) {
-      for (let i = 0; i < this._entries.length; i++) {
-        if (equiv(this._entries[i][0], k)) return i;
+  [Symbol.iterator]() {
+    let cur = this;
+    return {
+      next() {
+        if (!cur) return { done: true, value: undefined };
+        const val = first(cur);
+        cur = next(cur);
+        return { done: false, value: val };
       }
-      return -1;
+    };
+  }
+}
+
+class Eduction {
+  constructor(xform, coll) {
+    this.xform = xform;
+    this.coll = coll;
+    this.__isCljsType = true;
+  }
+  [Symbol.iterator]() {
+    let cur = seq(this);
+    return {
+      next() {
+        if (!cur) return { done: true, value: undefined };
+        const val = first(cur);
+        cur = next(cur);
+        return { done: false, value: val };
+      }
+    };
+  }
+}
+
+function popcnt32(x) {
+  x = x - ((x >>> 1) & 0x55555555);
+  x = (x & 0x33333333) + ((x >>> 2) & 0x33333333);
+  return (((x + (x >>> 4)) & 0x0f0f0f0f) * 0x01010101) >>> 24;
+}
+
+class HamtCollisionNode {
+  constructor(h, pairs) {
+    this.h = h;
+    this.pairs = pairs;
+  }
+  find(shift, h, k, notFound) {
+    if (h !== this.h) return notFound;
+    for (let i = 0; i < this.pairs.length; i++) {
+      if (equiv(this.pairs[i][0], k)) return this.pairs[i][1];
     }
-    const idx = this._buildIndex();
-    const b = idx.get(hash(k));
-    if (!b) return -1;
-    for (let i = 0; i < b.length; i++) {
-      if (equiv(this._entries[b[i]][0], k)) return b[i];
+    return notFound;
+  }
+  findEntry(shift, h, k) {
+    if (h !== this.h) return null;
+    for (let i = 0; i < this.pairs.length; i++) {
+      if (equiv(this.pairs[i][0], k)) return this.pairs[i];
+    }
+    return null;
+  }
+  assoc(shift, h, k, v, addedBox) {
+    if (h === this.h) {
+      for (let i = 0; i < this.pairs.length; i++) {
+        if (equiv(this.pairs[i][0], k)) {
+          if (this.pairs[i][1] === v) return this;
+          const np = this.pairs.slice();
+          np[i] = [k, v];
+          return new HamtCollisionNode(h, np);
+        }
+      }
+      addedBox.added = true;
+      const np = this.pairs.slice();
+      np.push([k, v]);
+      return new HamtCollisionNode(h, np);
+    }
+    const bit = 1 << ((this.h >>> shift) & 31);
+    return new HamtBitmapNode(0, bit, [], [this]).assoc(shift, h, k, v, addedBox);
+  }
+  dissoc(shift, h, k, removedBox) {
+    if (h !== this.h) return this;
+    for (let i = 0; i < this.pairs.length; i++) {
+      if (equiv(this.pairs[i][0], k)) {
+        removedBox.removed = true;
+        if (this.pairs.length === 1) return null;
+        const np = this.pairs.slice(0, i).concat(this.pairs.slice(i + 1));
+        return new HamtCollisionNode(h, np);
+      }
+    }
+    return this;
+  }
+  collectEntries(out) {
+    for (let i = 0; i < this.pairs.length; i++) out.push(this.pairs[i]);
+  }
+}
+
+function mergeHamtPairs(shift, h1, p1, h2, p2) {
+  if (h1 === h2) return new HamtCollisionNode(h1, [p1, p2]);
+  const i1 = (h1 >>> shift) & 31;
+  const i2 = (h2 >>> shift) & 31;
+  if (i1 === i2) {
+    const sub = mergeHamtPairs(shift + 5, h1, p1, h2, p2);
+    return new HamtBitmapNode(0, 1 << i1, [], [sub]);
+  }
+  const b1 = 1 << i1;
+  const b2 = 1 << i2;
+  return new HamtBitmapNode(b1 | b2, 0, i1 < i2 ? [p1, p2] : [p2, p1], []);
+}
+
+class HamtBitmapNode {
+  constructor(datamap, nodemap, data, nodes) {
+    this.datamap = datamap;
+    this.nodemap = nodemap;
+    this.data = data;
+    this.nodes = nodes;
+  }
+  find(shift, h, k, notFound) {
+    const idx = (h >>> shift) & 31;
+    const bit = 1 << idx;
+    const mask = idx === 0 ? 0 : (~0 >>> (32 - idx));
+    if ((this.datamap & bit) !== 0) {
+      const pair = this.data[popcnt32(this.datamap & mask)];
+      return equiv(pair[0], k) ? pair[1] : notFound;
+    }
+    if ((this.nodemap & bit) !== 0) {
+      return this.nodes[popcnt32(this.nodemap & mask)].find(shift + 5, h, k, notFound);
+    }
+    return notFound;
+  }
+  findEntry(shift, h, k) {
+    const idx = (h >>> shift) & 31;
+    const bit = 1 << idx;
+    const mask = idx === 0 ? 0 : (~0 >>> (32 - idx));
+    if ((this.datamap & bit) !== 0) {
+      const pair = this.data[popcnt32(this.datamap & mask)];
+      return equiv(pair[0], k) ? pair : null;
+    }
+    if ((this.nodemap & bit) !== 0) {
+      return this.nodes[popcnt32(this.nodemap & mask)].findEntry(shift + 5, h, k);
+    }
+    return null;
+  }
+  assoc(shift, h, k, v, addedBox) {
+    const idx = (h >>> shift) & 31;
+    const bit = 1 << idx;
+    const mask = idx === 0 ? 0 : (~0 >>> (32 - idx));
+    if ((this.datamap & bit) !== 0) {
+      const di = popcnt32(this.datamap & mask);
+      const pair = this.data[di];
+      if (equiv(pair[0], k)) {
+        if (pair[1] === v) return this;
+        const nd = this.data.slice();
+        nd[di] = [k, v];
+        return new HamtBitmapNode(this.datamap, this.nodemap, nd, this.nodes);
+      }
+      addedBox.added = true;
+      const hExisting = hash(pair[0]);
+      const sub = mergeHamtPairs(shift + 5, hExisting, pair, h, [k, v]);
+      const nd = this.data.slice(0, di).concat(this.data.slice(di + 1));
+      const ni = popcnt32(this.nodemap & mask);
+      const nn = this.nodes.slice(0, ni);
+      nn.push(sub);
+      for (let i = ni; i < this.nodes.length; i++) nn.push(this.nodes[i]);
+      return new HamtBitmapNode(this.datamap ^ bit, this.nodemap | bit, nd, nn);
+    }
+    if ((this.nodemap & bit) !== 0) {
+      const ni = popcnt32(this.nodemap & mask);
+      const child = this.nodes[ni];
+      const newChild = child.assoc(shift + 5, h, k, v, addedBox);
+      if (newChild === child) return this;
+      const nn = this.nodes.slice();
+      nn[ni] = newChild;
+      return new HamtBitmapNode(this.datamap, this.nodemap, this.data, nn);
+    }
+    addedBox.added = true;
+    const di = popcnt32(this.datamap & mask);
+    const nd = this.data.slice(0, di);
+    nd.push([k, v]);
+    for (let i = di; i < this.data.length; i++) nd.push(this.data[i]);
+    return new HamtBitmapNode(this.datamap | bit, this.nodemap, nd, this.nodes);
+  }
+  dissoc(shift, h, k, removedBox) {
+    const idx = (h >>> shift) & 31;
+    const bit = 1 << idx;
+    const mask = idx === 0 ? 0 : (~0 >>> (32 - idx));
+    if ((this.datamap & bit) !== 0) {
+      const di = popcnt32(this.datamap & mask);
+      if (!equiv(this.data[di][0], k)) return this;
+      removedBox.removed = true;
+      const newDatamap = this.datamap ^ bit;
+      if (newDatamap === 0 && this.nodemap === 0) return null;
+      const nd = this.data.slice(0, di).concat(this.data.slice(di + 1));
+      return new HamtBitmapNode(newDatamap, this.nodemap, nd, this.nodes);
+    }
+    if ((this.nodemap & bit) !== 0) {
+      const ni = popcnt32(this.nodemap & mask);
+      const child = this.nodes[ni];
+      const newChild = child.dissoc(shift + 5, h, k, removedBox);
+      if (newChild === child) return this;
+      if (newChild === null) {
+        const newNodemap = this.nodemap ^ bit;
+        if (this.datamap === 0 && newNodemap === 0) return null;
+        const nn = this.nodes.slice(0, ni).concat(this.nodes.slice(ni + 1));
+        return new HamtBitmapNode(this.datamap, newNodemap, this.data, nn);
+      }
+      const nn = this.nodes.slice();
+      nn[ni] = newChild;
+      return new HamtBitmapNode(this.datamap, this.nodemap, this.data, nn);
+    }
+    return this;
+  }
+  collectEntries(out) {
+    for (let i = 0; i < this.data.length; i++) out.push(this.data[i]);
+    for (let i = 0; i < this.nodes.length; i++) this.nodes[i].collectEntries(out);
+  }
+}
+const HAMT_EMPTY = new HamtBitmapNode(0, 0, [], []);
+
+// PersistentMap: PersistentArrayMap (<= 8 keys), 32-way HAMT (> 8 keys), or sorted array (_cmp != null)
+class PersistentMap {
+  constructor(entries, meta, cmp) {
+    this._meta = meta || null;
+    this._cmp = cmp || null;
+    this._hash = null;
+    if (!this._cmp && entries && entries.length > 8) {
+      let root = HAMT_EMPTY;
+      let cnt = 0;
+      const box = { added: false };
+      for (let i = 0; i < entries.length; i++) {
+        box.added = false;
+        root = root.assoc(0, hash(entries[i][0]), entries[i][0], entries[i][1], box);
+        if (box.added) cnt++;
+      }
+      this._root = root;
+      this._arr = null;
+      this._count = cnt;
+      this._entriesCache = cnt === entries.length ? entries : null;
+    } else {
+      const arr = entries || [];
+      this._root = null;
+      this._arr = arr;
+      this._count = arr.length;
+      this._entriesCache = arr;
+    }
+  }
+  static _fromRoot(root, count, meta) {
+    const m = Object.create(PersistentMap.prototype);
+    m._root = root;
+    m._arr = null;
+    m._count = count;
+    m._entriesCache = null;
+    m._meta = meta || null;
+    m._cmp = null;
+    m._hash = null;
+    return m;
+  }
+  get _entries() {
+    if (!this._entriesCache) {
+      const out = [];
+      if (this._root) this._root.collectEntries(out);
+      this._entriesCache = out;
+    }
+    return this._entriesCache;
+  }
+  _findSortedIdx(k) {
+    let lo = 0, hi = this._arr.length - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1;
+      const c = this._cmp(this._arr[mid][0], k);
+      if (c === 0) return mid;
+      if (c < 0) lo = mid + 1;
+      else hi = mid - 1;
     }
     return -1;
   }
+  _findSmallIdx(k) {
+    if (this._cmp) return this._findSortedIdx(k);
+    for (let i = 0; i < this._arr.length; i++) {
+      if (equiv(this._arr[i][0], k)) return i;
+    }
+    return -1;
+  }
+  _findEntry(k) {
+    if (this._root) return this._root.findEntry(0, hash(k), k);
+    const i = this._findSmallIdx(k);
+    return i >= 0 ? this._arr[i] : null;
+  }
   _get(k, notFound) {
-    const i = this._findIdx(k);
-    return i >= 0 ? this._entries[i][1] : notFound;
+    if (this._root) return this._root.find(0, hash(k), k, notFound);
+    const i = this._findSmallIdx(k);
+    return i >= 0 ? this._arr[i][1] : notFound;
   }
   get(k, notFound) {
     return this._get(k, notFound === undefined ? null : notFound);
   }
-  _has(k) { return this._findIdx(k) >= 0; }
+  _has(k) {
+    if (this._root) return this._root.find(0, hash(k), k, NOT_FOUND) !== NOT_FOUND;
+    return this._findSmallIdx(k) >= 0;
+  }
   _assoc(k, v) {
-    const i = this._findIdx(k);
-    const next = this._entries.slice();
-    if (i >= 0) {
-      if (next[i][1] === v) return this;
-      next[i] = [k, v];
-    } else {
-      next.push([k, v]);
-      if (this._cmp) next.sort((a, b) => this._cmp(a[0], b[0]));
+    if (this._root) {
+      const box = { added: false };
+      const nr = this._root.assoc(0, hash(k), k, v, box);
+      if (nr === this._root) return this;
+      return PersistentMap._fromRoot(nr, this._count + (box.added ? 1 : 0), this._meta);
     }
-    return new PersistentMap(next, this._meta, this._cmp);
+    if (this._cmp) {
+      let lo = 0, hi = this._arr.length - 1;
+      while (lo <= hi) {
+        const mid = (lo + hi) >>> 1;
+        const c = this._cmp(this._arr[mid][0], k);
+        if (c === 0) {
+          if (this._arr[mid][1] === v) return this;
+          const next = this._arr.slice();
+          next[mid] = [k, v];
+          return new PersistentMap(next, this._meta, this._cmp);
+        }
+        if (c < 0) lo = mid + 1;
+        else hi = mid - 1;
+      }
+      const next = this._arr.slice(0, lo);
+      next.push([k, v]);
+      for (let i = lo; i < this._arr.length; i++) next.push(this._arr[i]);
+      return new PersistentMap(next, this._meta, this._cmp);
+    }
+    const i = this._findSmallIdx(k);
+    if (i >= 0) {
+      if (this._arr[i][1] === v) return this;
+      const next = this._arr.slice();
+      next[i] = [k, v];
+      return new PersistentMap(next, this._meta, null);
+    }
+    if (this._arr.length >= 8) {
+      let root = HAMT_EMPTY;
+      const box = { added: false };
+      for (let j = 0; j < this._arr.length; j++) {
+        root = root.assoc(0, hash(this._arr[j][0]), this._arr[j][0], this._arr[j][1], box);
+      }
+      box.added = false;
+      root = root.assoc(0, hash(k), k, v, box);
+      return PersistentMap._fromRoot(root, this._arr.length + (box.added ? 1 : 0), this._meta);
+    }
+    const next = this._arr.slice();
+    next.push([k, v]);
+    return new PersistentMap(next, this._meta, null);
   }
   _dissoc(k) {
-    const i = this._findIdx(k);
+    if (this._root) {
+      const box = { removed: false };
+      const nr = this._root.dissoc(0, hash(k), k, box);
+      if (!box.removed) return this;
+      if (!nr) return this._meta ? new PersistentMap([], this._meta, null) : EMPTY_MAP;
+      return PersistentMap._fromRoot(nr, this._count - 1, this._meta);
+    }
+    const i = this._findSmallIdx(k);
     if (i < 0) return this;
-    const next = this._entries.slice(0, i).concat(this._entries.slice(i + 1));
+    const next = this._arr.slice(0, i).concat(this._arr.slice(i + 1));
+    if (next.length === 0 && !this._meta && !this._cmp) return EMPTY_MAP;
     return new PersistentMap(next, this._meta, this._cmp);
+  }
+  _withMeta(m) {
+    if (this._root) return PersistentMap._fromRoot(this._root, this._count, m);
+    return new PersistentMap(this._arr, m, this._cmp);
   }
   _invoke(k, notFound) {
     return this._get(k, notFound === undefined ? null : notFound);
+  }
+  forEach(f) {
+    const e = this._entries;
+    for (let i = 0; i < e.length; i++) f(e[i][1], e[i][0]);
   }
   [Symbol.iterator]() {
     let i = 0;
@@ -544,10 +920,9 @@ class PersistentMap {
 }
 const EMPTY_MAP = new PersistentMap([], null, null);
 function mapLit(flat) {
-  if (flat.length === 0) return EMPTY_MAP;
-  let m = EMPTY_MAP;
-  const entries = [];
+  if (!flat || flat.length === 0) return EMPTY_MAP;
   if (flat.length <= 16) {
+    const entries = [];
     for (let i = 0; i < flat.length; i += 2) {
       const k = flat[i], v = flat[i + 1];
       let found = -1;
@@ -559,28 +934,20 @@ function mapLit(flat) {
     }
     return new PersistentMap(entries, null, null);
   }
-  const idx = new Map();
+  let root = HAMT_EMPTY;
+  let cnt = 0;
+  const box = { added: false };
   for (let i = 0; i < flat.length; i += 2) {
-    const k = flat[i], v = flat[i + 1];
-    const h = hash(k);
-    let b = idx.get(h);
-    let found = -1;
-    if (b) {
-      for (let j = 0; j < b.length; j++) {
-        if (equiv(entries[b[j]][0], k)) { found = b[j]; break; }
-      }
-    }
-    if (found >= 0) {
-      entries[found] = [k, v];
-    } else {
-      const pos = entries.length;
-      entries.push([k, v]);
-      if (!b) idx.set(h, [pos]); else b.push(pos);
-    }
+    box.added = false;
+    root = root.assoc(0, hash(flat[i]), flat[i], flat[i + 1], box);
+    if (box.added) cnt++;
   }
-  m = new PersistentMap(entries, null, null);
-  m._index = idx;
-  return m;
+  if (cnt <= 8) {
+    const small = [];
+    root.collectEntries(small);
+    return new PersistentMap(small, null, null);
+  }
+  return PersistentMap._fromRoot(root, cnt, null);
 }
 
 class PersistentSet {
@@ -594,6 +961,10 @@ class PersistentSet {
   _conj(x) { return this._map._has(x) ? this : new PersistentSet(this._map._assoc(x, x), this._meta); }
   _disj(x) { return this._map._has(x) ? new PersistentSet(this._map._dissoc(x), this._meta) : this; }
   _invoke(x, nf) { return this._map._has(x) ? this._map._get(x, null) : (nf === undefined ? null : nf); }
+  forEach(f) {
+    const e = this._map._entries;
+    for (let i = 0; i < e.length; i++) f(e[i][0], e[i][0]);
+  }
   [Symbol.iterator]() {
     let i = 0;
     const e = this._map._entries;
@@ -615,12 +986,109 @@ function setLit(arr) {
 
 class TransientVector {
   constructor(arr) { this._arr = arr; }
+  _invoke(idx, notFound) {
+    if (typeof idx === "number" && idx >= 0 && idx < this._arr.length) return this._arr[idx];
+    if (notFound !== undefined) return notFound;
+    throw new Error("Index out of bounds: " + idx);
+  }
 }
 class TransientMap {
-  constructor(map) { this._entries = map._entries.slice(); this._cmp = map._cmp; }
+  constructor(map) {
+    this._slots = map._entries.slice();
+    this._count = this._slots.length;
+    this._cmp = map._cmp;
+    this._index = null;
+  }
+  _ensureIndex() {
+    if (this._index) return this._index;
+    const idx = new Map();
+    for (let i = 0; i < this._slots.length; i++) {
+      const s = this._slots[i];
+      if (s === null) continue;
+      const h = hash(s[0]);
+      let b = idx.get(h);
+      if (!b) idx.set(h, [i]);
+      else b.push(i);
+    }
+    this._index = idx;
+    return idx;
+  }
+  _findSlot(k) {
+    if (this._slots.length <= 8 && !this._index) {
+      for (let i = 0; i < this._slots.length; i++) {
+        const s = this._slots[i];
+        if (s !== null && equiv(s[0], k)) return i;
+      }
+      return -1;
+    }
+    const idx = this._ensureIndex();
+    const b = idx.get(hash(k));
+    if (!b) return -1;
+    for (let j = 0; j < b.length; j++) {
+      const si = b[j];
+      const s = this._slots[si];
+      if (s !== null && equiv(s[0], k)) return si;
+    }
+    return -1;
+  }
+  _get(k, nf) {
+    const i = this._findSlot(k);
+    return i >= 0 ? this._slots[i][1] : nf;
+  }
+  _assoc(k, v) {
+    const i = this._findSlot(k);
+    if (i >= 0) {
+      this._slots[i] = [k, v];
+      return this;
+    }
+    const pos = this._slots.length;
+    this._slots.push([k, v]);
+    this._count++;
+    if (this._index) {
+      const h = hash(k);
+      let b = this._index.get(h);
+      if (!b) this._index.set(h, [pos]);
+      else b.push(pos);
+    }
+    return this;
+  }
+  _dissoc(k) {
+    const i = this._findSlot(k);
+    if (i < 0) return this;
+    this._slots[i] = null;
+    this._count--;
+    if (this._slots.length > 32 && this._count * 2 < this._slots.length) {
+      const live = [];
+      for (let j = 0; j < this._slots.length; j++) {
+        if (this._slots[j] !== null) live.push(this._slots[j]);
+      }
+      this._slots = live;
+      this._index = null;
+    }
+    return this;
+  }
+  toPersistent() {
+    const live = [];
+    for (let i = 0; i < this._slots.length; i++) {
+      if (this._slots[i] !== null) live.push(this._slots[i]);
+    }
+    if (this._cmp) {
+      live.sort((a, b) => this._cmp(a[0], b[0]));
+      return new PersistentMap(live, null, this._cmp);
+    }
+    if (live.length === 0) return EMPTY_MAP;
+    return new PersistentMap(live, null, null);
+  }
+  _invoke(k, notFound) {
+    return this._get(k, notFound === undefined ? null : notFound);
+  }
 }
 class TransientSet {
   constructor(set) { this._map = new TransientMap(set._map); }
+  _invoke(x, notFound) {
+    const i = this._map._findSlot(x);
+    return i >= 0 ? this._map._slots[i][1] : (notFound === undefined ? null : notFound);
+  }
 }
 
 class PersistentQueue {
@@ -632,6 +1100,15 @@ PersistentQueue.EMPTY = new PersistentQueue([], null);
 
 priv const RT_PART_2: str = r##"
 // ---- Structural Equality & Hashing ----
+function hashOrderedSeq(c) {
+  let h = 1, s = seq(c);
+  while (s) {
+    h = (imul(31, h) + hash(first(s))) | 0;
+    s = next(s);
+  }
+  return h;
+}
+
 function hash(x) {
   if (x === null || x === undefined) return 0;
   const t = typeof x;
@@ -641,10 +1118,23 @@ function hash(x) {
   if (x instanceof Keyword || x instanceof Sym) return x._hash;
   if (x instanceof Var) return hashStr(x.ns + "/" + x.name);
   if (x instanceof UUID) return hashStr(x.uuid);
-  if (x instanceof PersistentVector || x instanceof PersistentList || x instanceof MapEntry) {
+  if (x instanceof PersistentList) {
+    if (x._hash != null) return x._hash;
+    let h = 1;
+    for (let i = x._offset; i < x._base.length; i++) h = (imul(31, h) + hash(x._base[i])) | 0;
+    x._hash = h;
+    return h;
+  }
+  if (x instanceof PersistentVector || x instanceof MapEntry) {
     if (x._hash != null) return x._hash;
     let h = 1;
     for (let i = 0; i < x._arr.length; i++) h = (imul(31, h) + hash(x._arr[i])) | 0;
+    x._hash = h;
+    return h;
+  }
+  if (x instanceof Cons || x instanceof LazySeq || x instanceof RSeq) {
+    if (x._hash != null) return x._hash;
+    const h = hashOrderedSeq(x);
     x._hash = h;
     return h;
   }
@@ -652,7 +1142,8 @@ function hash(x) {
     if (x._hash != null) return x._hash;
     let h = 0;
     for (let i = 0; i < x._entries.length; i++) {
-      h = (h + (hash(x._entries[i][0]) ^ hash(x._entries[i][1]))) | 0;
+      const eh = (imul(31, (imul(31, 1) + hash(x._entries[i][0])) | 0) + hash(x._entries[i][1])) | 0;
+      h = (h + eh) | 0;
     }
     x._hash = h;
     return h;
@@ -666,11 +1157,12 @@ function hash(x) {
   }
   if (x instanceof Date) return x.getTime() | 0;
   if (x instanceof RegExp) return hashStr(x.toString());
-  if (x.__isRecord && x.__recordMap) return hash(x.__recordMap);
   if (satisfies("cljs.core/IHash", x)) {
     const r = protoCall("cljs.core/IHash", "_hash", x, []);
     return r | 0;
   }
+  if (x.__isRecord) return hash(recordToMap(x));
+  if (isSequential(x)) return hashOrderedSeq(x);
   return 42;
 }
 
@@ -685,6 +1177,12 @@ function equiv(a, b) {
   if (a instanceof UUID && b instanceof UUID) return a.uuid === b.uuid;
   if (a instanceof Date && b instanceof Date) return a.getTime() === b.getTime();
   if (a instanceof RegExp && b instanceof RegExp) return a.source === b.source && a.flags === b.flags;
+  if (a.__reifyProtos && a.__reifyProtos["cljs.core/IEquiv"] && a.__reifyProtos["cljs.core/IEquiv"]._equiv) {
+    return truth(a.__reifyProtos["cljs.core/IEquiv"]._equiv(a, b));
+  }
+  if (a.__protos && a.__protos["cljs.core/IEquiv"] && a.__protos["cljs.core/IEquiv"]._equiv) {
+    return truth(a.__protos["cljs.core/IEquiv"]._equiv(a, b));
+  }
   if (isSequential(a) && isSequential(b)) {
     const sa = toJsArray(a), sb = toJsArray(b);
     if (sa.length !== sb.length) return false;
@@ -692,29 +1190,55 @@ function equiv(a, b) {
     return true;
   }
   if (a instanceof PersistentMap && b instanceof PersistentMap) {
-    if (a._entries.length !== b._entries.length) return false;
-    for (let i = 0; i < a._entries.length; i++) {
-      const k = a._entries[i][0];
+    if (a._count !== b._count) return false;
+    const ae = a._entries;
+    for (let i = 0; i < ae.length; i++) {
+      const k = ae[i][0];
       const bv = b._get(k, NOT_FOUND);
-      if (bv === NOT_FOUND || !equiv(a._entries[i][1], bv)) return false;
+      if (bv === NOT_FOUND || !equiv(ae[i][1], bv)) return false;
     }
     return true;
   }
+  if (!a.__isRecord && !b.__isRecord && isMap(a) && isMap(b)) {
+    return equivMap(a, b);
+  }
   if (a instanceof PersistentSet && b instanceof PersistentSet) {
-    if (a._map._entries.length !== b._map._entries.length) return false;
-    for (let i = 0; i < a._map._entries.length; i++) {
-      if (!b._has(a._map._entries[i][0])) return false;
+    if (a._map._count !== b._map._count) return false;
+    const ae = a._map._entries;
+    for (let i = 0; i < ae.length; i++) {
+      if (!b._has(ae[i][0])) return false;
     }
+    return true;
+  }
+  if (isSet(a) && isSet(b)) {
+    if (count(a) !== count(b)) return false;
+    for (const item of toJsArray(a)) if (!contains(b, item)) return false;
     return true;
   }
   if (a.__isRecord && b.__isRecord) {
     if (a.constructor !== b.constructor) return false;
     return equiv(recordToMap(a), recordToMap(b));
   }
-  if (a.__protos && a.__protos["cljs.core/IEquiv"] && a.__protos["cljs.core/IEquiv"]._equiv) {
-    return truth(a.__protos["cljs.core/IEquiv"]._equiv(a, b));
-  }
   return false;
+}
+
+function equivMap(a, b) {
+  if (!isMap(b) || b.__isRecord) return false;
+  if (count(a) !== count(b)) return false;
+  let s = seq(a);
+  while (s != null) {
+    const e = first(s);
+    const k = e instanceof MapEntry ? e.key : nth(e, 0);
+    const v = e instanceof MapEntry ? e.val : nth(e, 1);
+    const bv = get(b, k, NOT_FOUND);
+    if (bv === NOT_FOUND) {
+      if (!contains(b, k) || !equiv(v, get(b, k))) return false;
+    } else if (!equiv(v, bv)) {
+      return false;
+    }
+    s = next(s);
+  }
+  return true;
 }
 
 function recordToMap(r) {
@@ -749,6 +1273,7 @@ function invoke(f, ...args) {
         if (m) return m.apply(f, [f, ...args]);
       }
     }
+    if (!f.__isReify && !f.__isCljsType && typeof f._invoke === "function") return f._invoke(...args);
   }
   throw new TypeError("Value is not callable: " + prStr(f));
 }
@@ -764,56 +1289,93 @@ function apply(f, ...args) {
 // ---- Sequence & Collection Primitives ----
 function isSequential(x) {
   return x instanceof PersistentVector || x instanceof PersistentList ||
-         x instanceof LazySeq || x instanceof Cons || x instanceof MapEntry ||
-         x instanceof PersistentQueue;
+         x instanceof LazySeq || x instanceof Cons || x instanceof RSeq || x instanceof MapEntry ||
+         x instanceof PersistentQueue ||
+         (x != null && typeof x === "object" && Boolean(
+           (x.__protos && (x.__protos["cljs.core/ISequential"] || x.__protos["cljs.core/ISeq"])) ||
+           (x.__reifyProtos && (x.__reifyProtos["cljs.core/ISequential"] || x.__reifyProtos["cljs.core/ISeq"]))
+         ));
 }
 function isSeq(x) {
-  return x instanceof PersistentList || x instanceof LazySeq || x instanceof Cons;
+  return x instanceof PersistentList || x instanceof LazySeq || x instanceof Cons || x instanceof RSeq ||
+         (x != null && typeof x === "object" && Boolean(
+           (x.__protos && x.__protos["cljs.core/ISeq"]) ||
+           (x.__reifyProtos && x.__reifyProtos["cljs.core/ISeq"])
+         ));
 }
-function isMap(x) { return x instanceof PersistentMap || (x != null && Boolean(x.__isRecord)); }
-function isSet(x) { return x instanceof PersistentSet; }
-function isVector(x) { return x instanceof PersistentVector || x instanceof MapEntry; }
-function isColl(x) { return isSequential(x) || isMap(x) || isSet(x); }
+function isMap(x) {
+  return x instanceof PersistentMap ||
+         (x != null && typeof x === "object" && Boolean(
+           x.__isRecord ||
+           (x.__protos && x.__protos["cljs.core/IMap"]) ||
+           (x.__reifyProtos && x.__reifyProtos["cljs.core/IMap"])
+         ));
+}
+function isSet(x) {
+  return x instanceof PersistentSet ||
+         (x != null && typeof x === "object" && Boolean(
+           (x.__protos && x.__protos["cljs.core/ISet"]) ||
+           (x.__reifyProtos && x.__reifyProtos["cljs.core/ISet"])
+         ));
+}
+function isVector(x) {
+  return x instanceof PersistentVector || x instanceof MapEntry ||
+         (x != null && typeof x === "object" && Boolean(
+           (x.__protos && x.__protos["cljs.core/IVector"]) ||
+           (x.__reifyProtos && x.__reifyProtos["cljs.core/IVector"])
+         ));
+}
+function isColl(x) {
+  return isSequential(x) || isMap(x) || isSet(x) ||
+         (x != null && typeof x === "object" && Boolean(
+           (x.__protos && x.__protos["cljs.core/ICollection"]) ||
+           (x.__reifyProtos && x.__reifyProtos["cljs.core/ICollection"])
+         ));
+}
 
 function seq(x) {
   if (x === null || x === undefined) return null;
   if (x instanceof LazySeq) return x._realize();
-  if (x instanceof Cons) return x;
-  if (x instanceof PersistentList) return x._arr.length === 0 ? null : x;
+  if (x instanceof Cons || x instanceof RSeq) return x;
+  if (x instanceof PersistentList) return x.length === 0 ? null : x;
   if (x instanceof PersistentVector || x instanceof MapEntry || x instanceof PersistentQueue) {
-    return x._arr.length === 0 ? null : new PersistentList(x._arr, null);
+    return x._arr.length === 0 ? null : new PersistentList(x._arr, null, 0);
   }
   if (x instanceof PersistentMap) {
-    if (x._entries.length === 0) return null;
-    return new PersistentList(x._entries.map(([k, v]) => new MapEntry(k, v)), null);
+    if (x._count === 0) return null;
+    return new PersistentList(x._entries.map(([k, v]) => new MapEntry(k, v)), null, 0);
   }
   if (x instanceof PersistentSet) {
-    if (x._map._entries.length === 0) return null;
-    return new PersistentList(x._map._entries.map(([k]) => k), null);
+    if (x._map._count === 0) return null;
+    return new PersistentList(x._map._entries.map(([k]) => k), null, 0);
   }
-  if (x.__isRecord) return seq(recordToMap(x));
-  if (Array.isArray(x)) return x.length === 0 ? null : new PersistentList(x.slice(), null);
-  if (typeof x === "string") return x.length === 0 ? null : new PersistentList(Array.from(x), null);
+  if (x instanceof Eduction) {
+    return lazyXformSeq(x.xform, [x.coll]);
+  }
   if (x.__reifyProtos && x.__reifyProtos["cljs.core/ISeqable"]) {
     return x.__reifyProtos["cljs.core/ISeqable"]._seq(x);
   }
   if (x.__protos && x.__protos["cljs.core/ISeqable"]) {
     return x.__protos["cljs.core/ISeqable"]._seq(x);
   }
+  if (x.__isRecord) return seq(recordToMap(x));
+  if (Array.isArray(x)) return x.length === 0 ? null : new PersistentList(x.slice(), null, 0);
+  if (typeof x === "string") return x.length === 0 ? null : new PersistentList(Array.from(x), null, 0);
   if (typeof x[Symbol.iterator] === "function") {
     const arr = Array.from(x);
-    return arr.length === 0 ? null : new PersistentList(arr, null);
+    return arr.length === 0 ? null : new PersistentList(arr, null, 0);
   }
   throw new Error(String(x) + " is not ISeqable");
 }
 
 function toJsArray(x) {
   if (x === null || x === undefined) return [];
-  if (x instanceof PersistentVector || x instanceof PersistentList || x instanceof MapEntry || x instanceof PersistentQueue) return x._arr.slice();
+  if (x instanceof PersistentList) return x._base.slice(x._offset);
+  if (x instanceof PersistentVector || x instanceof MapEntry || x instanceof PersistentQueue) return x._arr.slice();
   if (Array.isArray(x)) return x.slice();
   if (x instanceof PersistentMap) return x._entries.map(([k, v]) => new MapEntry(k, v));
   if (x instanceof PersistentSet) return x._map._entries.map(([k]) => k);
-  if (x.__isRecord) return toJsArray(recordToMap(x));
+  if (x.__isRecord && !(x.__protos && x.__protos["cljs.core/ISeqable"])) return toJsArray(recordToMap(x));
   if (typeof x === "string") return Array.from(x);
   let s = seq(x);
   const out = [];
@@ -827,14 +1389,20 @@ function toJsArray(x) {
 function first(x) {
   if (x === null || x === undefined) return null;
   if (x instanceof Cons) return x._head;
-  if (x instanceof PersistentVector || x instanceof PersistentList || x instanceof MapEntry || x instanceof PersistentQueue) {
+  if (x instanceof RSeq) return nth(x.v, x.i);
+  if (x instanceof PersistentList) return x._offset < x._base.length ? x._base[x._offset] : null;
+  if (x instanceof PersistentVector || x instanceof MapEntry || x instanceof PersistentQueue) {
     return x._arr.length > 0 ? x._arr[0] : null;
   }
   if (Array.isArray(x)) return x.length > 0 ? x[0] : null;
+  if (x.__reifyProtos && x.__reifyProtos["cljs.core/ISeq"]) return x.__reifyProtos["cljs.core/ISeq"]._first(x);
+  if (x.__protos && x.__protos["cljs.core/ISeq"]) return x.__protos["cljs.core/ISeq"]._first(x);
   const s = seq(x);
   if (!s) return null;
   if (s instanceof Cons) return s._head;
-  if (s instanceof PersistentList) return s._arr.length > 0 ? s._arr[0] : null;
+  if (s instanceof RSeq) return nth(s.v, s.i);
+  if (s instanceof PersistentList) return s._offset < s._base.length ? s._base[s._offset] : null;
+  if (s.__reifyProtos && s.__reifyProtos["cljs.core/ISeq"]) return s.__reifyProtos["cljs.core/ISeq"]._first(s);
   if (s.__protos && s.__protos["cljs.core/ISeq"]) return s.__protos["cljs.core/ISeq"]._first(s);
   return null;
 }
@@ -842,20 +1410,43 @@ function first(x) {
 function next(x) {
   if (x === null || x === undefined) return null;
   if (x instanceof Cons) return seq(x._tail);
-  if (x instanceof PersistentVector || x instanceof PersistentList || x instanceof MapEntry || x instanceof PersistentQueue) {
-    return x._arr.length > 1 ? new PersistentList(x._arr.slice(1), null) : null;
+  if (x instanceof RSeq) return x.i > 0 ? new RSeq(x.v, x.i - 1, null) : null;
+  if (x instanceof PersistentList) {
+    return x._offset + 1 < x._base.length ? new PersistentList(x._base, null, x._offset + 1) : null;
   }
-  if (Array.isArray(x)) return x.length > 1 ? new PersistentList(x.slice(1), null) : null;
+  if (x instanceof PersistentVector || x instanceof MapEntry || x instanceof PersistentQueue) {
+    return x._arr.length > 1 ? new PersistentList(x._arr, null, 1) : null;
+  }
+  if (Array.isArray(x)) return x.length > 1 ? new PersistentList(x.slice(), null, 1) : null;
+  if (x.__reifyProtos && x.__reifyProtos["cljs.core/INext"]) return x.__reifyProtos["cljs.core/INext"]._next(x);
+  if (x.__protos && x.__protos["cljs.core/INext"]) return x.__protos["cljs.core/INext"]._next(x);
   const s = seq(x);
   if (!s) return null;
   if (s instanceof Cons) return seq(s._tail);
-  if (s instanceof PersistentList) return s._arr.length > 1 ? new PersistentList(s._arr.slice(1), null) : null;
+  if (s instanceof RSeq) return s.i > 0 ? new RSeq(s.v, s.i - 1, null) : null;
+  if (s instanceof PersistentList) {
+    return s._offset + 1 < s._base.length ? new PersistentList(s._base, null, s._offset + 1) : null;
+  }
+  if (s.__reifyProtos && s.__reifyProtos["cljs.core/INext"]) return s.__reifyProtos["cljs.core/INext"]._next(s);
   if (s.__protos && s.__protos["cljs.core/INext"]) return s.__protos["cljs.core/INext"]._next(s);
+  if (s.__reifyProtos && s.__reifyProtos["cljs.core/ISeq"]) return seq(s.__reifyProtos["cljs.core/ISeq"]._rest(s));
   if (s.__protos && s.__protos["cljs.core/ISeq"]) return seq(s.__protos["cljs.core/ISeq"]._rest(s));
   return null;
 }
 
-function rest(x) { return next(x) || EMPTY_LIST; }
+function rest(x) {
+  if (x === null || x === undefined) return EMPTY_LIST;
+  if (x instanceof Cons) return x._tail == null ? EMPTY_LIST : x._tail;
+  if (x != null && typeof x === "object") {
+    if (x.__reifyProtos && x.__reifyProtos["cljs.core/ISeq"] && x.__reifyProtos["cljs.core/ISeq"]._rest) {
+      return x.__reifyProtos["cljs.core/ISeq"]._rest(x);
+    }
+    if (x.__protos && x.__protos["cljs.core/ISeq"] && x.__protos["cljs.core/ISeq"]._rest) {
+      return x.__protos["cljs.core/ISeq"]._rest(x);
+    }
+  }
+  return next(x) || EMPTY_LIST;
+}
 function second(x) { return first(next(x)); }
 function ffirst(x) { return first(first(x)); }
 function nfirst(x) { return next(first(x)); }
@@ -864,7 +1455,10 @@ function nnext(x) { return next(next(x)); }
 
 function last(x) {
   if (x == null) return null;
-  if (x instanceof PersistentVector || x instanceof PersistentList || x instanceof MapEntry) {
+  if (x instanceof PersistentList) {
+    return x.length > 0 ? x._base[x._base.length - 1] : null;
+  }
+  if (x instanceof PersistentVector || x instanceof MapEntry) {
     return x._arr.length > 0 ? x._arr[x._arr.length - 1] : null;
   }
   const arr = toJsArray(x);
@@ -873,27 +1467,34 @@ function last(x) {
 
 function butlast(x) {
   const arr = toJsArray(x);
-  return arr.length <= 1 ? null : new PersistentList(arr.slice(0, -1), null);
+  return arr.length <= 1 ? null : new PersistentList(arr.slice(0, -1), null, 0);
 }
 
 function count(x) {
   if (x === null || x === undefined) return 0;
   if (typeof x === "string" || Array.isArray(x)) return x.length;
-  if (x instanceof PersistentVector || x instanceof PersistentList || x instanceof MapEntry || x instanceof PersistentQueue) return x._arr.length;
-  if (x instanceof PersistentMap) return x._entries.length;
-  if (x instanceof PersistentSet) return x._map._entries.length;
-  if (x.__isRecord) return recordToMap(x)._entries.length;
+  if (x instanceof PersistentList) return x.length;
+  if (x instanceof RSeq) return x.i + 1;
+  if (x instanceof PersistentVector || x instanceof MapEntry || x instanceof PersistentQueue) return x._arr.length;
+  if (x instanceof PersistentMap) return x._count;
+  if (x instanceof PersistentSet) return x._map._count;
   if (x instanceof TransientVector) return x._arr.length;
-  if (x instanceof TransientMap) return x._entries.length;
-  if (x instanceof TransientSet) return x._map._entries.length;
+  if (x instanceof TransientMap) return x._count;
+  if (x instanceof TransientSet) return x._map._count;
   if (x.__reifyProtos && x.__reifyProtos["cljs.core/ICounted"]) return x.__reifyProtos["cljs.core/ICounted"]._count(x);
   if (x.__protos && x.__protos["cljs.core/ICounted"]) return x.__protos["cljs.core/ICounted"]._count(x);
+  if (x.__isRecord) return recordToMap(x)._count;
   return toJsArray(x).length;
 }
 
 function nth(coll, n, notFound) {
   if (coll == null) return notFound === undefined ? null : notFound;
-  if (coll instanceof PersistentVector || coll instanceof PersistentList || coll instanceof MapEntry) {
+  if (coll instanceof PersistentList) {
+    if (n >= 0 && n < coll.length) return coll._base[coll._offset + n];
+    if (notFound !== undefined) return notFound;
+    throw new Error("Index out of bounds: " + n);
+  }
+  if (coll instanceof PersistentVector || coll instanceof MapEntry || coll instanceof TransientVector) {
     if (n >= 0 && n < coll._arr.length) return coll._arr[n];
     if (notFound !== undefined) return notFound;
     throw new Error("Index out of bounds: " + n);
@@ -902,6 +1503,16 @@ function nth(coll, n, notFound) {
     if (n >= 0 && n < coll.length) return coll[n];
     if (notFound !== undefined) return notFound;
     throw new Error("Index out of bounds: " + n);
+  }
+  if (coll.__reifyProtos && coll.__reifyProtos["cljs.core/IIndexed"]) {
+    return arguments.length >= 3
+      ? coll.__reifyProtos["cljs.core/IIndexed"]._nth(coll, n, notFound)
+      : coll.__reifyProtos["cljs.core/IIndexed"]._nth(coll, n);
+  }
+  if (coll.__protos && coll.__protos["cljs.core/IIndexed"]) {
+    return arguments.length >= 3
+      ? coll.__protos["cljs.core/IIndexed"]._nth(coll, n, notFound)
+      : coll.__protos["cljs.core/IIndexed"]._nth(coll, n);
   }
   const arr = toJsArray(coll);
   if (n >= 0 && n < arr.length) return arr[n];
@@ -922,12 +1533,15 @@ function get(coll, k, notFound) {
   if (coll === null || coll === undefined) return nf;
   if (coll instanceof PersistentMap) return coll._get(k, nf);
   if (coll instanceof PersistentSet) return coll._get(k, nf);
-  if (coll instanceof PersistentVector || coll instanceof MapEntry) {
+  if (coll instanceof PersistentVector || coll instanceof MapEntry || coll instanceof TransientVector) {
     return (typeof k === "number" && k >= 0 && k < coll._arr.length) ? coll._arr[k] : nf;
   }
   if (coll instanceof TransientMap) {
-    for (let i = 0; i < coll._entries.length; i++) if (equiv(coll._entries[i][0], k)) return coll._entries[i][1];
-    return nf;
+    return coll._get(k, nf);
+  }
+  if (coll instanceof TransientSet) {
+    const si = coll._map._findSlot(k);
+    return si >= 0 ? coll._map._slots[si][1] : nf;
   }
   if (coll.__isRecord) {
     if (k instanceof Keyword && !k.ns && coll.__fieldLookup && coll.__fieldLookup[k.name]) {
@@ -936,10 +1550,14 @@ function get(coll, k, notFound) {
     return coll.__extmap ? coll.__extmap._get(k, nf) : nf;
   }
   if (coll.__reifyProtos && coll.__reifyProtos["cljs.core/ILookup"]) {
-    return coll.__reifyProtos["cljs.core/ILookup"]._lookup(coll, k, nf);
+    return arguments.length >= 3
+      ? coll.__reifyProtos["cljs.core/ILookup"]._lookup(coll, k, nf)
+      : coll.__reifyProtos["cljs.core/ILookup"]._lookup(coll, k);
   }
   if (coll.__protos && coll.__protos["cljs.core/ILookup"]) {
-    return coll.__protos["cljs.core/ILookup"]._lookup(coll, k, nf);
+    return arguments.length >= 3
+      ? coll.__protos["cljs.core/ILookup"]._lookup(coll, k, nf)
+      : coll.__protos["cljs.core/ILookup"]._lookup(coll, k);
   }
   if (typeof coll === "string" || Array.isArray(coll)) {
     return (typeof k === "number" && k >= 0 && k < coll.length) ? coll[k] : nf;
@@ -951,8 +1569,16 @@ function contains(coll, k) {
   if (coll == null) return false;
   if (coll instanceof PersistentMap) return coll._has(k);
   if (coll instanceof PersistentSet) return coll._has(k);
-  if (coll instanceof PersistentVector || coll instanceof MapEntry) {
+  if (coll instanceof TransientMap) return coll._findSlot(k) >= 0;
+  if (coll instanceof TransientSet) return coll._map._findSlot(k) >= 0;
+  if (coll instanceof PersistentVector || coll instanceof MapEntry || coll instanceof TransientVector) {
     return typeof k === "number" && Number.isInteger(k) && k >= 0 && k < coll._arr.length;
+  }
+  if (coll.__reifyProtos && coll.__reifyProtos["cljs.core/IAssociative"] && coll.__reifyProtos["cljs.core/IAssociative"]._contains_key_QMARK_) {
+    return truth(coll.__reifyProtos["cljs.core/IAssociative"]._contains_key_QMARK_(coll, k));
+  }
+  if (coll.__protos && coll.__protos["cljs.core/IAssociative"] && coll.__protos["cljs.core/IAssociative"]._contains_key_QMARK_) {
+    return truth(coll.__protos["cljs.core/IAssociative"]._contains_key_QMARK_(coll, k));
   }
   if (coll.__isRecord) {
     if (k instanceof Keyword && !k.ns && coll.__fieldLookup && coll.__fieldLookup[k.name]) return true;
@@ -967,8 +1593,14 @@ function contains(coll, k) {
 function find(coll, k) {
   if (coll == null) return null;
   if (coll instanceof PersistentMap) {
-    const i = coll._findIdx(k);
-    return i >= 0 ? new MapEntry(coll._entries[i][0], coll._entries[i][1]) : null;
+    const e = coll._findEntry(k);
+    return e ? new MapEntry(e[0], e[1]) : null;
+  }
+  if (coll.__reifyProtos && coll.__reifyProtos["cljs.core/IFind"]) {
+    return coll.__reifyProtos["cljs.core/IFind"]._find(coll, k);
+  }
+  if (coll.__protos && coll.__protos["cljs.core/IFind"]) {
+    return coll.__protos["cljs.core/IFind"]._find(coll, k);
   }
   if (coll.__isRecord) {
     const m = recordToMap(coll);
@@ -977,6 +1609,7 @@ function find(coll, k) {
   if (coll instanceof PersistentVector) {
     if (typeof k === "number" && k >= 0 && k < coll._arr.length) return new MapEntry(k, coll._arr[k]);
   }
+  if (contains(coll, k)) return new MapEntry(k, get(coll, k));
   return null;
 }
 
@@ -1003,6 +1636,8 @@ function assoc(coll, ...kvs) {
         clone.__extmap = (cur.__extmap || EMPTY_MAP)._assoc(k, v);
       }
       cur = clone;
+    } else if (cur.__reifyProtos && cur.__reifyProtos["cljs.core/IAssociative"]) {
+      cur = cur.__reifyProtos["cljs.core/IAssociative"]._assoc(cur, k, v);
     } else if (cur.__protos && cur.__protos["cljs.core/IAssociative"]) {
       cur = cur.__protos["cljs.core/IAssociative"]._assoc(cur, k, v);
     } else {
@@ -1026,6 +1661,8 @@ function dissoc(coll, ...ks) {
         clone.__extmap = (cur.__extmap || EMPTY_MAP)._dissoc(k);
         cur = clone;
       }
+    } else if (cur.__reifyProtos && cur.__reifyProtos["cljs.core/IMap"]) {
+      cur = cur.__reifyProtos["cljs.core/IMap"]._dissoc(cur, k);
     } else if (cur.__protos && cur.__protos["cljs.core/IMap"]) {
       cur = cur.__protos["cljs.core/IMap"]._dissoc(cur, k);
     }
@@ -1040,8 +1677,10 @@ function conj(coll, ...xs) {
   for (const x of xs) {
     if (cur instanceof PersistentVector) {
       cur = new PersistentVector(cur._arr.concat([x]), cur._meta);
+    } else if (cur instanceof MapEntry) {
+      cur = new PersistentVector([cur.key, cur.val, x], cur._meta);
     } else if (cur instanceof PersistentList) {
-      cur = new PersistentList([x].concat(cur._arr), cur._meta);
+      cur = cur.length === 0 ? new PersistentList([x], cur._meta, 0) : new Cons(x, cur, cur._meta);
     } else if (cur instanceof PersistentQueue) {
       cur = new PersistentQueue(cur._arr.concat([x]), cur._meta);
     } else if (cur instanceof PersistentSet) {
@@ -1051,15 +1690,17 @@ function conj(coll, ...xs) {
       if (x instanceof MapEntry) cur = assoc(cur, x.key, x.val);
       else if (x instanceof PersistentVector && x._arr.length === 2) cur = assoc(cur, x._arr[0], x._arr[1]);
       else if (Array.isArray(x) && x.length === 2) cur = assoc(cur, x[0], x[1]);
-      else if (isMap(x)) {
+      else if (x instanceof PersistentMap || x.__isRecord) {
         for (const [k, v] of (x instanceof PersistentMap ? x._entries : recordToMap(x)._entries)) {
           cur = assoc(cur, k, v);
         }
       } else {
         for (const entry of toJsArray(x)) cur = conj(cur, entry);
       }
-    } else if (cur instanceof LazySeq || cur instanceof Cons) {
+    } else if (cur instanceof LazySeq || cur instanceof Cons || cur instanceof RSeq) {
       cur = new Cons(x, cur, null);
+    } else if (cur.__reifyProtos && cur.__reifyProtos["cljs.core/ICollection"]) {
+      cur = cur.__reifyProtos["cljs.core/ICollection"]._conj(cur, x);
     } else if (cur.__protos && cur.__protos["cljs.core/ICollection"]) {
       cur = cur.__protos["cljs.core/ICollection"]._conj(cur, x);
     }
@@ -1089,17 +1730,23 @@ function empty(coll) {
   if (coll instanceof PersistentSet) return EMPTY_SET;
   if (coll instanceof PersistentList || coll instanceof LazySeq || coll instanceof Cons) return EMPTY_LIST;
   if (coll instanceof PersistentQueue) return PersistentQueue.EMPTY;
-  if (coll.__isRecord) return EMPTY_MAP;
+  if (coll.__reifyProtos && coll.__reifyProtos["cljs.core/IEmptyableCollection"]) {
+    return coll.__reifyProtos["cljs.core/IEmptyableCollection"]._empty(coll);
+  }
   if (coll.__protos && coll.__protos["cljs.core/IEmptyableCollection"]) {
     return coll.__protos["cljs.core/IEmptyableCollection"]._empty(coll);
   }
+  if (coll.__isRecord) return null;
   return null;
 }
 
 function peek(coll) {
   if (coll == null) return null;
   if (coll instanceof PersistentVector) return coll._arr.length > 0 ? coll._arr[coll._arr.length - 1] : null;
-  if (coll instanceof PersistentList || coll instanceof PersistentQueue) return coll._arr.length > 0 ? coll._arr[0] : null;
+  if (coll instanceof PersistentList) return coll.length > 0 ? coll._base[coll._offset] : null;
+  if (coll instanceof PersistentQueue) return coll._arr.length > 0 ? coll._arr[0] : null;
+  if (coll.__reifyProtos && coll.__reifyProtos["cljs.core/IStack"]) return coll.__reifyProtos["cljs.core/IStack"]._peek(coll);
+  if (coll.__protos && coll.__protos["cljs.core/IStack"]) return coll.__protos["cljs.core/IStack"]._peek(coll);
   return first(coll);
 }
 
@@ -1110,18 +1757,51 @@ function pop(coll) {
     return new PersistentVector(coll._arr.slice(0, -1), coll._meta);
   }
   if (coll instanceof PersistentList) {
-    if (coll._arr.length === 0) throw new Error("Can't pop empty list");
-    return new PersistentList(coll._arr.slice(1), coll._meta);
+    if (coll.length === 0) throw new Error("Can't pop empty list");
+    return coll.length === 1 ? (coll._meta ? new PersistentList([], coll._meta, 0) : EMPTY_LIST) : new PersistentList(coll._base, coll._meta, coll._offset + 1);
   }
   if (coll instanceof PersistentQueue) {
     return coll._arr.length <= 1 ? PersistentQueue.EMPTY : new PersistentQueue(coll._arr.slice(1), coll._meta);
   }
+  if (coll.__reifyProtos && coll.__reifyProtos["cljs.core/IStack"]) return coll.__reifyProtos["cljs.core/IStack"]._pop(coll);
+  if (coll.__protos && coll.__protos["cljs.core/IStack"]) return coll.__protos["cljs.core/IStack"]._pop(coll);
   return rest(coll);
 }
 
 function subvec(v, start, end) {
-  const e = end === undefined ? v._arr.length : end;
-  return new PersistentVector(v._arr.slice(start, e), null);
+  if (v instanceof PersistentVector) {
+    const e = end === undefined ? v._arr.length : end;
+    return new PersistentVector(v._arr.slice(start, e), null);
+  }
+  const len = count(v);
+  const e = end === undefined ? len : end;
+  const out = [];
+  for (let i = start; i < e; i++) out.push(nth(v, i));
+  return new PersistentVector(out, null);
+}
+
+function projectMapEntries(m, slot) {
+  if (m == null) return null;
+  const pm = m instanceof PersistentMap ? m : (m.__isRecord ? recordToMap(m) : null);
+  if (pm) {
+    return pm._count === 0 ? null : listLit(pm._entries.map((pair) => pair[slot]));
+  }
+  const s = seq(m);
+  if (!s) return null;
+  function stepProj(prevSq) {
+    return new LazySeq(() => {
+      const sq = next(prevSq);
+      if (!sq) return null;
+      const e = first(sq);
+      const v = e instanceof MapEntry ? (slot === 0 ? e.key : e.val) : nth(e, slot, null);
+      return new Cons(v, stepProj(sq));
+    });
+  }
+  return new LazySeq(() => {
+    const e = first(s);
+    const v = e instanceof MapEntry ? (slot === 0 ? e.key : e.val) : nth(e, slot, null);
+    return new Cons(v, stepProj(s));
+  });
 }
 
 function destructureMap(x) {
@@ -1338,15 +2018,33 @@ function reduce(f, a, b) {
     }
     return acc;
   }
-  const arr = toJsArray(coll);
-  let i = 0;
-  if (!hasInit) {
-    if (arr.length === 0) return invoke(f);
-    acc = arr[0]; i = 1;
+  if (coll instanceof Eduction) {
+    return hasInit
+      ? transduce(coll.xform, completing(f), acc, coll.coll)
+      : transduce(coll.xform, completing(f), invoke(f), coll.coll);
   }
-  for (; i < arr.length; i++) {
-    acc = invoke(f, acc, arr[i]);
+  if (coll != null && typeof coll === "object") {
+    if (coll.__reifyProtos && coll.__reifyProtos["cljs.core/IReduce"]) {
+      return hasInit
+        ? coll.__reifyProtos["cljs.core/IReduce"]._reduce(coll, f, acc)
+        : coll.__reifyProtos["cljs.core/IReduce"]._reduce(coll, f);
+    }
+    if (coll.__protos && coll.__protos["cljs.core/IReduce"]) {
+      return hasInit
+        ? coll.__protos["cljs.core/IReduce"]._reduce(coll, f, acc)
+        : coll.__protos["cljs.core/IReduce"]._reduce(coll, f);
+    }
+  }
+  let s = seq(coll);
+  if (!hasInit) {
+    if (s == null) return invoke(f);
+    acc = first(s);
+    s = next(s);
+  }
+  while (s != null) {
+    acc = invoke(f, acc, first(s));
     if (acc instanceof Reduced) return acc.val;
+    s = next(s);
   }
   return acc;
 }
@@ -1368,6 +2066,12 @@ function reduceKv(f, init, coll) {
       if (acc instanceof Reduced) return acc.val;
     }
     return acc;
+  }
+  if (coll.__reifyProtos && coll.__reifyProtos["cljs.core/IKVReduce"]) {
+    return coll.__reifyProtos["cljs.core/IKVReduce"]._kv_reduce(coll, f, init);
+  }
+  if (coll.__protos && coll.__protos["cljs.core/IKVReduce"]) {
+    return coll.__protos["cljs.core/IKVReduce"]._kv_reduce(coll, f, init);
   }
   return acc;
 }
@@ -1404,6 +2108,61 @@ function completing(f, cf) {
   };
 }
 
+function isLazyOrCustomSeq(c) {
+  if (c == null) return false;
+  if (c instanceof LazySeq || c instanceof Cons || c instanceof Eduction) return true;
+  if (isSeq(c) && !(c instanceof PersistentList)) return true;
+  if (typeof c === "object" &&
+      !(c instanceof PersistentVector) && !(c instanceof PersistentList) &&
+      !(c instanceof PersistentMap) && !(c instanceof PersistentSet) &&
+      !(c instanceof MapEntry) && !(c instanceof PersistentQueue) &&
+      !Array.isArray(c) && !c.__isRecord) {
+    return Boolean(
+      (c.__protos && c.__protos["cljs.core/ISeqable"]) ||
+      (c.__reifyProtos && c.__reifyProtos["cljs.core/ISeqable"])
+    );
+  }
+  return false;
+}
+
+function lazyXformSeq(xform, colls) {
+  const buf = [];
+  let done = false;
+  let needAdvance = false;
+  let sqs = colls.map(seq);
+  const xf = invoke(xform, function(...args) {
+    if (args.length === 2) buf.push(args[1]);
+    return null;
+  });
+  function step() {
+    return new LazySeq(() => {
+      while (buf.length === 0 && !done) {
+        if (needAdvance) {
+          sqs = sqs.map(next);
+          needAdvance = false;
+        }
+        if (sqs.some(s => s == null)) {
+          done = true;
+          invoke(xf, null);
+        } else {
+          const items = sqs.map(first);
+          const r = invoke(xf, null, ...items);
+          if (r instanceof Reduced) {
+            done = true;
+            invoke(xf, null);
+          } else {
+            needAdvance = true;
+          }
+        }
+      }
+      if (buf.length === 0) return null;
+      const head = buf.shift();
+      return new Cons(head, step());
+    });
+  }
+  return seq(step());
+}
+
 function map(f, ...colls) {
   if (colls.length === 0) {
     return (rf) => function(...args) {
@@ -1413,30 +2172,38 @@ function map(f, ...colls) {
     };
   }
   if (colls.length === 1) {
-    if (colls[0] instanceof LazySeq || colls[0] instanceof Cons) {
-      function step1(s) {
+    if (isLazyOrCustomSeq(colls[0])) {
+      function step1Next(prevSq) {
         return new LazySeq(() => {
-          const sq = seq(s);
+          const sq = next(prevSq);
           if (sq == null) return null;
-          return new Cons(invoke(f, first(sq)), step1(rest(sq)));
+          return new Cons(invoke(f, first(sq)), step1Next(sq));
         });
       }
-      return step1(colls[0]);
+      return new LazySeq(() => {
+        const sq = seq(colls[0]);
+        if (sq == null) return null;
+        return new Cons(invoke(f, first(sq)), step1Next(sq));
+      });
     }
     const arr = toJsArray(colls[0]);
     const out = new Array(arr.length);
     for (let i = 0; i < arr.length; i++) out[i] = invoke(f, arr[i]);
     return listLit(out);
   }
-  if (colls.some(c => c instanceof LazySeq || c instanceof Cons)) {
-    function stepN(ss) {
+  if (colls.some(isLazyOrCustomSeq)) {
+    function stepNNext(prevSqs) {
       return new LazySeq(() => {
-        const sqs = ss.map(seq);
+        const sqs = prevSqs.map(next);
         if (sqs.some(x => x == null)) return null;
-        return new Cons(invoke(f, ...sqs.map(first)), stepN(sqs.map(rest)));
+        return new Cons(invoke(f, ...sqs.map(first)), stepNNext(sqs));
       });
     }
-    return stepN(colls);
+    return new LazySeq(() => {
+      const sqs = colls.map(seq);
+      if (sqs.some(x => x == null)) return null;
+      return new Cons(invoke(f, ...sqs.map(first)), stepNNext(sqs));
+    });
   }
   const arrs = colls.map(toJsArray);
   let len = Infinity;
@@ -1473,19 +2240,27 @@ function filter(pred, coll) {
       return truth(invoke(pred, args[1])) ? invoke(rf, args[0], args[1]) : args[0];
     };
   }
-  if (coll instanceof LazySeq || coll instanceof Cons) {
-    function step(s) {
+  if (isLazyOrCustomSeq(coll)) {
+    function stepNext(prevSq) {
       return new LazySeq(() => {
-        let sq = seq(s);
+        let sq = next(prevSq);
         while (sq != null) {
           const x = first(sq);
-          if (truth(invoke(pred, x))) return new Cons(x, step(rest(sq)));
+          if (truth(invoke(pred, x))) return new Cons(x, stepNext(sq));
           sq = next(sq);
         }
         return null;
       });
     }
-    return step(coll);
+    return new LazySeq(() => {
+      let sq = seq(coll);
+      while (sq != null) {
+        const x = first(sq);
+        if (truth(invoke(pred, x))) return new Cons(x, stepNext(sq));
+        sq = next(sq);
+      }
+      return null;
+    });
   }
   return listLit(toJsArray(coll).filter(x => truth(invoke(pred, x))));
 }
@@ -1641,12 +2416,27 @@ function take(n, coll) {
     };
   }
   if (n <= 0 || coll == null) return EMPTY_LIST;
+  if (isLazyOrCustomSeq(coll)) {
+    function stepTakeNext(rem, prevSq) {
+      return new LazySeq(() => {
+        if (rem <= 0) return null;
+        const sq = next(prevSq);
+        if (sq == null) return null;
+        return new Cons(first(sq), rem === 1 ? null : stepTakeNext(rem - 1, sq));
+      });
+    }
+    return new LazySeq(() => {
+      const sq = seq(coll);
+      if (sq == null) return null;
+      return new Cons(first(sq), n === 1 ? null : stepTakeNext(n - 1, sq));
+    });
+  }
   const out = [];
   let s = seq(coll), k = n;
   while (s != null && k > 0) {
     out.push(first(s));
-    s = next(s);
     k--;
+    if (k > 0) s = next(s);
   }
   return listLit(out);
 }
@@ -1663,7 +2453,7 @@ function drop(n, coll) {
     };
   }
   if (coll == null) return EMPTY_LIST;
-  if (coll instanceof LazySeq || coll instanceof Cons) {
+  if (isLazyOrCustomSeq(coll)) {
     let s = seq(coll), k = n;
     while (s != null && k > 0) { s = next(s); k--; }
     return s == null ? EMPTY_LIST : s;
@@ -1821,6 +2611,18 @@ function compare(a, b) {
     }
     return 0;
   }
+  if (satisfies("cljs.core/IComparable", a)) {
+    return protoCall("cljs.core/IComparable", "_compare", a, [b]);
+  }
+  if (isVector(a) && isVector(b)) {
+    const la = count(a), lb = count(b);
+    if (la !== lb) return la < lb ? -1 : 1;
+    for (let i = 0; i < la; i++) {
+      const c = compare(nth(a, i), nth(b, i));
+      if (c !== 0) return c;
+    }
+    return 0;
+  }
   if (a instanceof Date && b instanceof Date) return compare(a.getTime(), b.getTime());
   const sa = String(a), sb = String(b);
   return sa < sb ? -1 : (sa > sb ? 1 : 0);
@@ -1890,6 +2692,12 @@ function memoize(f) {
 
 priv const RT_PART_4: str = r##"
 // ---- Stringification & JS Conversion ----
+function writeToWriter(w, s) {
+  if (!w) return;
+  if (typeof w._write === "function") w._write(s);
+  else if (typeof w.append === "function") w.append(s);
+}
+
 function str(...args) {
   let out = "";
   for (const x of args) {
@@ -1900,6 +2708,7 @@ function str(...args) {
     else if (x instanceof UUID) out += x.uuid;
     else if (x.__isRecord && typeof x.toString === "function" && x.toString !== Object.prototype.toString) out += x.toString();
     else if (isColl(x)) out += prStr(x);
+    else if (typeof x === "object" && x.toString === Object.prototype.toString && satisfies("cljs.core/IPrintWithWriter", x)) out += prOne(x);
     else out += String(x);
   }
   return out;
@@ -1911,18 +2720,38 @@ function prStr(...args) {
 function prOne(x) {
   if (x === null || x === undefined) return "nil";
   if (typeof x === "boolean") return x ? "true" : "false";
-  if (typeof x === "number") return String(x);
+  if (typeof x === "number") {
+    if (Number.isNaN(x)) return '##NaN';
+    if (x === Infinity) return '##Inf';
+    if (x === -Infinity) return '##-Inf';
+    return String(x);
+  }
   if (typeof x === "string") return JSON.stringify(x);
   if (x instanceof Keyword) return x.toString();
   if (x instanceof Sym) return x.toString();
   if (x instanceof Var) return "#'" + x.ns + "/" + x.name;
   if (x instanceof UUID) return '#uuid "' + x.uuid + '"';
   if (x instanceof RegExp) return '#"' + x.source + '"';
+  if (x instanceof Date) return '#inst "' + x.toISOString().replace("Z", "-00:00") + '"';
+  if (Array.isArray(x)) return "#js [" + x.map(prOne).join(" ") + "]";
   if (x instanceof PersistentVector || x instanceof MapEntry) return "[" + x._arr.map(prOne).join(" ") + "]";
   if (x instanceof PersistentList || x instanceof LazySeq || x instanceof Cons) return "(" + toJsArray(x).map(prOne).join(" ") + ")";
   if (x instanceof PersistentSet) return '#{' + x._map._entries.map(([k]) => prOne(k)).join(" ") + "}";
   if (x instanceof PersistentMap) return "{" + x._entries.map(([k, v]) => prOne(k) + " " + prOne(v)).join(", ") + "}";
+  if (satisfies("cljs.core/IPrintWithWriter", x)) {
+    const sb = new StringBuffer();
+    const w = new StringBufferWriter(sb);
+    protoCall("cljs.core/IPrintWithWriter", "_pr_writer", x, [w, EMPTY_MAP]);
+    return sb.toString();
+  }
   if (x.__isRecord) return '#' + (x.__recordName || "Record") + prOne(recordToMap(x));
+  if (typeof x === "object") {
+    const proto = Object.getPrototypeOf(x);
+    if (proto === Object.prototype || proto === null) {
+      const ks = Object.keys(x);
+      return "#js {" + ks.map((k) => (/^[A-Za-z_*+?!\-'][\w*+?!\-']*$/.test(k) ? ":" + k : JSON.stringify(k)) + " " + prOne(x[k])).join(", ") + "}";
+    }
+  }
   return String(x);
 }
 
@@ -1943,13 +2772,28 @@ function cljToJs(x, ...opts) {
     if (typeof v === "string" || typeof v === "number" || typeof v === "boolean") return v;
     if (v instanceof Keyword) return keyFn ? invoke(keyFn, v) : v.name;
     if (v instanceof Sym) return v.name;
+    if (satisfies("cljs.core/IEncodeJS", v)) {
+      return protoCall("cljs.core/IEncodeJS", "_clj__GT_js", v, []);
+    }
     if (v instanceof PersistentMap || v.__isRecord) {
       const m = v instanceof PersistentMap ? v : recordToMap(v);
       const o = {};
       for (const [k, val] of m._entries) o[keyToJs(k, keyFn)] = conv(val);
       return o;
     }
-    if (isSequential(v) || v instanceof PersistentSet) {
+    if (isMap(v)) {
+      const o = {};
+      let s = seq(v);
+      while (s != null) {
+        const e = first(s);
+        const k = e instanceof MapEntry ? e.key : nth(e, 0);
+        const val = e instanceof MapEntry ? e.val : nth(e, 1);
+        o[keyToJs(k, keyFn)] = conv(val);
+        s = next(s);
+      }
+      return o;
+    }
+    if (isSequential(v) || isSet(v)) {
       return toJsArray(v).map(conv);
     }
     return v;
@@ -1990,7 +2834,8 @@ function parseKeywordStr(s) {
 // ---- Core Protocol Helpers ----
 function builtinSatisfies(key, x) {
   if (x == null) return false;
-  if (key === "cljs.core/ISeqable") return isColl(x) || Array.isArray(x) || typeof x === "string";
+  if (key === "cljs.core/ISeqable") return isColl(x) || x instanceof Eduction || Array.isArray(x) || typeof x === "string";
+  if (key === "cljs.core/IReduce") return isColl(x) || x instanceof Eduction || Array.isArray(x);
   if (key === "cljs.core/IMap") return isMap(x);
   if (key === "cljs.core/IVector") return isVector(x);
   if (key === "cljs.core/ISet") return isSet(x);
@@ -2007,6 +2852,7 @@ function builtinSatisfies(key, x) {
   if (key === "cljs.core/IMeta" || key === "cljs.core/IWithMeta") return x instanceof PersistentVector || x instanceof PersistentMap || x instanceof PersistentSet || x instanceof PersistentList || x instanceof Sym || x instanceof Var || x instanceof LazySeq || x instanceof Cons || (x != null && Boolean(x.__isRecord));
   if (key === "cljs.core/IDeref") return x instanceof Atom || x instanceof Volatile || x instanceof Delay || x instanceof Reduced || x instanceof Var;
   if (key === "cljs.core/IPending") return x instanceof Delay || x instanceof LazySeq;
+  if (key === "cljs.core/IIterable") return x instanceof PersistentVector || x instanceof PersistentMap || x instanceof PersistentSet || x instanceof PersistentList || x instanceof Cons || x instanceof RSeq || x instanceof MapEntry || x instanceof PersistentQueue || x instanceof Eduction;
   if (key === "cljs.core/IWriter") return x instanceof StringBufferWriter || (x != null && typeof x.append === "function");
   return false;
 }
@@ -2037,19 +2883,38 @@ function builtinProtoCall(key, methodMunged, target, args) {
   if (methodMunged === "_with_meta") return withMeta(target, args[0]);
   if (methodMunged === "_reduce") return args.length >= 2 ? reduce(args[0], args[1], target) : reduce(args[0], target);
   if (methodMunged === "_kv_reduce") return reduceKv(args[0], args[1], target);
+  if (methodMunged === "_iterator") {
+    let s = seq(target);
+    return {
+      hasNext() { return s !== null; },
+      next() { const v = first(s); s = next(s); return v; }
+    };
+  }
   return NOT_FOUND;
 }
 
 function withMeta(x, m) {
   if (x == null) return null;
   if (x instanceof PersistentVector) return new PersistentVector(x._arr, m);
-  if (x instanceof PersistentMap) return new PersistentMap(x._entries, m, x._cmp);
+  if (x instanceof PersistentMap) return x._withMeta(m);
   if (x instanceof PersistentSet) return new PersistentSet(x._map, m);
-  if (x instanceof PersistentList) return new PersistentList(x._arr, m);
+  if (x instanceof PersistentList) return new PersistentList(x._base, m, x._offset);
   if (x instanceof Sym) return new Sym(x.ns, x.name, m);
   if (x instanceof Var) return new Var(x.ns, x.name, x.getter, m);
   if (x instanceof Cons) { const c = new Cons(x._head, x._tail); c._meta = m; return c; }
+  if (x instanceof RSeq) { return new RSeq(x.v, x.i, m); }
   if (x instanceof LazySeq) { const l = new LazySeq(() => x._realize()); l._meta = m; return l; }
+  if (x.__reifyProtos && x.__reifyProtos["cljs.core/IWithMeta"]) {
+    return x.__reifyProtos["cljs.core/IWithMeta"]._with_meta(x, m);
+  }
+  if (x.__protos && x.__protos["cljs.core/IWithMeta"]) {
+    return x.__protos["cljs.core/IWithMeta"]._with_meta(x, m);
+  }
+  if (x.__isRecord) {
+    const clone = Object.assign(Object.create(Object.getPrototypeOf(x)), x);
+    clone._meta = m;
+    return clone;
+  }
   if (typeof x === "object" || typeof x === "function") {
     try { x._meta = m; } catch (_) {}
   }
@@ -2393,7 +3258,38 @@ const goog = {
     insertAt: (a, x, i) => { a.splice(i, 0, x); },
     insertArrayAt: (a, xs, i) => { a.splice(i ?? 0, 0, ...xs); },
     removeAt: (a, i) => a.splice(i, 1).length > 0,
-    stableSort: (a, cmp) => { a.sort(cmp); },
+    defaultCompare: (a, b) => (a > b ? 1 : a < b ? -1 : 0),
+    inverseDefaultCompare: (a, b) => -(a > b ? 1 : a < b ? -1 : 0),
+    defaultCompareEquality: (a, b) => a === b,
+    sort: (a, cmp) => { a.sort(cmp || ((x, y) => (x > y ? 1 : x < y ? -1 : 0))); },
+    stableSort: (a, cmp) => { a.sort(cmp || ((x, y) => (x > y ? 1 : x < y ? -1 : 0))); },
+    equals: (a, b, eqFn) => {
+      if (!a || !b || a.length !== b.length) return false;
+      const eq = eqFn || ((x, y) => x === y);
+      for (let i = 0; i < a.length; i++) if (!eq(a[i], b[i])) return false;
+      return true;
+    },
+    compare3: (a, b, cmpFn) => {
+      const cmp = cmpFn || ((x, y) => (x > y ? 1 : x < y ? -1 : 0));
+      const l = Math.min(a.length, b.length);
+      for (let i = 0; i < l; i++) {
+        const r = cmp(a[i], b[i]);
+        if (r !== 0) return r;
+      }
+      return a.length > b.length ? 1 : a.length < b.length ? -1 : 0;
+    },
+    binarySearch: (a, target, cmpFn) => {
+      const cmp = cmpFn || ((x, y) => (x > y ? 1 : x < y ? -1 : 0));
+      let lo = 0, hi = a.length;
+      let found = false;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        const r = cmp(target, a[mid]);
+        if (r > 0) lo = mid + 1;
+        else { hi = mid; found = r === 0; }
+      }
+      return found ? lo : -lo - 1;
+    },
     forEach: (a, f) => a.forEach(f),
     extend: (a, ...more) => { for (const m of more) Array.isArray(m) ? a.push(...m) : a.push(m); },
     shuffle: (a) => {
@@ -2839,6 +3735,14 @@ Object.assign(core, {
   ICounted: { __protoKey: "cljs.core/ICounted" },
   IIndexed: { __protoKey: "cljs.core/IIndexed" },
   IAssociative: { __protoKey: "cljs.core/IAssociative" },
+  IFind: { __protoKey: "cljs.core/IFind" },
+  IVector: { __protoKey: "cljs.core/IVector" },
+  ASeq: { __protoKey: "cljs.core/ASeq" },
+  IList: { __protoKey: "cljs.core/IList" },
+  IChunk: { __protoKey: "cljs.core/IChunk" },
+  IChunkedSeq: { __protoKey: "cljs.core/IChunkedSeq" },
+  IChunkedNext: { __protoKey: "cljs.core/IChunkedNext" },
+  IVolatile: { __protoKey: "cljs.core/IVolatile" },
   IMap: { __protoKey: "cljs.core/IMap" },
   ISet: { __protoKey: "cljs.core/ISet" },
   IStack: { __protoKey: "cljs.core/IStack" },
@@ -2875,9 +3779,40 @@ Object.assign(core, {
   IAtom: { __protoKey: "cljs.core/IAtom" },
   IEncodeJS: { __protoKey: "cljs.core/IEncodeJS" },
   PersistentQueue_DOT_EMPTY: PersistentQueue.EMPTY,
+  Keyword,
+  Symbol: Sym,
+  UUID,
+  Atom,
+  Var,
+  Volatile,
+  Delay,
+  Reduced,
+  ExceptionInfo,
+  List: PersistentList,
+  Cons,
+  LazySeq,
+  PersistentQueue,
+  MapEntry,
   IndexedSeq: PersistentList,
   PersistentArrayMapSeq: PersistentList,
   NodeSeq: PersistentList,
+  EmptyList: function EmptyList() {},
+  Range: function Range() {},
+  RSeq,
+  ChunkedCons: function ChunkedCons() {},
+  ChunkedSeq: function ChunkedSeq() {},
+  PersistentQueueSeq: function PersistentQueueSeq() {},
+  PersistentTreeMapSeq: function PersistentTreeMapSeq() {},
+  ArrayNodeSeq: function ArrayNodeSeq() {},
+  KeySeq: function KeySeq() {},
+  ValSeq: function ValSeq() {},
+  PersistentTreeMap: function PersistentTreeMap() {},
+  PersistentTreeSet: function PersistentTreeSet() {},
+  Subvec: function Subvec() {},
+  BlackNode: function BlackNode() {},
+  RedNode: function RedNode() {},
+  Eduction,
+  Repeat: function Repeat() {},
   // Additional core predicates & helpers
   var_QMARK_: (x) => x instanceof Var,
   delay_QMARK_: (x) => x instanceof Delay,
@@ -2893,7 +3828,52 @@ Object.assign(core, {
   },
   object_array: (x) => typeof x === "number" ? new Array(x) : toJsArray(x),
   unchecked_get: (o, k) => o == null ? undefined : o[k],
+  unchecked_set: (o, k, v) => (o[k] = v),
   unchecked_inc_int: (x) => (x + 1) | 0,
+  ITER_SYMBOL: Symbol.iterator,
+  ES6Iterator: (() => {
+    function ES6Iterator(s) { this._s = seq(s); }
+    ES6Iterator.prototype.next = function() {
+      if (this._s != null) {
+        const v = first(this._s);
+        this._s = next(this._s);
+        return { value: v, done: false };
+      }
+      return { value: undefined, done: true };
+    };
+    ES6Iterator.prototype[Symbol.iterator] = function() { return this; };
+    return ES6Iterator;
+  })(),
+  ES6EntriesIterator: (() => {
+    function ES6EntriesIterator(s) { this._s = seq(s); }
+    ES6EntriesIterator.prototype.next = function() {
+      if (this._s != null) {
+        const e = first(this._s);
+        this._s = next(this._s);
+        return { value: [nth(e, 0, null), nth(e, 1, null)], done: false };
+      }
+      return { value: undefined, done: true };
+    };
+    ES6EntriesIterator.prototype[Symbol.iterator] = function() { return this; };
+    return ES6EntriesIterator;
+  })(),
+  PersistentArrayMap: Object.assign(function PersistentArrayMap() {}, {
+    HASHMAP_THRESHOLD: 8,
+    EMPTY: EMPTY_MAP,
+    fromArray: (arr) => mapLit(arr),
+  }),
+  PersistentHashMap: Object.assign(PersistentMap, {
+    EMPTY: EMPTY_MAP,
+    fromArray: (arr) => mapLit(arr),
+  }),
+  PersistentHashSet: Object.assign(PersistentSet, {
+    EMPTY: EMPTY_SET,
+    fromArray: (arr) => setLit(arr),
+  }),
+  PersistentVector: Object.assign(PersistentVector, {
+    EMPTY: EMPTY_VEC,
+    fromArray: (arr) => vecLit(arr ? arr.slice() : []),
+  }),
   bounded_count: (n, coll) => {
     if (coll == null) return 0;
     if (coll instanceof PersistentVector || coll instanceof PersistentMap || coll instanceof PersistentSet || coll instanceof PersistentList || Array.isArray(coll) || typeof coll === "string") return count(coll);
@@ -2904,13 +3884,13 @@ Object.assign(core, {
   eduction: (...args) => {
     const coll = args[args.length - 1];
     const xforms = args.slice(0, -1);
-    const xf = xforms.length === 1 ? xforms[0] : comp(...xforms);
-    return into(EMPTY_VEC, xf, coll);
+    const xf = xforms.length === 0 ? core.identity : (xforms.length === 1 ? xforms[0] : comp(...xforms));
+    return new Eduction(xf, coll);
   },
+  __GT_Eduction: (xform, coll) => new Eduction(xform, coll),
   sequence: (xformOrColl, ...colls) => {
-    if (colls.length === 0) return listLit(toJsArray(xformOrColl));
-    if (colls.length === 1) return listLit(into(EMPTY_VEC, xformOrColl, colls[0])._arr);
-    return listLit(into(EMPTY_VEC, xformOrColl, colls[0])._arr);
+    if (colls.length === 0) return seq(xformOrColl) || EMPTY_LIST;
+    return lazyXformSeq(xformOrColl, colls) || EMPTY_LIST;
   },
   take_nth: function(n, coll) {
     if (arguments.length === 1) {
@@ -2936,15 +3916,24 @@ Object.assign(core, {
     while (!step.done) { out.push(step.value); step = it.next(); }
     return out.length === 0 ? null : listLit(out);
   },
-  es6_iterator: (coll) => toJsArray(coll)[Symbol.iterator](),
-  es6_entries_iterator: (coll) => toJsArray(coll).map(e => [core.key(e), core.val(e)])[Symbol.iterator](),
+  es6_iterator: (coll) => new core.ES6Iterator(coll),
+  es6_entries_iterator: (coll) => new core.ES6EntriesIterator(coll),
   swap_vals_BANG_: (a, f, ...args) => {
     const oldv = a.state;
     const newv = core.reset_BANG_(a, invoke(f, oldv, ...args));
     return vecLit([oldv, newv]);
   },
   hash_combine: hashCombine,
-  hash_unordered_coll: (c) => hash(c),
+  hash_unordered_coll: (c) => {
+    let h = 0, s = seq(c);
+    while (s) {
+      h = (h + hash(first(s))) | 0;
+      s = next(s);
+    }
+    return h;
+  },
+  hash_ordered_coll: hashOrderedSeq,
+  type__GT_str: (ty) => ty == null ? "nil" : (ty.cljs$lang$ctorStr || ty.__recordName || ty.name || String(ty)),
   caching_hash: (coll, hfn, hval) => hval != null ? hval : invoke(hfn, coll),
   fn__GT_comparator: (f) => (a, b) => {
     const r = invoke(f, a, b);
@@ -3001,12 +3990,27 @@ Object.assign(core, {
   _nth: nth,
   _find: find,
   _clj__GT_js: cljToJs,
-  pr_writer: (o, w) => { if (w && w.append) w.append(prOne(o)); },
+  pr_writer: (o, w, opts) => {
+    if (satisfies("cljs.core/IPrintWithWriter", o)) {
+      protoCall("cljs.core/IPrintWithWriter", "_pr_writer", o, [w, opts || EMPTY_MAP]);
+    } else {
+      writeToWriter(w, prOne(o));
+    }
+    return null;
+  },
   pr_sequential_writer: (w, prf, begin, sep, end, opts, coll) => {
-    if (w && w.append) w.append(begin + toJsArray(coll).map(prOne).join(sep) + end);
+    writeToWriter(w, begin);
+    const arr = toJsArray(coll);
+    for (let i = 0; i < arr.length; i++) {
+      if (i > 0) writeToWriter(w, sep);
+      if (typeof prf === "function") invoke(prf, arr[i], w, opts || EMPTY_MAP);
+      else writeToWriter(w, prOne(arr[i]));
+    }
+    writeToWriter(w, end);
+    return null;
   },
   pr_str_STAR_: prStr,
-  add_data_readers: () => EMPTY_MAP,
+  add_data_readers: (m) => m || EMPTY_MAP,
   register_tag_parser_BANG_: () => null,
   _: null,
   // Core predicates
@@ -3053,10 +4057,10 @@ Object.assign(core, {
   sequential_QMARK_: isSequential,
   seqable_QMARK_: (x) => x == null || isColl(x) || Array.isArray(x) || typeof x === "string" || satisfies("cljs.core/ISeqable", x),
   coll_QMARK_: isColl,
-  associative_QMARK_: (x) => isMap(x) || isVector(x),
-  indexed_QMARK_: (x) => isVector(x) || Array.isArray(x),
-  counted_QMARK_: (x) => isColl(x) || Array.isArray(x) || typeof x === "string",
-  reversible_QMARK_: (x) => isVector(x),
+  associative_QMARK_: (x) => isMap(x) || isVector(x) || satisfies("cljs.core/IAssociative", x),
+  indexed_QMARK_: (x) => isVector(x) || Array.isArray(x) || satisfies("cljs.core/IIndexed", x),
+  counted_QMARK_: (x) => isColl(x) || Array.isArray(x) || typeof x === "string" || satisfies("cljs.core/ICounted", x),
+  reversible_QMARK_: (x) => isVector(x) || satisfies("cljs.core/IReversible", x),
   sorted_QMARK_: (x) => x instanceof PersistentMap && Boolean(x._cmp),
   record_QMARK_: (x) => x != null && Boolean(x.__isRecord),
   map_entry_QMARK_: (x) => x instanceof MapEntry,
@@ -3064,7 +4068,9 @@ Object.assign(core, {
   uuid_QMARK_: (x) => x instanceof UUID,
   inst_QMARK_: (x) => x instanceof Date,
   array_QMARK_: (x) => Array.isArray(x),
-  object_QMARK_: (x) => x != null && typeof x === "object",
+  object_QMARK_: (x) => x != null && typeof x === "object" && x.constructor === Object,
+  iterable_QMARK_: (x) => satisfies("cljs.core/IIterable", x),
+  iter: (x) => core._iterator(x),
   undefined_QMARK_: (x) => x === undefined,
   any_QMARK_: () => true,
   char_QMARK_: (x) => typeof x === "string" && x.length === 1,
@@ -3086,9 +4092,9 @@ Object.assign(core, {
   },
   _EQ__EQ_: function(a, b, ...more) {
     if (arguments.length <= 1) return true;
-    if (a !== b) return false;
+    if (!equiv(a, b)) return false;
     let prev = b;
-    for (const m of more) { if (prev !== m) return false; prev = m; }
+    for (const m of more) { if (!equiv(prev, m)) return false; prev = m; }
     return true;
   },
   not_EQ_: function(...args) { return !core._EQ_(...args); },
@@ -3201,26 +4207,18 @@ Object.assign(core, {
   destructure_map: destructureMap,
   key: (e) => e instanceof MapEntry ? e.key : nth(e, 0),
   val: (e) => e instanceof MapEntry ? e.val : nth(e, 1),
-  keys: (m) => {
-    if (m == null) return null;
-    const pm = m instanceof PersistentMap ? m : (m.__isRecord ? recordToMap(m) : null);
-    if (!pm || pm._entries.length === 0) return null;
-    return listLit(pm._entries.map(([k]) => k));
-  },
-  vals: (m) => {
-    if (m == null) return null;
-    const pm = m instanceof PersistentMap ? m : (m.__isRecord ? recordToMap(m) : null);
-    if (!pm || pm._entries.length === 0) return null;
-    return listLit(pm._entries.map(([, v]) => v));
-  },
+  keys: (m) => projectMapEntries(m, 0),
+  vals: (m) => projectMapEntries(m, 1),
   vector: (...xs) => vecLit(xs),
   vec: (coll) => coll == null ? EMPTY_VEC : (coll instanceof PersistentVector ? coll : vecLit(toJsArray(coll))),
   list: (...xs) => listLit(xs),
   list_STAR_: (...args) => {
-    if (args.length === 0) return EMPTY_LIST;
-    const prefix = args.slice(0, -1);
-    const tail = toJsArray(args[args.length - 1]);
-    return listLit(prefix.concat(tail));
+    if (args.length === 0) return null;
+    let cur = seq(args[args.length - 1]);
+    for (let i = args.length - 2; i >= 0; i--) {
+      cur = new Cons(args[i], cur);
+    }
+    return cur;
   },
   hash_map: (...kvs) => mapLit(kvs),
   array_map: (...kvs) => mapLit(kvs),
@@ -3231,7 +4229,7 @@ Object.assign(core, {
     return cur;
   },
   sorted_map_by: (cmp, ...kvs) => {
-    const cfn = (a, b) => invoke(cmp, a, b);
+    const cfn = core.fn__GT_comparator(cmp);
     let cur = new PersistentMap([], null, cfn);
     for (let i = 0; i < kvs.length; i += 2) cur = cur._assoc(kvs[i], kvs[i + 1]);
     return cur;
@@ -3244,7 +4242,7 @@ Object.assign(core, {
     return new PersistentSet(m, null);
   },
   sorted_set_by: (cmp, ...xs) => {
-    const cfn = (a, b) => invoke(cmp, a, b);
+    const cfn = core.fn__GT_comparator(cmp);
     let m = new PersistentMap([], null, cfn);
     for (const x of xs) m = m._assoc(x, x);
     return new PersistentSet(m, null);
@@ -3290,16 +4288,16 @@ Object.assign(core, {
   },
   update_vals: (m, f) => {
     if (m == null) return EMPTY_MAP;
-    const pm = m instanceof PersistentMap ? m : recordToMap(m);
+    const entries = m instanceof PersistentMap ? m._entries : (m.__isRecord ? recordToMap(m)._entries : toJsArray(m).map(e => [core.key(e), core.val(e)]));
     const flat = [];
-    for (const [k, v] of pm._entries) flat.push(k, invoke(f, v));
+    for (const [k, v] of entries) flat.push(k, invoke(f, v));
     return mapLit(flat);
   },
   update_keys: (m, f) => {
     if (m == null) return EMPTY_MAP;
-    const pm = m instanceof PersistentMap ? m : recordToMap(m);
+    const entries = m instanceof PersistentMap ? m._entries : (m.__isRecord ? recordToMap(m)._entries : toJsArray(m).map(e => [core.key(e), core.val(e)]));
     const flat = [];
-    for (const [k, v] of pm._entries) flat.push(invoke(f, k), v);
+    for (const [k, v] of entries) flat.push(invoke(f, k), v);
     return mapLit(flat);
   },
   select_keys: (m, ks) => {
@@ -3325,8 +4323,8 @@ Object.assign(core, {
     for (const m of maps) {
       if (m == null) continue;
       if (acc == null) { acc = m; continue; }
-      const pm = m instanceof PersistentMap ? m : recordToMap(m);
-      for (const [k, v] of pm._entries) {
+      const entries = m instanceof PersistentMap ? m._entries : (m.__isRecord ? recordToMap(m)._entries : toJsArray(m).map(e => [core.key(e), core.val(e)]));
+      for (const [k, v] of entries) {
         acc = contains(acc, k) ? assoc(acc, k, invoke(f, get(acc, k), v)) : assoc(acc, k, v);
       }
     }
@@ -3337,62 +4335,82 @@ Object.assign(core, {
     if (c instanceof PersistentVector) return new TransientVector(c._arr.slice());
     if (c instanceof PersistentMap) return new TransientMap(c);
     if (c instanceof PersistentSet) return new TransientSet(c);
+    if (c != null && satisfies("cljs.core/IEditableCollection", c)) {
+      return protoCall("cljs.core/IEditableCollection", "_as_transient", c, []);
+    }
     return c;
   },
   transient: (c) => core.transient$(c),
   persistent_BANG_: (t) => {
     if (t instanceof TransientVector) return vecLit(t._arr);
-    if (t instanceof TransientMap) return new PersistentMap(t._entries, null, t._cmp);
-    if (t instanceof TransientSet) return new PersistentSet(new PersistentMap(t._map._entries, null, t._map._cmp), null);
-    if (t != null && t.__protos && t.__protos["cljs.core/ITransientCollection"]) {
+    if (t instanceof TransientMap) return t.toPersistent();
+    if (t instanceof TransientSet) return new PersistentSet(t._map.toPersistent(), null);
+    if (t != null && satisfies("cljs.core/ITransientCollection", t)) {
       return protoCall("cljs.core/ITransientCollection", "_persistent_BANG_", t, []);
     }
     return t;
   },
-  conj_BANG_: function(t, x) {
+  conj_BANG_: function(t, ...xs) {
     if (arguments.length === 0) return new TransientVector([]);
-    if (arguments.length === 1) return t;
-    if (t instanceof TransientVector) { t._arr.push(x); return t; }
-    if (t instanceof TransientSet) { core.assoc_BANG_(t._map, x, x); return t; }
-    if (t instanceof TransientMap) {
-      if (x instanceof MapEntry) return core.assoc_BANG_(t, x.key, x.val);
-      if (isVector(x)) return core.assoc_BANG_(t, x._arr[0], x._arr[1]);
-    }
-    if (t != null && t.__protos && t.__protos["cljs.core/ITransientCollection"]) {
-      return protoCall("cljs.core/ITransientCollection", "_conj_BANG_", t, [x]);
-    }
-    return t;
-  },
-  assoc_BANG_: (t, k, v) => {
-    if (t instanceof TransientMap) {
-      for (let i = 0; i < t._entries.length; i++) {
-        if (equiv(t._entries[i][0], k)) { t._entries[i] = [k, v]; return t; }
+    if (xs.length === 0) return t;
+    let cur = t;
+    for (const x of xs) {
+      if (cur instanceof TransientVector) { cur._arr.push(x); }
+      else if (cur instanceof TransientSet) { cur._map._assoc(x, x); }
+      else if (cur instanceof TransientMap) {
+        if (x instanceof MapEntry) cur = cur._assoc(x.key, x.val);
+        else if (isVector(x)) cur = cur._assoc(nth(x, 0), nth(x, 1));
+      } else if (cur != null && satisfies("cljs.core/ITransientCollection", cur)) {
+        cur = protoCall("cljs.core/ITransientCollection", "_conj_BANG_", cur, [x]);
       }
-      t._entries.push([k, v]);
+    }
+    return cur;
+  },
+  assoc_BANG_: (t, ...kvs) => {
+    let cur = t;
+    for (let i = 0; i + 1 < kvs.length; i += 2) {
+      const k = kvs[i], v = kvs[i + 1];
+      if (cur instanceof TransientMap) {
+        cur = cur._assoc(k, v);
+      } else if (cur instanceof TransientVector) {
+        cur._arr[k] = v;
+      } else if (cur != null && satisfies("cljs.core/ITransientAssociative", cur)) {
+        cur = protoCall("cljs.core/ITransientAssociative", "_assoc_BANG_", cur, [k, v]);
+      }
+    }
+    return cur;
+  },
+  dissoc_BANG_: (t, ...ks) => {
+    let cur = t;
+    for (const k of ks) {
+      if (cur instanceof TransientMap) {
+        cur = cur._dissoc(k);
+      } else if (cur != null && satisfies("cljs.core/ITransientMap", cur)) {
+        cur = protoCall("cljs.core/ITransientMap", "_dissoc_BANG_", cur, [k]);
+      }
+    }
+    return cur;
+  },
+  disj_BANG_: (t, ...ks) => {
+    let cur = t;
+    for (const k of ks) {
+      if (cur instanceof TransientSet) { core.dissoc_BANG_(cur._map, k); }
+      else if (cur != null && satisfies("cljs.core/ITransientSet", cur)) {
+        cur = protoCall("cljs.core/ITransientSet", "_disj_BANG_", cur, [k]);
+      }
+    }
+    return cur;
+  },
+  pop_BANG_: (t) => {
+    if (t instanceof TransientVector) {
+      if (t._arr.length === 0) throw new Error("Can't pop empty vector");
+      t._arr.pop();
       return t;
     }
-    if (t instanceof TransientVector) { t._arr[k] = v; return t; }
-    if (t != null && t.__protos && t.__protos["cljs.core/ITransientAssociative"]) {
-      return protoCall("cljs.core/ITransientAssociative", "_assoc_BANG_", t, [k, v]);
+    if (t != null && satisfies("cljs.core/ITransientVector", t)) {
+      return protoCall("cljs.core/ITransientVector", "_pop_BANG_", t, []);
     }
-    return t;
-  },
-  dissoc_BANG_: (t, k) => {
-    if (t instanceof TransientMap) {
-      t._entries = t._entries.filter(([ek]) => !equiv(ek, k));
-      return t;
-    }
-    if (t != null && t.__protos && t.__protos["cljs.core/ITransientMap"]) {
-      return protoCall("cljs.core/ITransientMap", "_dissoc_BANG_", t, [k]);
-    }
-    return t;
-  },
-  disj_BANG_: (t, k) => {
-    if (t instanceof TransientSet) { core.dissoc_BANG_(t._map, k); return t; }
-    if (t != null && t.__protos && t.__protos["cljs.core/ITransientSet"]) {
-      return protoCall("cljs.core/ITransientSet", "_disj_BANG_", t, [k]);
-    }
-    return t;
+    throw new Error("pop! not supported");
   },
   // Higher-order & sequences
   reduce, reduce_kv: reduceKv, transduce, into, completing,
@@ -3406,7 +4424,12 @@ Object.assign(core, {
   partition, partition_all: partitionAll, partition_by: partitionBy,
   group_by: groupBy, frequencies, sort, sort_by: sortBy,
   reverse: (c) => listLit(toJsArray(c).reverse()),
-  rseq: (c) => c == null || count(c) === 0 ? null : listLit(toJsArray(c).reverse()),
+  rseq: (c) => {
+    if (c == null) return null;
+    if (c.__reifyProtos && c.__reifyProtos["cljs.core/IReversible"]) return c.__reifyProtos["cljs.core/IReversible"]._rseq(c);
+    if (c.__protos && c.__protos["cljs.core/IReversible"]) return c.__protos["cljs.core/IReversible"]._rseq(c);
+    return count(c) === 0 ? null : listLit(toJsArray(c).reverse());
+  },
   interpose: function(sep, c) {
     if (arguments.length === 1) {
       return (rf) => {
@@ -3530,14 +4553,37 @@ Object.assign(core, {
   },
   deref: (x) => x == null ? null : (typeof x.deref === "function" ? x.deref() : protoCall("cljs.core/IDeref", "_deref", x, [])),
   reset_BANG_: (a, v) => {
+    if (!(a instanceof Atom) && satisfies("cljs.core/IReset", a)) {
+      return protoCall("cljs.core/IReset", "_reset_BANG_", a, [v]);
+    }
     const old = a.state; a.state = v;
     if (a._watches) for (const [k, f] of a._watches) invoke(f, k, a, old, v);
     return v;
   },
-  swap_BANG_: (a, f, ...args) => core.reset_BANG_(a, invoke(f, a.state, ...args)),
+  swap_BANG_: (a, f, ...args) => {
+    if (!(a instanceof Atom) && satisfies("cljs.core/ISwap", a)) {
+      if (args.length === 0) return protoCall("cljs.core/ISwap", "_swap_BANG_", a, [f]);
+      if (args.length === 1) return protoCall("cljs.core/ISwap", "_swap_BANG_", a, [f, args[0]]);
+      if (args.length === 2) return protoCall("cljs.core/ISwap", "_swap_BANG_", a, [f, args[0], args[1]]);
+      return protoCall("cljs.core/ISwap", "_swap_BANG_", a, [f, args[0], args[1], listLit(args.slice(2))]);
+    }
+    return core.reset_BANG_(a, invoke(f, a.state, ...args));
+  },
   compare_and_set_BANG_: (a, oldv, newv) => { if (equiv(a.state, oldv)) { core.reset_BANG_(a, newv); return true; } return false; },
-  add_watch: (a, k, f) => { if (a._watches) a._watches.set(k, f); return a; },
-  remove_watch: (a, k) => { if (a._watches) a._watches.delete(k); return a; },
+  add_watch: (a, k, f) => {
+    if (!(a instanceof Atom) && satisfies("cljs.core/IWatchable", a)) {
+      return protoCall("cljs.core/IWatchable", "_add_watch", a, [k, f]);
+    }
+    if (a._watches) a._watches.set(k, f);
+    return a;
+  },
+  remove_watch: (a, k) => {
+    if (!(a instanceof Atom) && satisfies("cljs.core/IWatchable", a)) {
+      return protoCall("cljs.core/IWatchable", "_remove_watch", a, [k]);
+    }
+    if (a._watches) a._watches.delete(k);
+    return a;
+  },
   volatile_BANG_: (v) => new Volatile(v),
   volatile_QMARK_: (x) => x instanceof Volatile,
   vreset_BANG_: (v, val) => { v.state = val; return val; },
@@ -3550,6 +4596,12 @@ Object.assign(core, {
     if (x == null) return null;
     if (x instanceof Var) {
       return x._meta || $VAR_META[x.ns + "/" + x.name] || mapLit([kw(null, "ns"), sym(null, x.ns), kw(null, "name"), sym(null, x.name)]);
+    }
+    if (x.__reifyProtos && x.__reifyProtos["cljs.core/IMeta"]) {
+      return x.__reifyProtos["cljs.core/IMeta"]._meta(x);
+    }
+    if (x.__protos && x.__protos["cljs.core/IMeta"]) {
+      return x.__protos["cljs.core/IMeta"]._meta(x);
     }
     return x._meta || null;
   },
@@ -3736,14 +4788,76 @@ Object.assign(core, {
     }
     return mapLit(flat);
   },
+  equiv_map: equivMap,
+  print_map: (m, prf, w, opts) => {
+    return core.pr_sequential_writer(
+      w,
+      (e, wr, op) => {
+        invoke(prf, core.key(e), wr, op);
+        writeToWriter(wr, " ");
+        invoke(prf, core.val(e), wr, op);
+      },
+      "{",
+      ", ",
+      "}",
+      opts || EMPTY_MAP,
+      seq(m)
+    );
+  },
+  _assoc_n: (coll, n, val) => {
+    if (coll instanceof PersistentVector) return assoc(coll, n, val);
+    return protoCall("cljs.core/IVector", "_assoc_n", coll, [n, val]);
+  },
+  _assoc_n_BANG_: (tcoll, n, val) => {
+    if (tcoll instanceof TransientVector) {
+      if (n === tcoll._arr.length) { tcoll._arr.push(val); return tcoll; }
+      if (n >= 0 && n < tcoll._arr.length) { tcoll._arr[n] = val; return tcoll; }
+      throw new Error("Index out of bounds");
+    }
+    return protoCall("cljs.core/ITransientVector", "_assoc_n_BANG_", tcoll, [n, val]);
+  },
+  _pop_BANG_: (t) => core.pop_BANG_(t),
+  _as_transient: (c) => core.transient$(c),
+  _persistent_BANG_: (t) => core.persistent_BANG_(t),
+  _conj_BANG_: (t, x) => core.conj_BANG_(t, x),
+  _assoc_BANG_: (t, k, v) => core.assoc_BANG_(t, k, v),
+  _dissoc_BANG_: (t, k) => core.dissoc_BANG_(t, k),
+  _disj_BANG_: (t, k) => core.disj_BANG_(t, k),
+  _contains_key_QMARK_: contains,
+  _peek: peek,
+  _pop: pop,
+  _rseq: (c) => core.rseq(c),
+  _disjoin: (s, k) => disj(s, k),
+  _iterator: (coll) => {
+    if (coll != null && satisfies("cljs.core/IIterable", coll)) {
+      return protoCall("cljs.core/IIterable", "_iterator", coll, []);
+    }
+    let s = seq(coll);
+    return {
+      hasNext() { return s !== null; },
+      next() { const v = first(s); s = next(s); return v; }
+    };
+  },
   // Protocol method dispatch aliases
-  _lookup: (o, k, nf) => get(o, k, nf),
+  _lookup: function(o, k, nf) { return arguments.length >= 3 ? get(o, k, nf) : get(o, k); },
+  _compare: compare,
   _seq: seq, _first: first, _next: next, _rest: rest, _count: count,
   _conj: conj, _assoc: assoc, _dissoc: dissoc, _empty: empty, _equiv: equiv, _hash: hash,
   _deref: (o) => core.deref(o), _meta: (o) => core.meta(o), _with_meta: withMeta,
+  clone: cloneObj, _clone: cloneObj,
   _reduce: function(o, f, init) { return arguments.length === 3 ? reduce(f, init, o) : reduce(f, o); },
   _kv_reduce: (o, f, init) => reduceKv(f, init, o),
-  _pr_writer: (o) => prOne(o),
+  _pr_writer: (o, w, opts) => {
+    if (w) {
+      if (satisfies("cljs.core/IPrintWithWriter", o)) {
+        protoCall("cljs.core/IPrintWithWriter", "_pr_writer", o, [w, opts || EMPTY_MAP]);
+      } else {
+        writeToWriter(w, prOne(o));
+      }
+      return null;
+    }
+    return prOne(o);
+  },
 });
 
 function mungeSimple(name) {
@@ -3752,20 +4866,70 @@ function mungeSimple(name) {
     .replace(/\+/g, "_PLUS_").replace(/\*/g, "_STAR_").replace(/\//g, "_SLASH_");
 }
 
-function makeReify(protos) {
-  const obj = {};
-  obj.__reifyProtos = protos;
+function cloneObj(x) {
+  if (x == null || typeof x !== "object") return x;
+  if (satisfies("cljs.core/ICloneable", x)) {
+    return protoCall("cljs.core/ICloneable", "_clone", x, []);
+  }
+  if (x instanceof PersistentMap) {
+    const c = x._root
+      ? PersistentMap._fromRoot(x._root, x._count, x._meta)
+      : new PersistentMap(x._arr, x._meta, x._cmp);
+    if (x.__reifyProtos) c.__reifyProtos = Object.assign(Object.create(null), x.__reifyProtos);
+    return c;
+  }
+  if (x instanceof PersistentVector) {
+    const c = new PersistentVector(x._arr, x._meta);
+    if (x.__reifyProtos) c.__reifyProtos = Object.assign(Object.create(null), x.__reifyProtos);
+    return c;
+  }
+  if (x instanceof PersistentSet) {
+    const c = new PersistentSet(x._map, x._meta);
+    if (x.__reifyProtos) c.__reifyProtos = Object.assign(Object.create(null), x.__reifyProtos);
+    return c;
+  }
+  if (x instanceof PersistentList) {
+    const c = new PersistentList(x._base, x._meta, x._offset);
+    if (x.__reifyProtos) c.__reifyProtos = Object.assign(Object.create(null), x.__reifyProtos);
+    return c;
+  }
+  if (Array.isArray(x)) return x.slice();
+  const c = Object.assign(Object.create(Object.getPrototypeOf(x)), x);
+  if (x.__reifyProtos) c.__reifyProtos = Object.assign(Object.create(null), x.__reifyProtos);
+  return c;
+}
+
+function attachProtos(obj, protos) {
+  const prev = obj.__reifyProtos;
+  const table = Object.create(null);
+  if (prev) {
+    for (const k of Object.keys(prev)) table[k] = Object.assign(Object.create(null), prev[k]);
+  }
   for (const pk of Object.keys(protos)) {
     const methods = protos[pk];
+    table[pk] = Object.assign(table[pk] || Object.create(null), methods);
     for (const m of Object.keys(methods)) {
       if (pk === "Object") {
         obj[m] = function(...args) { return methods[m].apply(this, [this, ...args]); };
-      } else {
+      } else if (!(m === "_invoke" && pk !== "cljs.core/IFn")) {
         obj[m] = methods[m];
       }
     }
   }
+  obj.__reifyProtos = table;
   return obj;
+}
+
+function makeReify(protos) {
+  return attachProtos({ __isReify: true }, protos);
+}
+
+function makeSpecify(target, cloneTarget, protos) {
+  const obj = cloneTarget ? cloneObj(target) : target;
+  if (obj == null || (typeof obj !== "object" && typeof obj !== "function")) {
+    throw new Error("Cannot specify protocol implementations on primitive/nil value");
+  }
+  return attachProtos(obj, protos);
 }
 
 function arraySeq(argsLike, startIdx) {
@@ -3779,10 +4943,346 @@ function npmDefault(mod) {
   return (mod && mod.__esModule && mod.default !== undefined) ? mod.default : mod;
 }
 
+(() => {
+  const g = typeof globalThis !== "undefined" ? globalThis : global;
+  if (!g.goog) g.goog = goog;
+  if (!g.cljs) g.cljs = { core };
+  else if (!g.cljs.core) g.cljs.core = core;
+})();
+
 module.exports = {
   $NS, ensureNs, beginClosureModule, endClosureModule, truth, kw, sym, vecLit, listLit, mapLit, setLit,
   invoke, apply, defProtocol, extendType, protoCall, satisfies,
-  makeMultiFn, makeReify, arraySeq, npmDefault, equiv, hash,
+  makeMultiFn, makeReify, makeSpecify, arraySeq, npmDefault, equiv, hash,
   core, goog, Keyword, Sym, UUID, PersistentVector, PersistentMap, PersistentSet, PersistentList, MapEntry,
 };
 "##
+
+test "PersistentMap HAMT and TransientMap scale to 50k ops, handle hash collisions, and expose ES6Iterator/fromArray/goog.array" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("cljs-ts-rt-hamt") { dir =>
+            std.sys.Fs.write_atomic(std.path.join(dir, "cljs_rt.js"), emit_runtime_js())?
+            let verify_js = r##"
+            const assert = require('node:assert/strict');
+            const rt = require('./cljs_rt.js');
+            const $C = rt.core;
+
+            // 1. Standard cljs.core & goog.array helpers
+            assert.equal($C.ITER_SYMBOL, Symbol.iterator);
+            assert.equal(typeof $C.ES6Iterator, 'function');
+            assert.equal(typeof $C.ES6EntriesIterator, 'function');
+            const obj = {};
+            assert.equal($C.unchecked_set(obj, 'k', 42), 42);
+            assert.equal(obj.k, 42);
+
+            const it = $C.es6_iterator(rt.vecLit([10, 20]));
+            assert.equal(it instanceof $C.ES6Iterator, true);
+            assert.deepEqual([...it], [10, 20]);
+
+            const eit = $C.es6_entries_iterator(rt.vecLit([rt.vecLit(['a', 1]), rt.vecLit(['b', 2])]));
+            assert.equal(eit instanceof $C.ES6EntriesIterator, true);
+            assert.deepEqual([...eit], [['a', 1], ['b', 2]]);
+
+            const ed = $C.__GT_Eduction($C.map((x) => x + 1), rt.vecLit([1, 2, 3]));
+            assert.deepEqual($C.clj__GT_js($C.vec(ed)), [2, 3, 4]);
+
+            assert.equal($C._compare(rt.kw(null, 'a'), rt.kw(null, 'b')) < 0, true);
+            assert.equal(rt.goog.array.defaultCompare('a', 'b'), -1);
+            assert.equal(rt.goog.array.defaultCompare(5, 2), 1);
+            assert.equal(rt.goog.array.defaultCompare(3, 3), 0);
+
+            assert.equal($C.PersistentArrayMap.HASHMAP_THRESHOLD, 8);
+            const mFromArr = $C.PersistentArrayMap.fromArray([rt.kw(null, 'x'), 1, rt.kw(null, 'y'), 2], true, true);
+            assert.equal($C.get(mFromArr, rt.kw(null, 'y')), 2);
+            const hmFromArr = $C.PersistentHashMap.fromArray([rt.kw(null, 'k'), 99], true);
+            assert.equal($C.get(hmFromArr, rt.kw(null, 'k')), 99);
+
+            // 1b. TransientVector/Map/Set contains?/get/IFn, IAssociative -contains-key?, ISeqable keys/vals, and IPrintWithWriter
+            const tv = $C.transient$(rt.vecLit(['first', 'second']));
+            assert.equal($C.nth(tv, 1), 'second');
+            assert.equal($C.contains_QMARK_(tv, 1), true);
+            assert.equal($C.contains_QMARK_(tv, 5), false);
+            assert.equal($C.get(tv, 0), 'first');
+
+            const tset = $C.conj_BANG_($C.transient$(rt.setLit([])), 'dup');
+            assert.equal($C.contains_QMARK_(tset, 'dup'), true);
+            assert.equal($C.contains_QMARK_(tset, 'missing'), false);
+            assert.equal($C.get(tset, 'dup'), 'dup');
+            assert.equal(rt.invoke(tset, 'dup'), 'dup');
+
+            const tmap = $C.assoc_BANG_($C.transient$(rt.mapLit([])), 'mk', 123);
+            assert.equal($C.contains_QMARK_(tmap, 'mk'), true);
+            assert.equal($C.contains_QMARK_(tmap, 'nope'), false);
+            assert.equal(rt.invoke(tmap, 'mk'), 123);
+
+            function CustomMapLike() { this.__isCljsType = true; }
+            CustomMapLike.prototype.toString = function() { return $C.pr_str_STAR_(this); };
+            rt.extendType(CustomMapLike, 'cljs.core/ISeqable', {
+              _seq: () => rt.listLit([new rt.MapEntry('k1', 10), new rt.MapEntry('k2', 20)]),
+            });
+            rt.extendType(CustomMapLike, 'cljs.core/IPrintWithWriter', {
+              _pr_writer: (_self, writer, opts) =>
+                $C._pr_writer(rt.mapLit([rt.kw(null, 'id'), 7]), writer, opts),
+            });
+            const cml = new CustomMapLike();
+            assert.deepEqual($C.clj__GT_js($C.keys(cml)), ['k1', 'k2']);
+            assert.deepEqual($C.clj__GT_js($C.vals(cml)), [10, 20]);
+            assert.equal($C.pr_str(cml), '{:id 7}');
+            assert.equal(String(cml), '{:id 7}');
+
+            // 1c. Record protocol overrides (IEquiv, ICounted, IEmptyableCollection, IMeta/IWithMeta) & immutable record with-meta
+            function SampleRec(a, b, __meta, __extmap) {
+              this.a = a; this.b = b;
+              this.__isCljsType = true; this.__isRecord = true;
+              this.__recordName = 'demo/SampleRec';
+              this._meta = __meta || null; this.__extmap = __extmap || null;
+              this.__fields = [{ orig: 'a', prop: 'a' }, { orig: 'b', prop: 'b' }];
+              this.__fieldLookup = { a: 'a', b: 'b' };
+            }
+            const rPlain1 = new SampleRec(1, 2, null, null);
+            const rPlain2 = $C.with_meta(rPlain1, rt.mapLit([rt.kw(null, 'm'), 9]));
+            assert.equal($C.meta(rPlain1), null);
+            assert.equal($C.get($C.meta(rPlain2), rt.kw(null, 'm')), 9);
+
+            function CustomRec(items, cacheAtom, __meta, __extmap) {
+              this.items = items; this.cacheAtom = cacheAtom;
+              this.__isCljsType = true; this.__isRecord = true;
+              this.__recordName = 'demo/CustomRec';
+              this._meta = __meta || null; this.__extmap = __extmap || null;
+              this.__fields = [{ orig: 'items', prop: 'items' }, { orig: 'cacheAtom', prop: 'cacheAtom' }];
+              this.__fieldLookup = { items: 'items', cacheAtom: 'cacheAtom' };
+            }
+            rt.extendType(CustomRec, 'cljs.core/ICounted', { _count: (r) => $C.count(r.items) });
+            rt.extendType(CustomRec, 'cljs.core/IEquiv', { _equiv: (r1, r2) => (r2 instanceof CustomRec) && rt.equiv(r1.items, r2.items) });
+            rt.extendType(CustomRec, 'cljs.core/IEmptyableCollection', { _empty: (r) => new CustomRec(rt.vecLit([]), $C.atom(0), r._meta, null) });
+            const cr1 = new CustomRec(rt.vecLit([10, 20, 30]), $C.atom(1), null, null);
+            const cr2 = new CustomRec(rt.vecLit([10, 20, 30]), $C.atom(999), null, null);
+            assert.equal($C.count(cr1), 3);
+            assert.equal(rt.equiv(cr1, cr2), true);
+            assert.equal($C.count($C.empty(cr1)), 0);
+
+            // 1e. list* 1-arg empty -> null, hash_unordered_coll inside IHash without stack overflow, type->str, add_data_readers, and #js/##Inf pr-str
+            assert.equal($C.list_STAR_(rt.vecLit([])), null);
+            assert.deepEqual($C.clj__GT_js($C.list_STAR_(1, rt.vecLit([2, 3]))), [1, 2, 3]);
+            rt.extendType(CustomRec, 'cljs.core/ISeqable', { _seq: (r) => $C.seq(r.items) });
+            rt.extendType(CustomRec, 'cljs.core/IHash', { _hash: (r) => $C.hash_unordered_coll(r) });
+            assert.equal(typeof rt.hash(cr1), 'number');
+            assert.equal($C.type__GT_str(CustomRec), 'CustomRec');
+            assert.equal($C.type__GT_str(null), 'nil');
+            const mReaders = rt.mapLit([rt.sym(null, 'js'), 'ok']);
+            assert.equal($C.get($C.add_data_readers(mReaders), rt.sym(null, 'js')), 'ok');
+            assert.equal($C.pr_str([1, 'a']), '#js [1 "a"]');
+            assert.equal($C.pr_str({ count: 2, 'max-eid': 9 }), '#js {:count 2, :max-eid 9}');
+            assert.equal($C.pr_str(Infinity), '##Inf');
+            assert.equal($C.pr_str(-Infinity), '##-Inf');
+            assert.equal($C.pr_str(NaN), '##NaN');
+
+            // 1d. O(1) PersistentList / IndexedSeq next() over 50,000 elements (< 200ms)
+            const bigArr = [];
+            for (let i = 0; i < 50000; i++) bigArr.push(i);
+            const bigVec = rt.vecLit(bigArr);
+            const tSeq0 = Date.now();
+            let sCur = $C.seq(bigVec);
+            let sSum = 0;
+            while (sCur !== null) {
+              sSum += $C.first(sCur);
+              sCur = $C.next(sCur);
+            }
+            const seqElapsed = Date.now() - tSeq0;
+            assert.equal(sSum, (49999 * 50000) / 2);
+            assert.ok(seqElapsed < 200, `50k seq/next walk took ${seqElapsed}ms (expected < 200ms)`);
+
+            // 2. Forced hash-collision correctness across HAMT & TransientMap
+            function CollKey(id) { this.id = id; this.__isCljsType = true; }
+            rt.extendType(CollKey, 'cljs.core/IHash', { _hash: () => 777 });
+            rt.extendType(CollKey, 'cljs.core/IEquiv', { _equiv: (a, b) => (b instanceof CollKey) && a.id === b.id });
+
+            let cm = rt.mapLit([]);
+            let ctm = $C.transient$(rt.mapLit([]));
+            for (let i = 0; i < 30; i++) {
+              cm = $C.assoc(cm, new CollKey(i), i * 10);
+              ctm = $C.assoc_BANG_(ctm, new CollKey(i), i * 10);
+            }
+            for (let i = 0; i < 15; i++) {
+              cm = $C.assoc(cm, new CollKey(i), i * 100);
+              ctm = $C.assoc_BANG_(ctm, new CollKey(i), i * 100);
+            }
+            for (let i = 25; i < 30; i++) {
+              cm = $C.dissoc(cm, new CollKey(i));
+              ctm = $C.dissoc_BANG_(ctm, new CollKey(i));
+            }
+            const cpm = $C.persistent_BANG_(ctm);
+            assert.equal($C.count(cm), 25);
+            assert.equal($C.count(cpm), 25);
+            assert.equal(rt.equiv(cm, cpm), true);
+            assert.equal(rt.hash(cm), rt.hash(cpm));
+            for (let i = 0; i < 25; i++) {
+              const want = i < 15 ? i * 100 : i * 10;
+              assert.equal($C.get(cm, new CollKey(i)), want);
+              assert.equal($C.get(cpm, new CollKey(i)), want);
+            }
+            assert.equal($C.contains_QMARK_(cm, new CollKey(28)), false);
+
+            // 3. 50,000-entry PersistentMap + TransientMap scalability (< 3000ms)
+            const t0 = Date.now();
+            let pm = rt.mapLit([]);
+            let tm = $C.transient$(rt.mapLit([]));
+            for (let i = 1; i <= 50000; i++) {
+              pm = $C.assoc(pm, -i, i);
+              tm = $C.assoc_BANG_(tm, -i, i);
+            }
+            for (let i = 1; i <= 5000; i++) {
+              pm = $C.dissoc(pm, -i);
+              tm = $C.dissoc_BANG_(tm, -i);
+            }
+            const pm2 = $C.persistent_BANG_(tm);
+            const elapsed = Date.now() - t0;
+            assert.equal($C.count(pm), 45000);
+            assert.equal($C.count(pm2), 45000);
+            assert.equal($C.get(pm, -1), null);
+            assert.equal($C.get(pm, -5001), 5001);
+            assert.equal($C.get(pm, -50000), 50000);
+            assert.equal($C.get(pm2, -50000), 50000);
+            const pmMeta = $C.with_meta(pm, rt.mapLit([rt.kw(null, 'tag'), true]));
+            assert.equal($C.count(pmMeta), 45000);
+            assert.equal($C.get(pmMeta, -25000), 25000);
+            assert.equal($C.get($C.meta(pmMeta), rt.kw(null, 'tag')), true);
+            assert.ok(elapsed < 3000, `50k PersistentMap + TransientMap took ${elapsed}ms (expected < 3000ms)`);
+
+            // 4. object?, ==, multi-arg transient ops, MapEntry conj, iterable?/iter, BlackNode/RedNode, and PersistentMap hash parity
+            assert.equal($C.object_QMARK_({ a: 1 }), true);
+            assert.equal($C.object_QMARK_([1, 2]), false);
+            assert.equal($C.object_QMARK_(rt.vecLit([1, 2])), false);
+            assert.equal($C.object_QMARK_(rt.mapLit([rt.kw(null, 'a'), 1])), false);
+            assert.equal($C._EQ__EQ_(rt.mapLit([rt.kw(null, 'b'), 2]), rt.mapLit([rt.kw(null, 'b'), 2])), true);
+            const multiTm = $C.persistent_BANG_($C.assoc_BANG_($C.transient$(rt.mapLit([])), 'k1', 1, 'k2', 2));
+            assert.equal($C.count(multiTm), 2);
+            const multiDm = $C.persistent_BANG_($C.dissoc_BANG_($C.transient$(multiTm), 'k1', 'k2'));
+            assert.equal($C.count(multiDm), 0);
+            const multiTv = $C.persistent_BANG_($C.conj_BANG_($C.transient$(rt.vecLit([])), 10, 20, 30));
+            assert.deepEqual($C.clj__GT_js(multiTv), [10, 20, 30]);
+            const meConj = $C.conj(new rt.MapEntry(rt.kw(null, 'a'), 1), rt.kw(null, 'b'));
+            assert.deepEqual($C.clj__GT_js(meConj), ['a', 1, 'b']);
+            assert.equal($C.iterable_QMARK_(rt.vecLit([1])), true);
+            assert.equal($C.iter(rt.vecLit([99])).next(), 99);
+            assert.equal(typeof $C.BlackNode, 'function');
+            assert.equal(typeof $C.RedNode, 'function');
+            const mHashTarget = rt.mapLit([rt.kw(null, 'a'), 1, rt.kw(null, 'b'), 2]);
+            assert.equal(rt.hash(mHashTarget), $C.hash_unordered_coll(mHashTarget));
+
+            // 5. Lazy infinite sequence safety for ->Eduction, list*, and keys/vals over custom ISeq
+            function BoundedInfSeq(n) {
+              if (n > 10) throw new Error('Eager realization detected beyond lazy prefix');
+              this.n = n;
+              this.__isCljsType = true;
+            }
+            rt.extendType(BoundedInfSeq, 'cljs.core/ISeqable', { _seq: (s) => s });
+            rt.extendType(BoundedInfSeq, 'cljs.core/ISeq', {
+              _first: (s) => new rt.MapEntry('k' + s.n, s.n * 10),
+              _rest: (s) => new BoundedInfSeq(s.n + 1),
+            });
+            rt.extendType(BoundedInfSeq, 'cljs.core/INext', {
+              _next: (s) => new BoundedInfSeq(s.n + 1),
+            });
+            const lazyEd = $C.__GT_Eduction($C.map((e) => $C.val(e) + 1), new BoundedInfSeq(1));
+            assert.equal(lazyEd instanceof $C.Eduction, true);
+            assert.deepEqual($C.clj__GT_js($C.take(3, lazyEd)), [11, 21, 31]);
+            const lazyLs = $C.list_STAR_(new rt.MapEntry('k0', 0), new BoundedInfSeq(1));
+            assert.equal($C.count($C.take(3, lazyLs)), 3);
+            assert.deepEqual($C.clj__GT_js($C.take(3, $C.keys(new BoundedInfSeq(1)))), ['k1', 'k2', 'k3']);
+            assert.deepEqual($C.clj__GT_js($C.take(3, $C.vals(new BoundedInfSeq(1)))), [10, 20, 30]);
+
+            // 6. filter/remove over Eduction + strict prefix-only take (no n+1 tail pull), Cons/RSeq hash parity in HAMT,
+            //    sorted-map-by/sorted-set-by boolean predicate comparators, and specify preserving collection invocation
+            function StrictPrefixSeq(n) {
+              if (n > 3) throw new Error('Tail evaluated past requested take(3) prefix: ' + n);
+              this.n = n;
+              this.__isCljsType = true;
+            }
+            rt.extendType(StrictPrefixSeq, 'cljs.core/ISeqable', { _seq: (s) => s });
+            rt.extendType(StrictPrefixSeq, 'cljs.core/ISeq', {
+              _first: (s) => s.n,
+              _rest: (s) => new StrictPrefixSeq(s.n + 1),
+            });
+            rt.extendType(StrictPrefixSeq, 'cljs.core/INext', {
+              _next: (s) => new StrictPrefixSeq(s.n + 1),
+            });
+            assert.deepEqual($C.clj__GT_js($C.take(3, new StrictPrefixSeq(1))), [1, 2, 3]);
+            const filtEd = $C.filter($C.even_QMARK_, $C.eduction($C.map((e) => $C.val(e) / 10), new BoundedInfSeq(1)));
+            assert.deepEqual($C.clj__GT_js($C.take(3, filtEd)), [2, 4, 6]);
+
+            const consKey = $C.conj(rt.listLit([2, 3]), 1);
+            const vecKey = rt.vecLit([1, 2, 3]);
+            const rseqKey = new $C.RSeq(rt.vecLit([3, 2, 1]), 2, null);
+            assert.equal(rt.equiv(consKey, vecKey), true);
+            assert.equal(rt.equiv(rseqKey, vecKey), true);
+            assert.equal(rt.hash(consKey), rt.hash(vecKey));
+            assert.equal(rt.hash(rseqKey), rt.hash(vecKey));
+            let hamtSeqKeys = rt.mapLit([]);
+            for (let i = 0; i < 12; i++) hamtSeqKeys = $C.assoc(hamtSeqKeys, rt.vecLit([100 + i]), i);
+            hamtSeqKeys = $C.assoc(hamtSeqKeys, consKey, 'found-cons');
+            assert.equal($C.get(hamtSeqKeys, vecKey), 'found-cons');
+            assert.equal($C.get(hamtSeqKeys, rseqKey), 'found-cons');
+            hamtSeqKeys = $C.assoc(hamtSeqKeys, rseqKey, 'replaced');
+            assert.equal($C.count(hamtSeqKeys), 13);
+            assert.equal($C.get(hamtSeqKeys, consKey), 'replaced');
+            hamtSeqKeys = $C.dissoc(hamtSeqKeys, vecKey);
+            assert.equal($C.contains_QMARK_(hamtSeqKeys, consKey), false);
+
+            let smLt = $C.sorted_map_by($C._LT_, 3, 'c', 1, 'a', 2, 'b');
+            assert.equal($C.get(smLt, 1), 'a');
+            assert.equal($C.get(smLt, 2), 'b');
+            assert.equal($C.get(smLt, 9), null);
+            smLt = $C.assoc(smLt, 2, 'B');
+            assert.equal($C.count(smLt), 3);
+            assert.equal($C.get(smLt, 2), 'B');
+            assert.deepEqual($C.clj__GT_js($C.keys(smLt)), [1, 2, 3]);
+            smLt = $C.dissoc(smLt, 2);
+            assert.deepEqual($C.clj__GT_js($C.keys(smLt)), [1, 3]);
+            const ssGt = $C.sorted_set_by($C._GT_, 10, 30, 20, 20);
+            assert.equal($C.count(ssGt), 3);
+            assert.equal($C.contains_QMARK_(ssGt, 20), true);
+            assert.deepEqual($C.clj__GT_js($C.seq(ssGt)), [30, 20, 10]);
+
+            const specMap = rt.makeSpecify(rt.mapLit([rt.kw(null, 'alpha'), 77]), true, {
+              'demo/ITag': { tag: () => 't' },
+            });
+            assert.equal(rt.invoke(specMap, rt.kw(null, 'alpha')), 77);
+            assert.equal(rt.invoke(specMap, rt.kw(null, 'missing'), 'fb'), 'fb');
+            const specIfnOverride = rt.makeSpecify(rt.mapLit([rt.kw(null, 'alpha'), 77]), true, {
+              'cljs.core/IFn': { _invoke: (_self, k) => 'overridden:' + $C.name(k) },
+            });
+            assert.equal(rt.invoke(specIfnOverride, rt.kw(null, 'alpha')), 'overridden:alpha');
+
+            // 7. Strict element-1 lazy composition (no element-2 realization), Eduction transduce/reduce over custom ISeqable,
+            //    and Eduction protocol predicates (seqable?, iterable?)
+            const throwingSecond = $C.eduction(
+              $C.map((x) => {
+                if (x >= 2) throw new Error('Second element must not be evaluated when take(1) matches element 1');
+                return x;
+              }),
+              rt.vecLit([1, 2])
+            );
+            assert.equal($C.seqable_QMARK_(throwingSecond), true);
+            assert.equal($C.iterable_QMARK_(throwingSecond), true);
+            assert.equal($C.satisfies_QMARK_($C.IReduce, throwingSecond), true);
+            assert.deepEqual($C.clj__GT_js($C.take(1, $C.filter($C.odd_QMARK_, throwingSecond))), [1]);
+            assert.deepEqual(
+              $C.clj__GT_js($C.into(rt.vecLit([]), $C.take(3), new StrictPrefixSeq(1))),
+              [1, 2, 3]
+            );
+            function SeqableOnlyInf() { this.__isCljsType = true; }
+            rt.extendType(SeqableOnlyInf, 'cljs.core/ISeqable', { _seq: () => new StrictPrefixSeq(1) });
+            assert.deepEqual(
+              $C.clj__GT_js($C.take(2, $C.filter($C.pos_QMARK_, new SeqableOnlyInf()))),
+              [1, 2]
+            );
+            "##
+            let cmd = std.sys.command("node")
+            cmd.cwd = dir
+            cmd.args.push("-e")
+            cmd.args.push(verify_js)
+            let _ = std.sys.Process.run(cmd)?
+        }?
+    }
+}

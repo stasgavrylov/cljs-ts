@@ -82,18 +82,31 @@ priv fn push_js_regex(mut out: std.bytes.Bytes, pat: str) {
 }
 
 priv fn push_num_lit(mut out: std.bytes.Bytes, raw: str) {
-    if raw.ends_with("N") || raw.ends_with("M") {
+    if raw == "NaN" || raw == "Infinity" || raw == "-Infinity" {
+        out.push_str(raw)
+    } else if raw.ends_with("N") || raw.ends_with("M") {
         let v: view str = raw[0..(raw.len() - 1)]
         out.push_str(v)
     } else if raw.contains("r") || raw.contains("R") {
-        // Clojure radix literal like 16rFF or 2r1010
-        let parts = raw.split("r")
-        if parts.len() == 2 {
+        // Clojure radix literal like 16rFF, -16rFF, -36rr, +2r1010 (split at first r/R only)
+        let rb: [u8] = raw
+        let neg = rb.len() > 1 && rb[0] == '-'
+        let start_off: u64 = if rb.len() > 1 && (rb[0] == '-' || rb[0] == '+') { 1 } else { 0 }
+        let r_idx_opt: Option<u64> = for k in start_off..rb.len() {
+            if rb[k] == 'r' || rb[k] == 'R' { break .Some(k) }
+        } else {
+            .None
+        }
+        if r_idx_opt is .Some(r_idx) && r_idx > start_off && r_idx + 1 < rb.len() {
+            let rad_v: view str = raw[start_off..r_idx]
+            let dig_v: view str = raw[(r_idx + 1)..rb.len()]
+            if neg { out.push_str("(-") }
             out.push_str("parseInt(")
-            push_js_str(mut out, parts[1])
+            push_js_str(mut out, dig_v.to_owned())
             out.push_str(", ")
-            out.push_str(parts[0])
+            out.push_str(rad_v)
             out.push_byte(')')
+            if neg { out.push_byte(')') }
         } else {
             out.push_str(raw)
         }
@@ -494,7 +507,7 @@ priv fn emit_stmt(mut e: EmitCtx, expr_id: u32) {
             emit_expr(mut e, fn_e)
             e.out.push_str(");\n")
         }
-        .DefProtocol { name, methods } => {
+        .DefProtocol { name, methods, extend_via_meta } => {
             let ms = methods.clone()
             let mp = cljs_ts.munge.munge_ident(name)
             e.out.push_str("$$RT.defProtocol(")
@@ -510,7 +523,11 @@ priv fn emit_stmt(mut e: EmitCtx, expr_id: u32) {
                 push_js_str(mut e.out, cljs_ts.munge.munge_ident(ms[i]))
                 e.out.push_str(" }")
             }
-            e.out.push_str("]);\n")
+            if extend_via_meta {
+                e.out.push_str("], true);\n")
+            } else {
+                e.out.push_str("]);\n")
+            }
         }
         .DefType { name, fields, is_record, impls } => {
             emit_deftype(mut e, name.clone(), fields.clone(), is_record, impls.clone())
@@ -525,36 +542,159 @@ priv fn emit_stmt(mut e: EmitCtx, expr_id: u32) {
     }
 }
 
-priv fn emit_proto_methods_obj(mut e: EmitCtx, methods: Vec<cljs_ts.ir.ProtoMethodImpl>) {
-    e.out.push_str("{ ")
+priv fn group_proto_methods(
+    methods: Vec<cljs_ts.ir.ProtoMethodImpl>,
+    is_object_proto: bool,
+) -> Vec<(str, Vec<cljs_ts.ir.ProtoMethodImpl>)> {
+    let groups: Vec<(str, Vec<cljs_ts.ir.ProtoMethodImpl>)> = []
+    let idx_map: Map<str, u64> = Map.new()
     for i in 0..methods.len() {
-        if i > 0 { e.out.push_str(", ") }
-        let mm = if methods[i].proto_ns.is_empty() && methods[i].proto_name == "Object" {
-            cljs_ts.local_js.munge_js_prop_path(methods[i].method_name)
+        let m = methods[i]
+        let mm = if is_object_proto || (m.proto_ns.is_empty() && m.proto_name == "Object") {
+            cljs_ts.local_js.munge_js_prop_path(m.method_name)
         } else {
-            cljs_ts.munge.munge_ident(methods[i].method_name)
+            cljs_ts.munge.munge_ident(m.method_name)
         }
-        e.out.push_str(mm)
-        e.out.push_str(": function(")
-        let ps = methods[i].params.clone()
+        if idx_map.lookup(mm) is .Some(gidx) {
+            groups[gidx].1.push(m.clone())
+        } else {
+            let gidx = groups.len()
+            idx_map.insert(mm.clone(), gidx)
+            groups.push((mm, [m.clone()]))
+        }
+    }
+    groups
+}
+
+priv fn emit_proto_method_fn_with_fields(
+    mut e: EmitCtx,
+    overloads: Vec<cljs_ts.ir.ProtoMethodImpl>,
+    fields: Vec<str>,
+    use_deftype_fields: bool,
+    implicit_this_receiver: bool,
+) {
+    let prev_self = e.deftype_self.clone()
+    let prev_fields = e.deftype_fields.clone()
+    if use_deftype_fields {
+        e.deftype_fields = Set.new()
+        for fi in 0..fields.len() {
+            let _ = e.deftype_fields.insert(fields[fi].clone())
+        }
+    }
+
+    if overloads.len() == 1 {
+        let m = overloads[0]
+        e.out.push_str("function(")
+        let start_p: u64 = if implicit_this_receiver { 1 } else { 0 }
         let m_lvars: Vec<str> = []
-        for pi in 0..ps.len() {
-            if pi > 0 { e.out.push_str(", ") }
-            let mp = cljs_ts.munge.munge_ident(ps[pi])
-            m_lvars.push(mp.clone())
-            e.out.push_str(mp)
+        for pi in 0..m.params.len() {
+            m_lvars.push(cljs_ts.munge.munge_ident(m.params[pi]))
+        }
+        for pi in start_p..m.params.len() {
+            if pi > start_p { e.out.push_str(", ") }
+            e.out.push_str(m_lvars[pi])
         }
         e.out.push_str(") {\n")
-        if cljs_ts.analyzer.expr_has_recur(e.exprs, methods[i].body) {
+        if implicit_this_receiver && m.params.len() > 0 {
+            e.out.push_str("let ")
+            e.out.push_str(m_lvars[0])
+            e.out.push_str(" = this;\n")
+        }
+        if use_deftype_fields {
+            e.deftype_self = if implicit_this_receiver || m.params.len() == 0 {
+                "this"
+            } else {
+                m_lvars[0].clone()
+            }
+        }
+        if cljs_ts.analyzer.expr_has_recur(e.exprs, m.body) {
             e.out.push_str("while (true) {\n")
-            emit_return(mut e, methods[i].body, m_lvars, true)
+            emit_return(mut e, m.body, m_lvars, true)
             e.out.push_str("}\n")
         } else {
-            emit_return(mut e, methods[i].body, [], false)
+            emit_return(mut e, m.body, [], false)
         }
         e.out.push_str("}")
+    } else {
+        e.out.push_str("function() {\nswitch (arguments.length) {\n")
+        for oi in 0..overloads.len() {
+            let m = overloads[oi]
+            let expected_js_argc: u64 = if implicit_this_receiver {
+                if m.params.len() > 0 { m.params.len() - 1 } else { 0 }
+            } else {
+                m.params.len()
+            }
+            e.out.push_str("case ")
+            e.out.push_u64(expected_js_argc)
+            e.out.push_str(": {\n")
+            let m_lvars: Vec<str> = []
+            for pi in 0..m.params.len() {
+                m_lvars.push(cljs_ts.munge.munge_ident(m.params[pi]))
+            }
+            if implicit_this_receiver {
+                if m.params.len() > 0 {
+                    e.out.push_str("let ")
+                    e.out.push_str(m_lvars[0])
+                    e.out.push_str(" = this;\n")
+                }
+                for pi in 1..m.params.len() {
+                    e.out.push_str("let ")
+                    e.out.push_str(m_lvars[pi])
+                    e.out.push_str(" = arguments[")
+                    e.out.push_u64(pi - 1)
+                    e.out.push_str("];\n")
+                }
+            } else {
+                for pi in 0..m.params.len() {
+                    e.out.push_str("let ")
+                    e.out.push_str(m_lvars[pi])
+                    e.out.push_str(" = arguments[")
+                    e.out.push_u64(pi)
+                    e.out.push_str("];\n")
+                }
+            }
+            if use_deftype_fields {
+                e.deftype_self = if implicit_this_receiver || m.params.len() == 0 {
+                    "this"
+                } else {
+                    m_lvars[0].clone()
+                }
+            }
+            if cljs_ts.analyzer.expr_has_recur(e.exprs, m.body) {
+                e.out.push_str("while (true) {\n")
+                emit_return(mut e, m.body, m_lvars, true)
+                e.out.push_str("}\n")
+            } else {
+                emit_return(mut e, m.body, [], false)
+            }
+            e.out.push_str("}\n")
+        }
+        e.out.push_str("default: {\nthrow new Error('Invalid arity: ' + arguments.length);\n}\n}\n}")
+    }
+
+    e.deftype_self = prev_self
+    e.deftype_fields = prev_fields
+}
+
+priv fn emit_proto_methods_obj_with_fields(
+    mut e: EmitCtx,
+    methods: Vec<cljs_ts.ir.ProtoMethodImpl>,
+    fields: Vec<str>,
+    use_deftype_fields: bool,
+) {
+    let groups = group_proto_methods(methods, false)
+    e.out.push_str("{ ")
+    for gi in 0..groups.len() {
+        if gi > 0 { e.out.push_str(", ") }
+        e.out.push_str(groups[gi].0)
+        e.out.push_str(": ")
+        emit_proto_method_fn_with_fields(mut e, groups[gi].1.clone(), fields, use_deftype_fields, false)
     }
     e.out.push_str(" }")
+}
+
+priv fn emit_proto_methods_obj(mut e: EmitCtx, methods: Vec<cljs_ts.ir.ProtoMethodImpl>) {
+    emit_proto_methods_obj_with_fields(mut e, methods, [], false)
 }
 
 priv fn emit_deftype(
@@ -654,85 +794,24 @@ priv fn emit_deftype(
         let imp = impls[i]
         let pkey = if imp.proto_ns.is_empty() { imp.proto_name.clone() } else { "${imp.proto_ns}/${imp.proto_name}" }
         if pkey == "Object" {
-            for mi in 0..imp.methods.len() {
-                let m = imp.methods[mi]
-                let mm = cljs_ts.local_js.munge_js_prop_path(m.method_name)
+            let obj_groups = group_proto_methods(imp.methods, true)
+            for gi in 0..obj_groups.len() {
                 e.out.push_str("$$self.")
                 e.out.push_str(mname)
                 e.out.push_str(".prototype.")
-                e.out.push_str(mm)
-                e.out.push_str(" = function(")
-                for pi in 1..m.params.len() {
-                    if pi > 1 { e.out.push_str(", ") }
-                    e.out.push_str(cljs_ts.munge.munge_ident(m.params[pi]))
-                }
-                e.out.push_str(") {\n")
-                let m_lvars: Vec<str> = []
-                for pi in 0..m.params.len() {
-                    m_lvars.push(cljs_ts.munge.munge_ident(m.params[pi]))
-                }
-                if m.params.len() > 0 {
-                    e.out.push_str("let ")
-                    e.out.push_str(cljs_ts.munge.munge_ident(m.params[0]))
-                    e.out.push_str(" = this;\n")
-                }
-                let prev_self = e.deftype_self.clone()
-                let prev_fields = e.deftype_fields.clone()
-                e.deftype_self = "this"
-                e.deftype_fields = Set.new()
-                for fi in 0..fields.len() {
-                    let _ = e.deftype_fields.insert(fields[fi].clone())
-                }
-                if cljs_ts.analyzer.expr_has_recur(e.exprs, m.body) {
-                    e.out.push_str("while (true) {\n")
-                    emit_return(mut e, m.body, m_lvars, true)
-                    e.out.push_str("}\n")
-                } else {
-                    emit_return(mut e, m.body, [], false)
-                }
-                e.deftype_self = prev_self
-                e.deftype_fields = prev_fields
-                e.out.push_str("};\n")
+                e.out.push_str(obj_groups[gi].0)
+                e.out.push_str(" = ")
+                emit_proto_method_fn_with_fields(mut e, obj_groups[gi].1.clone(), fields, true, true)
+                e.out.push_str(";\n")
             }
         } else {
             e.out.push_str("$$RT.extendType($$self.")
             e.out.push_str(mname)
             e.out.push_str(", ")
             push_js_str(mut e.out, pkey)
-            e.out.push_str(", { ")
-            for mi in 0..imp.methods.len() {
-                if mi > 0 { e.out.push_str(", ") }
-                let m = imp.methods[mi]
-                let mm = cljs_ts.munge.munge_ident(m.method_name)
-                e.out.push_str(mm)
-                e.out.push_str(": function(")
-                let m_lvars: Vec<str> = []
-                for pi in 0..m.params.len() {
-                    if pi > 0 { e.out.push_str(", ") }
-                    let mp = cljs_ts.munge.munge_ident(m.params[pi])
-                    m_lvars.push(mp.clone())
-                    e.out.push_str(mp)
-                }
-                e.out.push_str(") {\n")
-                let prev_self = e.deftype_self.clone()
-                let prev_fields = e.deftype_fields.clone()
-                e.deftype_self = if m.params.len() > 0 { cljs_ts.munge.munge_ident(m.params[0]) } else { "this" }
-                e.deftype_fields = Set.new()
-                for fi in 0..fields.len() {
-                    let _ = e.deftype_fields.insert(fields[fi].clone())
-                }
-                if cljs_ts.analyzer.expr_has_recur(e.exprs, m.body) {
-                    e.out.push_str("while (true) {\n")
-                    emit_return(mut e, m.body, m_lvars, true)
-                    e.out.push_str("}\n")
-                } else {
-                    emit_return(mut e, m.body, [], false)
-                }
-                e.deftype_self = prev_self
-                e.deftype_fields = prev_fields
-                e.out.push_str("}")
-            }
-            e.out.push_str(" });\n")
+            e.out.push_str(", ")
+            emit_proto_methods_obj_with_fields(mut e, imp.methods, fields, true)
+            e.out.push_str(");\n")
         }
     }
 }
@@ -959,13 +1038,32 @@ priv fn emit_expr(mut e: EmitCtx, expr_id: u32) {
                 let n_slots = if segs.len() > 0 { segs.len() - 1 } else { 0 }
                 for i in 0..n_slots {
                     e.out.push_str(segs[i])
-                    e.out.push_byte('(')
                     if i < a.len() {
-                        emit_expr(mut e, a[i])
+                        let prev_trim = segs[i].trim()
+                        let next_trim = if i + 1 < segs.len() { segs[i + 1].trim() } else { "" }
+                        let is_obj_key_slot = (prev_trim.ends_with("{") || prev_trim.ends_with(",")) &&
+                            next_trim.starts_with(":")
+                        if is_obj_key_slot {
+                            let is_lit_key = match e.exprs.nodes[a[i].to_u64()].kind {
+                                .Str { .. } => true
+                                .Int { raw } => !raw.starts_with("-") && !raw.starts_with("+") && !raw.contains("r") && !raw.contains("R") && raw != "NaN" && raw != "Infinity"
+                                _ => false
+                            }
+                            if is_lit_key {
+                                emit_expr(mut e, a[i])
+                            } else {
+                                e.out.push_str("[(")
+                                emit_expr(mut e, a[i])
+                                e.out.push_str(")]")
+                            }
+                        } else {
+                            e.out.push_byte('(')
+                            emit_expr(mut e, a[i])
+                            e.out.push_byte(')')
+                        }
                     } else {
                         e.out.push_str("null")
                     }
-                    e.out.push_byte(')')
                 }
                 if segs.len() > n_slots {
                     e.out.push_str(segs[n_slots])
@@ -1116,6 +1214,24 @@ priv fn emit_expr(mut e: EmitCtx, expr_id: u32) {
         .Reify { impls } => {
             let ims = impls.clone()
             e.out.push_str("$$RT.makeReify({ ")
+            for i in 0..ims.len() {
+                if i > 0 { e.out.push_str(", ") }
+                let pkey = if ims[i].proto_ns.is_empty() { ims[i].proto_name.clone() } else { "${ims[i].proto_ns}/${ims[i].proto_name}" }
+                push_js_str(mut e.out, pkey)
+                e.out.push_str(": ")
+                emit_proto_methods_obj(mut e, ims[i].methods.clone())
+            }
+            e.out.push_str(" })")
+        }
+        .Specify { target, clone_target, impls } => {
+            let ims = impls.clone()
+            e.out.push_str("$$RT.makeSpecify(")
+            emit_expr(mut e, target)
+            if clone_target {
+                e.out.push_str(", true, { ")
+            } else {
+                e.out.push_str(", false, { ")
+            }
             for i in 0..ims.len() {
                 if i > 0 { e.out.push_str(", ") }
                 let pkey = if ims[i].proto_ns.is_empty() { ims[i].proto_name.clone() } else { "${ims[i].proto_ns}/${ims[i].proto_name}" }
@@ -1462,5 +1578,468 @@ test "emit Math/* host globals, imported class statics, js* raw templates, and d
         })
         assert bir.diagnostics.len() >= 1
         assert bir.diagnostics[0].construct == "js*"
+    }
+}
+
+test "deftype/extend-type/reify qualified and multi-arity methods, literal reader metadata, and js* object keys execute in Node" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("cljs-ts-proto-meta-jsstar") { dir =>
+            let src = """
+            (ns demo.proto-meta
+              (:require [clojure.string :as str-alias]))
+
+            (defprotocol IMetaStep
+              :extend-via-metadata true
+              (step-val [coll k]))
+
+            (extend-protocol IMetaStep
+              default
+              (step-val [_ _] :fallback-default))
+
+            (deftype CustomSeq [items]
+              cljs.core/ISequential
+              cljs.core/ISeqable
+              (-seq [_] (seq items)))
+
+            (deftype Box [state label]
+              Object
+              (fmt [this] label)
+              (fmt [this sep] (str label sep @state))
+              cljs.core/IDeref
+              (cljs.core/-deref [this] @state)
+              cljs.core/ISwap
+              (cljs.core/-swap! [this f] (swap! state f))
+              (cljs.core/-swap! [this f a] (swap! state f a))
+              (cljs.core/-swap! [this f a b] (swap! state f a b))
+              (cljs.core/-swap! [this f a b xs] (apply swap! state f a b xs))
+              cljs.core/ILookup
+              (cljs.core/-lookup [this k] (cljs.core/-lookup this k :default-nf))
+              (cljs.core/-lookup [this k nf] (if (= k :label) label nf)))
+
+            (defn ^:export exercise [n]
+              (let [b (->Box (atom n) "item")
+                    r (reify
+                        cljs.core/ILookup
+                        (cljs.core/-lookup [this k] (if (= k :ok) :single :missing))
+                        (cljs.core/-lookup [this k nf] (if (= k :ok) :pair nf)))
+                    v ^::internal [:op n]
+                    m ^{:ver n} {:k 1}
+                    s ^:marked #{:x}
+                    f ^{:kind :cb} (fn [z] (+ z 1))
+                    d (js* "{~{}:~{},~{}:~{}}" "count" n "next-val" (+ n 1))]
+                (swap! b inc)
+                (swap! b + 10)
+                (swap! b + 20 30)
+                (swap! b + 1 2 3 4)
+                #js {:derefVal @b
+                     :fmt1 (.fmt b)
+                     :fmt2 (.fmt b "=")
+                     :boxHit (:label b)
+                     :boxMiss (:other b)
+                     :boxCustom (get b :other "fallback")
+                     :reify1 (:ok r)
+                     :reifyMiss (:nope r)
+                     :reify2 (get r :nope "r-fb")
+                     :vMeta (boolean (::internal (meta v)))
+                     :mMeta (:ver (meta m))
+                     :sMeta (boolean (:marked (meta s)))
+                     :fMeta (name (:kind (meta f)))
+                     :fCall (f 9)
+                     :dictCount (.-count d)
+                     :dictNext (aget d "next-val")
+                     :sqAlias (str `str-alias/join)
+                     :nanOk (js/isNaN ##NaN)
+                     :infOk (== ##Inf js/Infinity)
+                     :negInfOk (== ##-Inf (- js/Infinity))
+                     :viaMeta (step-val (with-meta [10 20] {`step-val (fn [c idx] (+ (nth c idx) 100))}) 1)
+                     :viaDefault (name (step-val [10 20] 1))
+                     :seqEquiv (= [1 2] (->CustomSeq [1 2]))
+                     :readersKept (contains? (cljs.reader/add-data-readers {'js identity}) 'js)}))
+            """
+            let pool = cljs_ts.edn.FormPool.new()
+            let forms = cljs_ts.reader.read_all(src, 1, ["cljs"], mut pool)?
+            let decl = cljs_ts.ns_graph.parse_ns_decl(pool, forms, "demo.proto-meta")
+            let ir = cljs_ts.analyzer.analyze_unit(cljs_ts.ns_graph.ParsedUnit {
+                ns: "demo.proto-meta"
+                rel_path: "demo/proto_meta.cljs"
+                source_hash: 0
+                decl
+                pool
+                forms
+            })
+            assert ir.diagnostics.len() == 0
+            std.sys.Fs.write_atomic(std.path.join(dir, "cljs_rt.js"), cljs_ts.cljs_rt_js.emit_runtime_js())?
+            let js_out = emit_module_js(ir, Set.new(), "demo.proto_meta.js", false).js
+            std.sys.Fs.write_atomic(std.path.join(dir, "demo.proto_meta.js"), js_out)?
+
+            let verify_js = """
+            const assert = require('node:assert/strict');
+            const rt = require('./cljs_rt.js');
+            const mod = require('./demo.proto_meta.js');
+            const res = mod.exercise(5);
+            assert.equal(res.derefVal, 76);
+            assert.equal(res.fmt1, 'item');
+            assert.equal(res.fmt2, 'item=76');
+            assert.equal(res.boxHit, 'item');
+            assert.equal(rt.equiv(res.boxMiss, rt.kw(null, 'default-nf')), true);
+            assert.equal(res.boxCustom, 'fallback');
+            assert.equal(rt.equiv(res.reify1, rt.kw(null, 'single')), true);
+            assert.equal(rt.equiv(res.reifyMiss, rt.kw(null, 'missing')), true);
+            assert.equal(res.reify2, 'r-fb');
+            assert.equal(res.vMeta, true);
+            assert.equal(res.mMeta, 5);
+            assert.equal(res.sMeta, true);
+            assert.equal(res.fMeta, 'cb');
+            assert.equal(res.fCall, 10);
+            assert.equal(res.dictCount, 5);
+            assert.equal(res.dictNext, 6);
+            assert.equal(res.sqAlias, 'clojure.string/join');
+            assert.equal(res.nanOk, true);
+            assert.equal(res.infOk, true);
+            assert.equal(res.negInfOk, true);
+            assert.equal(res.viaMeta, 120);
+            assert.equal(res.viaDefault, 'fallback-default');
+            assert.equal(res.seqEquiv, true);
+            assert.equal(res.readersKept, true);
+            """
+            let cmd = std.sys.command("node")
+            cmd.cwd = dir
+            cmd.args.push("-e")
+            cmd.args.push(verify_js)
+            let _ = std.sys.Process.run(cmd)?
+        }?
+    }
+}
+
+test "specify, specify!, nested multi-arity protocol methods, and cljs.core collection constructors execute in Node" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("cljs-ts-specify-ctors") { dir =>
+            let src = """
+            (ns demo.specify-ctors)
+
+            (defprotocol ITagged
+              (tag-label [x] [x suffix]))
+
+            (defn ^:export exercise []
+              (let [base {:alpha 1 :default 9}
+                    cloned (specify base
+                             ITagged
+                             (tag-label
+                               ([_] "cloned")
+                               ([_ suffix] (str "cloned:" suffix)))
+                             Object
+                             (forEach
+                               ([coll f]
+                                (doseq [[k v] coll]
+                                  (f v (if (= :default k) "default" (name k)))))))
+                    mut-obj #js {:n 10}
+                    _ (specify! mut-obj
+                        ITagged
+                        (tag-label
+                          ([this] (str "obj:" (.-n this)))
+                          ([this suffix] (str "obj:" (.-n this) ":" suffix))))
+                    cloned-out #js []
+                    base-out #js []
+                    _ (.forEach cloned (fn [v k] (.push cloned-out (str k "=" v))))
+                    _ (.forEach base (fn [v k] (.push base-out (str (name k) "=" v))))
+                    ctors [cljs.core/Keyword cljs.core/Symbol cljs.core/UUID
+                           cljs.core/PersistentArrayMap cljs.core/PersistentHashMap cljs.core/PersistentTreeMap
+                           cljs.core/PersistentHashSet cljs.core/PersistentTreeSet
+                           cljs.core/PersistentVector cljs.core/Subvec
+                           cljs.core/List cljs.core/Cons cljs.core/EmptyList cljs.core/LazySeq cljs.core/Range
+                           cljs.core/RSeq cljs.core/IndexedSeq cljs.core/ChunkedCons cljs.core/ChunkedSeq
+                           cljs.core/PersistentQueue cljs.core/PersistentQueueSeq
+                           cljs.core/PersistentArrayMapSeq cljs.core/PersistentTreeMapSeq
+                           cljs.core/NodeSeq cljs.core/ArrayNodeSeq cljs.core/KeySeq cljs.core/ValSeq
+                           cljs.core/Eduction cljs.core/Repeat cljs.core/MapEntry]]
+                #js {:clonedTag1 (tag-label cloned)
+                     :clonedTag2 (tag-label cloned "v2")
+                     :baseSatisfies (satisfies? ITagged base)
+                     :clonedLookup (:alpha cloned)
+                     :mutTag1 (tag-label mut-obj)
+                     :mutTag2 (tag-label mut-obj "ok")
+                     :clonedPairs (.sort cloned-out)
+                     :basePairs (.sort base-out)
+                     :symStr (.-str 'pkg/item)
+                     :kwFqn (.-fqn :pkg/item)
+                     :isKw (instance? cljs.core/Keyword :pkg/item)
+                     :isSym (instance? cljs.core/Symbol 'pkg/item)
+                     :isHashMap (instance? cljs.core/PersistentHashMap base)
+                     :isArrMap (instance? cljs.core/PersistentArrayMap base)
+                     :isHashSet (instance? cljs.core/PersistentHashSet #{:a})
+                     :allCtorsDefined (every? fn? ctors)
+                     :fromArrMap (:y (cljs.core/PersistentArrayMap.fromArray #js [:x 10 :y 20] true true))
+                     :fromArrVec (nth (cljs.core/PersistentVector.fromArray #js [7 8] true) 1)
+                     :pqEmpty (empty? PersistentQueue.EMPTY)}))
+            """
+            let pool = cljs_ts.edn.FormPool.new()
+            let forms = cljs_ts.reader.read_all(src, 1, ["cljs"], mut pool)?
+            let decl = cljs_ts.ns_graph.parse_ns_decl(pool, forms, "demo.specify-ctors")
+            let ir = cljs_ts.analyzer.analyze_unit(cljs_ts.ns_graph.ParsedUnit {
+                ns: "demo.specify-ctors"
+                rel_path: "demo/specify_ctors.cljs"
+                source_hash: 0
+                decl
+                pool
+                forms
+            })
+            assert ir.diagnostics.len() == 0
+            std.sys.Fs.write_atomic(std.path.join(dir, "cljs_rt.js"), cljs_ts.cljs_rt_js.emit_runtime_js())?
+            let js_out = emit_module_js(ir, Set.new(), "demo.specify_ctors.js", false).js
+            std.sys.Fs.write_atomic(std.path.join(dir, "demo.specify_ctors.js"), js_out)?
+
+            let verify_js = """
+            const assert = require('node:assert/strict');
+            const mod = require('./demo.specify_ctors.js');
+            const res = mod.exercise();
+            assert.equal(res.clonedTag1, 'cloned');
+            assert.equal(res.clonedTag2, 'cloned:v2');
+            assert.equal(res.baseSatisfies, false);
+            assert.equal(res.clonedLookup, 1);
+            assert.equal(res.mutTag1, 'obj:10');
+            assert.equal(res.mutTag2, 'obj:10:ok');
+            assert.deepEqual([...res.clonedPairs], ['alpha=1', 'default=9']);
+            assert.deepEqual([...res.basePairs], ['alpha=1', 'default=9']);
+            assert.equal(res.symStr, 'pkg/item');
+            assert.equal(res.kwFqn, 'pkg/item');
+            assert.equal(res.isKw, true);
+            assert.equal(res.isSym, true);
+            assert.equal(res.isHashMap, true);
+            assert.equal(res.isArrMap, false);
+            assert.equal(res.isHashSet, true);
+            assert.equal(res.allCtorsDefined, true);
+            assert.equal(res.fromArrMap, 20);
+            assert.equal(res.fromArrVec, 8);
+            assert.equal(res.pqEmpty, true);
+            """
+            let cmd = std.sys.command("node")
+            cmd.cwd = dir
+            cmd.args.push("-e")
+            cmd.args.push(verify_js)
+            let _ = std.sys.Process.run(cmd)?
+        }?
+    }
+}
+
+test "amap/areduce, js/cljs.core global, RSeq, equiv-map/print-map, and custom IMap/IVector/IStack/IFind/IComparable protocols execute in Node" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("cljs-ts-amap-custom-colls") { dir =>
+            let src = """
+            (ns demo.custom-colls
+              (:refer-clojure :exclude [let])
+              (:require [cljs.core :as core :include-macros true]))
+
+            (defn let [v f] (f v))
+
+            (deftype MiniMap [obj]
+              IMap
+              (-dissoc [_ k]
+                (core/let [c (js/Object.assign #js {} obj)]
+                  (js-delete c (name k))
+                  (MiniMap. c)))
+              IAssociative
+              (-assoc [_ k v]
+                (core/let [c (js/Object.assign #js {} obj)]
+                  (aset c (name k) v)
+                  (MiniMap. c)))
+              (-contains-key? [_ k] (js-in (name k) obj))
+              IFind
+              (-find [_ k]
+                (when (js-in (name k) obj)
+                  (MapEntry. k (aget obj (name k)) nil)))
+              ILookup
+              (-lookup [m k] (-lookup m k nil))
+              (-lookup [_ k nf] (if (js-in (name k) obj) (aget obj (name k)) nf))
+              ICounted
+              (-count [_] (alength (js-keys obj)))
+              ISeqable
+              (-seq [_]
+                (seq (map (fn [p] (MapEntry. (keyword p) (aget obj p) nil)) (js-keys obj))))
+              IEquiv
+              (-equiv [m other] (equiv-map m other))
+              IKVReduce
+              (-kv-reduce [_ f init]
+                (reduce (fn [acc p] (f acc (keyword p) (aget obj p))) init (js-keys obj)))
+              IPrintWithWriter
+              (-pr-writer [m writer opts] (print-map m pr-writer writer opts)))
+
+            (deftype MiniVec [arr]
+              IVector
+              (-assoc-n [_ n v]
+                (core/let [c (aclone arr)]
+                  (aset c n v)
+                  (MiniVec. c)))
+              IStack
+              (-peek [_] (when (pos? (alength arr)) (aget arr (dec (alength arr)))))
+              (-pop [_] (MiniVec. (.slice arr 0 (dec (alength arr)))))
+              IIndexed
+              (-nth [_ n] (aget arr n))
+              (-nth [_ n nf] (if (and (<= 0 n) (< n (alength arr))) (aget arr n) nf))
+              ICounted
+              (-count [_] (alength arr))
+              ISequential
+              ISeqable
+              (-seq [_] (array-seq arr 0))
+              IReversible
+              (-rseq [v] (when (pos? (alength arr)) (RSeq. v (dec (alength arr)) nil)))
+              IComparable
+              (-compare [_ other] (compare (vec arr) other)))
+
+            (defn ^:export exercise []
+              (core/let [em (.. js/cljs -core -PersistentArrayMap -EMPTY)
+                         mapped (amap #js [1 2 3] idx ret (* 10 (aget ret idx)))
+                         summed (areduce mapped idx acc 0 (+ acc (aget mapped idx)))
+                         mm (MiniMap. #js {:a 1 :b 2})
+                         mv (MiniVec. #js [10 20 30])
+                         tv (pop! (conj! (transient [1 2]) 3))
+                         custom-let (let 41 inc)
+                         err-msg (.-message (js/Error. "ctor-ok"))]
+                #js {:emCount (count em)
+                     :customLet custom-let
+                     :errMsg err-msg
+                     :mapped mapped
+                     :summed summed
+                     :leftMapEq (= {:a 1 :b 2} mm)
+                     :rightMapEq (= mm {:a 1 :b 2})
+                     :findHit (val (find mm :b))
+                     :kvSum (reduce-kv (fn [acc _ v] (+ acc v)) 0 mm)
+                     :mapStr (pr-str (MiniMap. #js {:only 7}))
+                     :mapToJs (clj->js mm)
+                     :vecEq (= [10 20 30] mv)
+                     :vecPeek (peek mv)
+                     :vecPopCount (count (pop mv))
+                     :vecRseq (clj->js (rseq mv))
+                     :vecAssocN (nth (-assoc-n mv 1 99) 1)
+                     :vecIterNext (.next (-iterator [42 43]))
+                     :vecCmp (compare [10 20 30] mv)
+                     :tvVec (clj->js (persistent! tv))}))
+            """
+            let pool = cljs_ts.edn.FormPool.new()
+            let forms = cljs_ts.reader.read_all(src, 1, ["cljs"], mut pool)?
+            let decl = cljs_ts.ns_graph.parse_ns_decl(pool, forms, "demo.custom-colls")
+            let ir = cljs_ts.analyzer.analyze_unit(cljs_ts.ns_graph.ParsedUnit {
+                ns: "demo.custom-colls"
+                rel_path: "demo/custom_colls.cljs"
+                source_hash: 0
+                decl
+                pool
+                forms
+            })
+            assert ir.diagnostics.len() == 0
+            std.sys.Fs.write_atomic(std.path.join(dir, "cljs_rt.js"), cljs_ts.cljs_rt_js.emit_runtime_js())?
+            let js_out = emit_module_js(ir, Set.new(), "demo.custom_colls.js", false).js
+            std.sys.Fs.write_atomic(std.path.join(dir, "demo.custom_colls.js"), js_out)?
+
+            let verify_js = """
+            const assert = require('node:assert/strict');
+            const mod = require('./demo.custom_colls.js');
+            const res = mod.exercise();
+            assert.equal(res.emCount, 0);
+            assert.equal(res.customLet, 42);
+            assert.equal(res.errMsg, 'ctor-ok');
+            assert.deepEqual([...res.mapped], [10, 20, 30]);
+            assert.equal(res.summed, 60);
+            assert.equal(res.leftMapEq, true);
+            assert.equal(res.rightMapEq, true);
+            assert.equal(res.findHit, 2);
+            assert.equal(res.kvSum, 3);
+            assert.equal(res.mapStr, '{:only 7}');
+            assert.deepEqual(res.mapToJs, { a: 1, b: 2 });
+            assert.equal(res.vecEq, true);
+            assert.equal(res.vecPeek, 30);
+            assert.equal(res.vecPopCount, 2);
+            assert.deepEqual(res.vecRseq, [30, 20, 10]);
+            assert.equal(res.vecAssocN, 99);
+            assert.equal(res.vecIterNext, 42);
+            assert.equal(res.vecCmp, 0);
+            assert.deepEqual(res.tvVec, [1, 2]);
+            """
+            let cmd = std.sys.command("node")
+            cmd.cwd = dir
+            cmd.args.push("-e")
+            cmd.args.push(verify_js)
+            let _ = std.sys.Process.run(cmd)?
+        }?
+    }
+}
+
+test "runtime syntax-quote unquotes expand built-in and classpath macros via analyze_unit_with_env, and signed radix literals emit valid numbers" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("cljs-ts-sq-unquote-radix") { dir =>
+            std.sys.Fs.make_dir_all(std.path.join(dir, "src/acme"))?
+            std.sys.Fs.write_atomic(
+                std.path.join(dir, "src/acme/helpers.cljc"),
+                """
+                (ns acme.helpers)
+                #?(:clj
+                   (defmacro triple [x]
+                     `(* 3 ~x)))
+                """,
+            )?
+            let app_src = """
+            (ns acme.sq-app
+              (:require-macros [acme.helpers :as h]))
+
+            (defn ^:export run-probe [flag n]
+              (let [forms `[~(when flag (h/triple n))
+                            ~@(when flag [:a :b])
+                            (when false :inert)]
+                    nested ``[~(when false :still-quoted) ~~(h/triple n)]
+                    radix-obj (js* "{~{}:~{}}" 16rA 99)]
+                #js {:firstVal (nth forms 0)
+                     :len (count forms)
+                     :lastHead (str (first (last forms)))
+                     :nestedStr (pr-str nested)
+                     :negHexRadix -16rFF
+                     :negBase36R -36rr
+                     :posBinRadix +2r1010
+                     :radixObjHit (aget radix-obj 10)}))
+            """
+            std.sys.Fs.write_atomic(std.path.join(dir, "src/acme/sq_app.cljs"), app_src)?
+
+            let cp = cljs_ts.classpath.Classpath.from_entries(dir, ["src"])
+            let env = cljs_ts.clj_eval.MacroEnv.with_malli_namespaces(dir, [], Set.new(), Set.new())
+            let cfg = cljs_ts.project_config.ProjectConfig.default()
+            let pool = cljs_ts.edn.FormPool.new()
+            let forms = cljs_ts.reader.read_all(app_src, 1, ["cljs"], mut pool)?
+            let decl = cljs_ts.ns_graph.parse_ns_decl(pool, forms, "acme.sq-app")
+            let ir = cljs_ts.analyzer.analyze_unit_with_env(
+                cljs_ts.ns_graph.ParsedUnit {
+                    ns: "acme.sq-app"
+                    rel_path: "acme/sq_app.cljs"
+                    source_hash: 0
+                    decl
+                    pool
+                    forms
+                },
+                cfg,
+                cp,
+                mut env,
+            )
+            assert ir.diagnostics.len() == 0
+            std.sys.Fs.write_atomic(std.path.join(dir, "cljs_rt.js"), cljs_ts.cljs_rt_js.emit_runtime_js())?
+            let js_out = emit_module_js(ir, Set.new(), "acme.sq_app.js", false).js
+            std.sys.Fs.write_atomic(std.path.join(dir, "acme.sq_app.js"), js_out)?
+
+            let verify_js = """
+            const assert = require('node:assert/strict');
+            const mod = require('./acme.sq_app.js');
+            const r = mod.run_probe(true, 7);
+            assert.equal(r.firstVal, 21);
+            assert.equal(r.len, 4);
+            assert.equal(r.lastHead, 'cljs.core/when');
+            assert.equal(r.nestedStr.includes('when'), true);
+            assert.equal(r.nestedStr.includes('21'), true);
+            assert.equal(r.negHexRadix, -255);
+            assert.equal(r.negBase36R, -27);
+            assert.equal(r.posBinRadix, 10);
+            assert.equal(r.radixObjHit, 99);
+            """
+            let cmd = std.sys.command("node")
+            cmd.cwd = dir
+            cmd.args.push("-e")
+            cmd.args.push(verify_js)
+            let _ = std.sys.Process.run(cmd)?
+        }?
     }
 }

@@ -16,7 +16,9 @@ function inspectTsPackageDir(pkgDir) {
   try {
     const pkg = JSON.parse(readFileSync(pkgJsonPath, "utf8"));
     const version = String(pkg.version ?? "");
-    const major = Number.parseInt(version.split(".")[0], 10);
+    const parts = version.split(".");
+    const major = Number.parseInt(parts[0], 10);
+    const minor = Number.parseInt(parts[1] ?? "0", 10);
     if (!Number.isFinite(major)) {
       return null;
     }
@@ -24,6 +26,8 @@ function inspectTsPackageDir(pkgDir) {
       pkgDir,
       version,
       major,
+      minor: Number.isFinite(minor) ? minor : 0,
+      supported: major === 7 && minor >= 1,
       tscBin: path.join(pkgDir, "bin/tsc"),
     };
   } catch {
@@ -41,7 +45,7 @@ export function resolveTypeScript7(explicitNodeModulesDir, fallbackDirs) {
       if (!info) {
         continue;
       }
-      if (info.major === 7) {
+      if (info.supported) {
         return info;
       }
       otherFound ??= info.version;
@@ -57,7 +61,7 @@ export function resolveTypeScript7(explicitNodeModulesDir, fallbackDirs) {
       return hit;
     }
     throw new Error(
-      `TypeScript 7.x (typescript@7 or typescript7) is required in ${explicitNodeModulesDir}` +
+      `TypeScript 7.1+ (7.x with minor >= 1) is required in ${explicitNodeModulesDir}` +
         (otherFound ? ` (found TypeScript ${otherFound})` : "") +
         ".",
     );
@@ -78,7 +82,7 @@ export function resolveTypeScript7(explicitNodeModulesDir, fallbackDirs) {
       const resolvedPkgJson = req.resolve(spec);
       const info = inspectTsPackageDir(path.dirname(resolvedPkgJson));
       if (info) {
-        if (info.major === 7) {
+        if (info.supported) {
           return info;
         }
         otherFound ??= info.version;
@@ -89,7 +93,7 @@ export function resolveTypeScript7(explicitNodeModulesDir, fallbackDirs) {
   }
 
   throw new Error(
-    `TypeScript 7.x (typescript@7 or typescript7) is required` +
+    `TypeScript 7.1+ (7.x with minor >= 1) is required` +
       (otherFound ? ` (found TypeScript ${otherFound})` : "") +
       ".",
   );

@@ -79,6 +79,7 @@ pub struct ValPool {
     closures: Vec<ClosureDef>
     source_pools: Vec<cljs_ts.edn.FormPool>
     unresolved_vals: Set<u32> = Set.new()
+    raw_ints: Map<u32, str> = Map.new()
 }
 
 @derive(Copy)
@@ -122,6 +123,9 @@ pub fn ValPool.clear_for_reuse(mut vp: ValPool) {
     vp.source_pools.clear()
     if vp.unresolved_vals.len() > 0 {
         vp.unresolved_vals = Set.new()
+    }
+    if vp.raw_ints.len() > 0 {
+        vp.raw_ints = Map.new()
     }
 }
 
@@ -629,6 +633,7 @@ pub fn val_pr_str(vp: ValPool, id: u32) -> str {
     out.to_str() ?? ""
 }
 
+@overflow(wrap)
 priv fn parse_int_raw(raw: str) -> i64 {
     let clean = if raw.ends_with("N") {
         let v: view str = raw[0..(raw.len() - 1)]
@@ -636,23 +641,60 @@ priv fn parse_int_raw(raw: str) -> i64 {
     } else {
         raw.clone()
     }
-    if clean.starts_with("0x") || clean.starts_with("0X") {
-        let acc: i64 = 0
-        let b: [u8] = clean
-        for i in 2..b.len() {
-            let c = b[i]
-            let d: i64 = if c >= '0' && c <= '9' { (c - '0').to_i64() }
-                else if c >= 'a' && c <= 'f' { (c - 'a' + 10).to_i64() }
-                else if c >= 'A' && c <= 'F' { (c - 'A' + 10).to_i64() }
-                else { 0i64 }
-            acc = acc * 16 + d
+    let b: [u8] = clean
+    if b.len() == 0 { return 0i64 }
+    let neg = b[0] == '-'
+    let start: u64 = if b[0] == '-' || b[0] == '+' { 1 } else { 0 }
+    if start >= b.len() { return 0i64 }
+
+    let base: u64 = 10
+    let idx: u64 = start
+    if idx + 1 < b.len() && b[idx] == '0' && (b[idx + 1] == 'x' || b[idx + 1] == 'X') {
+        base = 16
+        idx += 2
+    } else {
+        let r_pos: Option<u64> = for k in idx..b.len() {
+            if b[k] == 'r' || b[k] == 'R' { break .Some(k) }
+        } else {
+            .None
         }
-        return acc
+        if r_pos is .Some(rp) {
+            let r_acc: u64 = 0
+            for k in idx..rp {
+                if b[k] >= '0' && b[k] <= '9' {
+                    r_acc = r_acc * 10 + (b[k] - '0').to_u64()
+                }
+            }
+            if r_acc >= 2 && r_acc <= 36 {
+                base = r_acc
+                idx = rp + 1
+            }
+        } else if idx + 1 < b.len() && b[idx] == '0' && b[idx + 1] >= '0' && b[idx + 1] <= '7' {
+            base = 8
+            idx += 1
+        }
     }
-    std.num.parse_i64(clean) catch {
-        Malformed { .. } => 0i64
-        std.Overflow { .. } => 0i64
+
+    let acc: u64 = 0
+    for i in idx..b.len() {
+        let c = b[i]
+        let d: u64 = if c >= '0' && c <= '9' { (c - '0').to_u64() }
+            else if c >= 'a' && c <= 'z' { (c - 'a' + 10).to_u64() }
+            else if c >= 'A' && c <= 'Z' { (c - 'A' + 10).to_u64() }
+            else { base }
+        if d < base {
+            acc = acc * base + d
+        }
     }
+    let bits = if neg { 0u64 - acc } else { acc }
+    bits.to_i64()
+}
+
+priv fn is_non_canonical_int_raw(raw: str, val: i64) -> bool {
+    if raw.ends_with("N") || raw.contains("x") || raw.contains("X") || raw.contains("r") || raw.contains("R") {
+        return true
+    }
+    "$val" != raw
 }
 
 /// Imports an EDN `FormId` from `pool` into `vp` as an unevaluated Clojure datum,
@@ -672,7 +714,17 @@ pub fn form_to_val(
     let base = match pool.nodes[idx].kind {
         .Nil => vp.nil()
         .Bool { val } => vp.bool_val(val)
-        .Int { raw } => vp.int_val(parse_int_raw(raw))
+        .Int { raw } => {
+            let r = raw.clone()
+            let iv = parse_int_raw(r)
+            if is_non_canonical_int_raw(r, iv) {
+                let id = vp.add(ValKind.Int { val: iv })
+                vp.raw_ints.insert(id, r)
+                id
+            } else {
+                vp.int_val(iv)
+            }
+        }
         .Float { raw } => {
             let clean = if raw.ends_with("M") {
                 let v: view str = raw[0..(raw.len() - 1)]
@@ -753,83 +805,7 @@ pub fn form_to_val(
     base
 }
 
-/// Converts an evaluated `ValId` back into `dst` `FormPool` at `span` (preserving metadata).
-pub fn val_to_form(
-    vp: ValPool,
-    val_id: u32,
-    mut dst: cljs_ts.edn.FormPool,
-    span: cljs_ts.span.Span,
-) -> u32 {
-    let idx = val_id.to_u64()
-    if val_id == NO_VAL || idx >= vp.nodes.len() {
-        return dst.add(cljs_ts.edn.FormKind.Nil, span)
-    }
-    let res = match vp.nodes[idx].kind {
-        .Nil => dst.add(cljs_ts.edn.FormKind.Nil, span)
-        .Bool { val } => dst.add(cljs_ts.edn.FormKind.Bool { val }, span)
-        .Int { val } => dst.add(cljs_ts.edn.FormKind.Int { raw: "$val" }, span)
-        .Float { raw, .. } => dst.add(cljs_ts.edn.FormKind.Float { raw: raw.clone() }, span)
-        .Char { val } => dst.add(cljs_ts.edn.FormKind.Char { val: val.clone() }, span)
-        .Str { val } => dst.add(cljs_ts.edn.FormKind.Str { val: val.clone() }, span)
-        .Regex { pattern } => dst.add(cljs_ts.edn.FormKind.Regex { pattern: pattern.clone() }, span)
-        .Keyword { ns, name } => dst.kw(ns, name, span)
-        .Symbol { ns, name } => dst.sym(ns, name, span)
-        .List { items } => {
-            let xs = items.clone()
-            let out: Vec<u32> = Vec.with_capacity(xs.len())
-            for i in 0..xs.len() { out.push(val_to_form(vp, xs[i], mut dst, span)) }
-            dst.list(move out, span)
-        }
-        .Vector { items } => {
-            let xs = items.clone()
-            let out: Vec<u32> = Vec.with_capacity(xs.len())
-            for i in 0..xs.len() { out.push(val_to_form(vp, xs[i], mut dst, span)) }
-            dst.vec(move out, span)
-        }
-        .Map { entries } => {
-            let xs = entries.clone()
-            let out: Vec<u32> = Vec.with_capacity(xs.len())
-            for i in 0..xs.len() { out.push(val_to_form(vp, xs[i], mut dst, span)) }
-            dst.map(move out, span)
-        }
-        .Set { items } => {
-            let xs = items.clone()
-            let out: Vec<u32> = Vec.with_capacity(xs.len())
-            for i in 0..xs.len() { out.push(val_to_form(vp, xs[i], mut dst, span)) }
-            dst.add(cljs_ts.edn.FormKind.Set { items: move out }, span)
-        }
-        .Tagged { tag, val } => {
-            let inner = val_to_form(vp, val, mut dst, span)
-            dst.add(cljs_ts.edn.FormKind.Tagged { tag: tag.clone(), val: inner }, span)
-        }
-        .NamespaceFn { ns, name } => dst.sym(ns, name, span)
-        .BuiltinFn { name } => {
-            let pos_opt: Option<u64> = try { .Some(name.find("/")?) } catch { NotFound { .. } => .None }
-            if pos_opt is .Some(pos) {
-                let bns: view str = name[0..pos]
-                let bnm: view str = name[(pos + 1)..name.len()]
-                dst.sym(bns.to_owned(), bnm.to_owned(), span)
-            } else {
-                dst.sym("", name, span)
-            }
-        }
-        _ => {
-            // Represent runtime function values embedded in schema maps (e.g. `:decode/normalize`) as a placeholder fn*
-            let fn_s = dst.sym("", "fn*", span)
-            let u_s = dst.sym("", "_", span)
-            let pv = dst.vec([u_s], span)
-            let nv = dst.add(cljs_ts.edn.FormKind.Nil, span)
-            dst.list([fn_s, pv, nv], span)
-        }
-    }
-    let m = vp.meta_of(val_id)
-    if m != NO_VAL {
-        let mf = val_to_form(vp, m, mut dst, span)
-        dst.set_meta(res, mf)
-    }
-    res
-}
-
+/// Converts an evaluated `ValId` back into `dst` `FormPool` at `span` (preserving metadata) within `remaining` form budget.
 pub fn val_to_form_bounded(
     vp: ValPool,
     val_id: u32,
@@ -848,7 +824,10 @@ pub fn val_to_form_bounded(
     let res = match vp.nodes[idx].kind {
         .Nil => dst.add(cljs_ts.edn.FormKind.Nil, span)
         .Bool { val } => dst.add(cljs_ts.edn.FormKind.Bool { val }, span)
-        .Int { val } => dst.add(cljs_ts.edn.FormKind.Int { raw: "$val" }, span)
+        .Int { val } => {
+            let r = if vp.raw_ints.lookup(val_id) is .Some(orig) { orig } else { "$val" }
+            dst.add(cljs_ts.edn.FormKind.Int { raw: r }, span)
+        }
         .Float { raw, .. } => dst.add(cljs_ts.edn.FormKind.Float { raw: raw.clone() }, span)
         .Char { val } => dst.add(cljs_ts.edn.FormKind.Char { val: val.clone() }, span)
         .Str { val } => dst.add(cljs_ts.edn.FormKind.Str { val: val.clone() }, span)
@@ -1156,5 +1135,42 @@ pub fn copy_const_val(
     if src.unresolved_vals.contains(id) {
         let _ = dst.unresolved_vals.insert(new_id)
     }
+    if src.raw_ints.lookup(id) is .Some(raw_tok) {
+        dst.raw_ints.insert(new_id, raw_tok)
+    }
     new_id
+}
+
+test "form_to_val and val_to_form_bounded handle 64-bit unsigned hex, radix, and bigint literals without integer overflow" {
+    let pool = cljs_ts.edn.FormPool.new()
+    let forms = cljs_ts.reader.read_all(
+        "[0x9e3779b97f4a7c15 -0x8000000000000000 16rFF 2r1010 123456789012345678901234567890N]",
+        1,
+        ["cljs"],
+        mut pool,
+    )?
+    assert forms.len() == 1
+    let vp = ValPool.new()
+    let vid = form_to_val(pool, forms[0], mut vp, false)
+    let dst = cljs_ts.edn.FormPool.new()
+    let budget: u64 = 64
+    let out_fid = val_to_form_bounded(vp, vid, mut dst, cljs_ts.span.Span.empty(), mut budget)?
+    match dst.nodes[out_fid.to_u64()].kind {
+        .Vector { items } => {
+            assert items.len() == 5
+            assert (dst.nodes[items[0].to_u64()].kind is .Int { raw }) && raw == "0x9e3779b97f4a7c15"
+            assert (dst.nodes[items[1].to_u64()].kind is .Int { raw }) && raw == "-0x8000000000000000"
+            assert (dst.nodes[items[2].to_u64()].kind is .Int { raw }) && raw == "16rFF"
+            assert (dst.nodes[items[3].to_u64()].kind is .Int { raw }) && raw == "2r1010"
+            assert (dst.nodes[items[4].to_u64()].kind is .Int { raw }) && raw == "123456789012345678901234567890N"
+        }
+        _ => assert false
+    }
+    match vp.nodes[vid.to_u64()].kind {
+        .Vector { items } => {
+            assert (vp.nodes[items[2].to_u64()].kind is .Int { val }) && val == 255
+            assert (vp.nodes[items[3].to_u64()].kind is .Int { val }) && val == 10
+        }
+        _ => assert false
+    }
 }
