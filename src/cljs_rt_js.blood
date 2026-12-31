@@ -288,8 +288,7 @@ function extendType(target, protoKey, methods) {
   }
 }
 
-function satisfies(protoRef, x) {
-  const key = resolveProtoKey(protoRef);
+function satisfiesExplicit(key, x) {
   if (x != null && typeof x === "object") {
     if (x.__reifyProtos && x.__reifyProtos[key]) return true;
     if (x.__protos && x.__protos[key]) return true;
@@ -312,6 +311,12 @@ function satisfies(protoRef, x) {
     if (tag !== "nil" && PROTO_IMPL[key].has("object") && typeof x === "object") return true;
     if (PROTO_IMPL[key].has("default")) return true;
   }
+  return false;
+}
+
+function satisfies(protoRef, x) {
+  const key = resolveProtoKey(protoRef);
+  if (satisfiesExplicit(key, x)) return true;
   // Built-in core protocol satisfaction
   return builtinSatisfies(key, x);
 }
@@ -3052,7 +3057,8 @@ priv const RT_PART_4: str = r##"
 // ---- Stringification & JS Conversion ----
 function writeToWriter(w, s) {
   if (!w) return;
-  if (typeof w._write === "function") w._write(s);
+  if (satisfiesExplicit("cljs.core/IWriter", w)) protoCall("cljs.core/IWriter", "_write", w, [s]);
+  else if (typeof w._write === "function") w._write(s);
   else if (typeof w.append === "function") w.append(s);
 }
 
@@ -3093,11 +3099,15 @@ function prOne(x, readably = true) {
   if (x instanceof Date) return '#inst "' + x.toISOString().replace("Z", "-00:00") + '"';
   if (Array.isArray(x)) return "#js [" + x.map((v) => prOne(v, readably)).join(" ") + "]";
   if (x instanceof PersistentVector || x instanceof MapEntry) return "[" + x._arr.map((v) => prOne(v, readably)).join(" ") + "]";
-  if (x instanceof PersistentList || x instanceof LazySeq || x instanceof Cons) return "(" + toJsArray(x).map((v) => prOne(v, readably)).join(" ") + ")";
+  if (x instanceof PersistentList || x instanceof LazySeq || x instanceof Cons || x instanceof RSeq) return "(" + toJsArray(x).map((v) => prOne(v, readably)).join(" ") + ")";
   if (x instanceof PersistentQueue) return "#queue [" + x._arr.map((v) => prOne(v, readably)).join(" ") + "]";
   if (x instanceof PersistentSet) return '#{' + x._map._entries.map(([k]) => prOne(k, readably)).join(" ") + "}";
   if (x instanceof PersistentMap) return "{" + x._entries.map(([k, v]) => prOne(k, readably) + " " + prOne(v, readably)).join(", ") + "}";
-  if (satisfies("cljs.core/IPrintWithWriter", x)) {
+  if (x instanceof Atom) return "#object[cljs.core.Atom {:val " + prOne(x.state, readably) + "}]";
+  if (x instanceof Volatile) return "#object[cljs.core.Volatile {:val " + prOne(x.state, readably) + "}]";
+  if (x instanceof Delay) return "#object[cljs.core.Delay {:status " + (x.realized ? ":ready, :val " + prOne(x.val, readably) : ":pending, :val nil") + "}]";
+  if (x instanceof ExceptionInfo) return "#error {:message " + JSON.stringify(x.message) + ", :data " + prOne(x.data, readably) + "}";
+  if (satisfiesExplicit("cljs.core/IPrintWithWriter", x)) {
     const sb = new StringBuffer();
     const w = new StringBufferWriter(sb);
     protoCall("cljs.core/IPrintWithWriter", "_pr_writer", x, [w, mapLit([kw(null, "readably"), readably])]);
@@ -3221,10 +3231,25 @@ function builtinSatisfies(key, x) {
   if (key === "cljs.core/IPending") return x instanceof Delay || x instanceof LazySeq;
   if (key === "cljs.core/IIterable") return x instanceof PersistentVector || x instanceof PersistentMap || x instanceof PersistentSet || x instanceof PersistentList || x instanceof Cons || x instanceof RSeq || x instanceof MapEntry || x instanceof PersistentQueue || x instanceof Eduction;
   if (key === "cljs.core/IWriter") return x instanceof StringBufferWriter || (x != null && typeof x.append === "function");
+  if (key === "cljs.core/IPrintWithWriter") return isColl(x) || x instanceof Keyword || x instanceof Sym || x instanceof UUID || x instanceof Var || x instanceof Atom || x instanceof Volatile || x instanceof Delay || x instanceof ExceptionInfo || x instanceof Eduction || (typeof x === "object" && Boolean(x.__isRecord));
   return false;
 }
 
+for (const ctor of [
+  Keyword, Sym, UUID, Atom, Volatile, Delay, Reduced, Var, ExceptionInfo,
+  PersistentVector, PersistentList, PersistentMap, PersistentSet, PersistentQueue,
+  MapEntry, LazySeq, Cons, RSeq, Eduction, TransientVector, TransientMap, TransientSet,
+]) {
+  ctor.cljs$lang$type = true;
+}
+
 function builtinProtoCall(key, methodMunged, target, args) {
+  if (methodMunged === "_pr_writer") {
+    const opts = args[1];
+    const readably = opts != null ? truth(get(opts, kw(null, "readably"), true)) : true;
+    writeToWriter(args[0], prOne(target, readably));
+    return null;
+  }
   if (methodMunged === "_write") {
     if (target instanceof StringBufferWriter) return target._write(args[0]);
     if (target != null && typeof target.append === "function") { target.append(args[0]); return null; }
@@ -4443,6 +4468,22 @@ Object.assign(core, {
     }
     return null;
   },
+  pr_seq_writer: (objs, w, opts) => {
+    const o = opts || EMPTY_MAP;
+    const sep = get(o, kw(null, "separator"), " ");
+    const arr = toJsArray(objs);
+    for (let i = 0; i < arr.length; i++) {
+      if (i > 0 && sep != null) writeToWriter(w, String(sep));
+      core.pr_writer(arr[i], w, o);
+    }
+    return null;
+  },
+  boolean: (x) => truth(x),
+  munge: (s) => mungeSimple(String(s == null ? "" : s)),
+  demunge: (s) => String(s == null ? "" : s)
+    .replace(/_QMARK_/g, "?").replace(/_BANG_/g, "!").replace(/_GT_/g, ">")
+    .replace(/_LT_/g, "<").replace(/_EQ_/g, "=").replace(/_PLUS_/g, "+")
+    .replace(/_STAR_/g, "*").replace(/_SLASH_/g, "/").replace(/_/g, "-"),
   pr_sequential_writer: (w, prf, begin, sep, end, opts, coll) => {
     writeToWriter(w, begin);
     const arr = toJsArray(coll);
@@ -5889,6 +5930,25 @@ test "runtime supports lazy partition/cons/reductions over iterate, MultiFn Var 
               if (origNav) Object.defineProperty(globalThis, 'navigator', origNav);
               else delete globalThis.navigator;
             }
+
+            // 10. Built-in cljs$lang$type + IPrintWithWriter protocol satisfaction (CLJS DevTools compatibility)
+            const vSample = rt.vecLit([1, 2]);
+            const mSample = rt.mapLit([rt.kw(null, 'a'), 1]);
+            const aSample = $C.atom(42);
+            assert.equal(vSample.constructor.cljs$lang$type, true);
+            assert.equal(mSample.constructor.cljs$lang$type, true);
+            assert.equal(aSample.constructor.cljs$lang$type, true);
+            assert.equal($C.satisfies_QMARK_($C.IPrintWithWriter, vSample), true);
+            assert.equal($C.satisfies_QMARK_($C.IPrintWithWriter, mSample), true);
+            assert.equal($C.satisfies_QMARK_($C.IPrintWithWriter, aSample), true);
+            assert.equal($C.satisfies_QMARK_($C.IPrintWithWriter, $C.rseq(vSample)), true);
+            const sbOut = new rt.goog.string.StringBuffer();
+            const sbW = new $C.StringBufferWriter(sbOut);
+            $C._pr_writer(mSample, sbW, null);
+            assert.equal(sbOut.toString(), '{:a 1}');
+            const sbAtom = new rt.goog.string.StringBuffer();
+            $C._pr_writer(aSample, new $C.StringBufferWriter(sbAtom), null);
+            assert.equal(sbAtom.toString(), '#object[cljs.core.Atom {:val 42}]');
             "##
             let cmd = std.sys.command("node")
             cmd.cwd = dir
