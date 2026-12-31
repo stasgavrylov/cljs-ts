@@ -1909,7 +1909,7 @@ test "build: stale-declaration-cleanup-test" {
         let prev = cljs_ts.incremental.load_manifest(dir)
         let cur_dts: Set<str> = Set.new()
         let _ = cur_dts.insert("current.module.d.ts")
-        let removed = cljs_ts.incremental.cleanup_stale(dir, prev, Set.new(), cur_dts, Set.new())
+        let removed = cljs_ts.incremental.cleanup_stale_protected(dir, prev, Set.new(), cur_dts, Set.new(), Set.new()).removed
         assert removed == 2
         assert !(std.sys.Fs.exists(std.path.join(dir, "old.module.d.ts")) ?? true)
         assert !(std.sys.Fs.exists(std.path.join(dir, "cljs.shared.d.ts")) ?? true)
@@ -1969,7 +1969,7 @@ test "build: produce-dts-test" {
             let _ = cur_dts.insert(f.filename.clone())
             cur_dts_vec.push(f.filename.clone())
         }
-        let removed = cljs_ts.incremental.cleanup_stale(dir, prev, Set.new(), cur_dts, Set.new())
+        let removed = cljs_ts.incremental.cleanup_stale_protected(dir, prev, Set.new(), cur_dts, Set.new(), Set.new()).removed
         assert removed == 2
         assert !(std.sys.Fs.exists(std.path.join(dir, "old.module.d.ts")) ?? true)
         assert !(std.sys.Fs.exists(std.path.join(dir, "cljs.shared.d.ts")) ?? true)
@@ -2744,5 +2744,132 @@ test "quoted schema builder forms unwrap and evaluate pure .cljc builders instea
         assert shared.contains("export type Acme_Schema_QuotedBox = {\n  kind: \"box/primary\";\n  count: number;\n};")
         assert !shared.contains("unknown")
         assert !api_dts.contains("unknown")
+    }
+}
+
+test "numeric literals in Malli schemas normalize radix, octal, and suffixed forms in .d.ts" {
+    assert compile_ts("[:= 16rFF]") == "255"
+    assert compile_ts("[:= 010]") == "8"
+    assert compile_ts("[:= -010]") == "-8"
+    assert compile_ts("[:= 36r1N]") == "59"
+    assert compile_ts("[:= 36r1M]") == "58"
+    assert compile_ts("[:= 10N]") == "10"
+    assert compile_ts("[:= +1.5M]") == "1.5"
+}
+
+test "raw TypeScript annotations reject nested any and Set/ReadonlySet while JSDoc strips tabs and typed tags" {
+    let (s1, r1) = compile_res("[:any {:ts/type \"Promise<any>\"}]")
+    assert s1 == "unknown"
+    assert r1.diagnostics.len() == 1 && r1.diagnostics[0].kind == "forbidden-any"
+
+    let (s2, r2) = compile_res("[:any {:typescript \"ReadonlySet<string>\"}]")
+    assert s2 == "unknown"
+    assert r2.diagnostics.len() == 1 && r2.diagnostics[0].kind == "forbidden-set"
+
+    let (s3, r3) = compile_res("[:any {:ts/instance-of \"Set<number>\"}]")
+    assert s3 == "unknown"
+    assert r3.diagnostics.len() == 1 && r3.diagnostics[0].kind == "forbidden-set"
+
+    // Conditional type, template interpolation, and comment-separated generic must also be rejected
+    let (s4, r4) = compile_res("[:any {:ts/type \"string extends string ? any : never\"}]")
+    assert s4 == "unknown"
+    assert r4.diagnostics.len() == 1 && r4.diagnostics[0].kind == "forbidden-any"
+    let (s5, r5) = compile_res("[:any {:ts/type \"`prefix_$${any}`\"}]")
+    assert s5 == "unknown"
+    assert r5.diagnostics.len() == 1 && r5.diagnostics[0].kind == "forbidden-any"
+    let (s6, r6) = compile_res("[:any {:ts/type \"Set /* c */ <number>\"}]")
+    assert s6 == "unknown"
+    assert r6.diagnostics.len() == 1 && r6.diagnostics[0].kind == "forbidden-set"
+
+    // Legitimate identifiers/string literals/property labels containing "any" or "Set" must remain allowed
+    assert compile_ts("[:any {:ts/type \"{ any: string; company: \\\"Set<string>\\\" }\"}]") == "{ any: string; company: \"Set<string>\" }"
+
+    let jsdoc = cljs_ts.ts_type.format_prose_jsdoc("Line with\ttab.\n@param {string} x the input\n@returns {number} result")
+    assert !jsdoc.contains("\t")
+    assert !jsdoc.contains("@param")
+    assert !jsdoc.contains("@returns")
+    assert jsdoc.contains("Line with  tab.")
+    assert jsdoc.contains("param x the input")
+    assert jsdoc.contains("returns result")
+}
+
+test "dts handles custom project schema fn, shallow #js literals, colliding alias keys, and sorted :multi branches" {
+    provide { std.sys.MemFs } {
+        let root = "/b2_dts_proj"
+        std.sys.Fs.make_dir_all("$root/src/demo")?
+        std.sys.Fs.write_atomic("$root/deps.edn", "{:paths [\"src\"]}\n")?
+        std.sys.Fs.write_atomic(
+            "$root/src/demo/builders.cljc",
+            """
+            (ns demo.builders)
+            (defn schema [x] [:vector x])
+            """,
+        )?
+        std.sys.Fs.write_atomic(
+            "$root/src/demo/api.cljs",
+            """
+            (ns demo.api
+              (:require [demo.builders :as b]
+                        [malli.registry :as mr]))
+
+            (mr/def :demo/foo-bar :string)
+            (mr/def :demo/foo_bar :int)
+            (mr/def :demo/choice
+              [:multi {:dispatch :kind}
+               [:zeta [:map [:kind [:= :zeta]] [:z :int]]]
+               [:alpha [:map [:kind [:= :alpha]] [:a :string]]]])
+
+            (def ^:export ^{:schema (b/schema :string)} custom-vec ["a"])
+            (def ^:export options #js {:demo/mode :fast :count 3})
+            (def ^:export ^{:schema :demo/foo-bar} hyphen-val "x")
+            (def ^:export ^{:schema :demo/foo_bar} under-val 1)
+            (def ^:export ^{:schema :demo/choice} choice-val {:kind :alpha :a "hi"})
+            (def ^:export ^{:schema [:schema {:registry {:loc/a-b :string :loc/a_b :int}} :loc/a_b]} local-under 7)
+            (def ^:export ^{:schema [:schema {:registry {:loc/a-b :string :loc/a_b :int}} :loc/a-b]} local-hyph "s")
+            """,
+        )?
+
+        let cp = cljs_ts.classpath.Classpath.from_entries(root, ["src"])
+        let cfg = cljs_ts.project_config.ProjectConfig.default()
+        let env = cljs_ts.clj_eval.MacroEnv.with_malli_namespaces(root, [], cfg.malli_defn_ns, cfg.malli_registry_ns)
+        let units = cljs_ts.ns_graph.load_reachable_graph(cp, ["demo.api"], ["cljs", "cljs-release"])?
+        let irs: Vec<cljs_ts.ir.NsIr> = []
+        for u in move units {
+            irs.push(cljs_ts.analyzer.analyze_unit_with_env(move u, cfg, cp, mut env))
+        }
+        let dts_out = cljs_ts.ts_dts.emit_all_dts_with_env(
+            irs,
+            ["demo.api"],
+            cljs_ts.ts_dts.DtsOptions {},
+            cfg.open_unions,
+            cp,
+            mut env,
+        )
+        let shared = find_dts(dts_out, "cljs.shared.d.ts")
+        let api_dts = find_dts(dts_out, "demo.api.d.ts")
+        assert_dts_invariants(shared)
+        assert_dts_invariants(api_dts)
+
+        // Custom (demo.builders/schema :string) must not be hijacked as built-in identity `schema`
+        assert api_dts.contains("export const custom_vec: string[];")
+        // Shallow #js {:demo/mode :fast :count 3} drops keyword ns and must NOT type :fast as string
+        assert api_dts.contains("mode: unknown;")
+        assert api_dts.contains("count: number;")
+        assert !api_dts.contains("mode: string;")
+        assert !api_dts.contains("\"demo/mode\"")
+        // Local registry collision must align local declarations with exported references
+        assert api_dts.contains("export type Loc_AB = string;")
+        assert api_dts.contains("export type Loc_AB_2 = number;")
+        assert api_dts.contains("export const local_hyph: Loc_AB;")
+        assert api_dts.contains("export const local_under: Loc_AB_2;")
+        // Colliding :demo/foo-bar and :demo/foo_bar must allocate distinct aliases
+        assert shared.contains("export type Demo_FooBar = string;")
+        assert shared.contains("export type Demo_FooBar_2 = number;")
+        assert api_dts.contains("export const hyphen_val: Shared.Demo_FooBar;")
+        assert api_dts.contains("export const under_val: Shared.Demo_FooBar_2;")
+        // Sorted :multi discriminant branch aliases (Alpha before Zeta despite declaration order)
+        let pos_alpha = shared.find("export type Demo_Choice_Alpha =") catch { NotFound { .. } => 999999u64 }
+        let pos_zeta = shared.find("export type Demo_Choice_Zeta =") catch { NotFound { .. } => 0u64 }
+        assert pos_alpha < pos_zeta
     }
 }

@@ -59,6 +59,21 @@ priv fn dirs_share_physical_id(dir_a: str, dir_b: str) -> bool needs { std.sys.F
     ra == rb
 }
 
+priv fn scan_js_for_rt_flags(
+    src: str,
+    mut used_goog_long: bool,
+    mut used_goog_events_net: bool,
+    mut used_goog_date: bool,
+    mut used_goog_crypt_uri: bool,
+    mut used_cljs_test: bool,
+) {
+    if !used_goog_long && src.contains("goog.math") { used_goog_long = true }
+    if !used_goog_events_net && (src.contains("goog.events") || src.contains("goog.net")) { used_goog_events_net = true }
+    if !used_goog_date && src.contains("goog.date") { used_goog_date = true }
+    if !used_goog_crypt_uri && (src.contains("goog.crypt") || src.contains("goog.Uri") || src.contains("uri_QMARK_")) { used_goog_crypt_uri = true }
+    if !used_cljs_test && (src.contains("_register_test_var") || src.contains("_cljs_test_") || src.contains("_shadow_test_data")) { used_cljs_test = true }
+}
+
 priv fn push_unique_entry(mut xs: Vec<str>, ns: str) {
     if ns.is_empty() { return }
     for i in 0..xs.len() {
@@ -171,7 +186,12 @@ pub fn compile_project(
     let entries: Vec<str> = []
     let selected_plan_opt: Option<cljs_ts.shadow_config.BuildPlan> = if !opts.explicit_entries.is_empty() {
         for i in 0..opts.explicit_entries.len() {
-            push_unique_entry(mut entries, opts.explicit_entries[i])
+            let trimmed = opts.explicit_entries[i].trim()
+            if trimmed.is_empty() {
+                std.sys.Stdio.eprintln("error: --entry must not be empty")
+                return 1u8
+            }
+            push_unique_entry(mut entries, trimmed)
         }
         .None
     } else {
@@ -249,6 +269,10 @@ pub fn compile_project(
             push_unique_entry(mut entries, picked_tests[i])
         }
     }
+    if entries.is_empty() {
+        std.sys.Stdio.eprintln("error: no entry namespaces specified")
+        return 1u8
+    }
     let t2 = std.perf.now_ns()
 
     let eff_features: Vec<str> = ["cljs"]
@@ -307,6 +331,7 @@ pub fn compile_project(
     let js_plan = cljs_ts.local_js.LocalJsPlan {
         resolved_specs: Map.new()
         emitted_files: []
+        unbridged_paths: []
         goog_namespaces: []
     }
     for step in 0..17 {
@@ -424,19 +449,17 @@ pub fn compile_project(
         }
     }
 
-    // Emit bridged local ESM / goog:* JS modules
-    for li in 0..js_plan.emitted_files.len() {
-        let lf = js_plan.emitted_files[li]
-        let lpath = std.path.join(norm_out_dir, lf.filename)
-        let lwrote = try { write_if_changed(lpath, lf.content)? } catch {
-            std.sys.IoError { .. } => {
-                std.sys.Stdio.eprintln("error: failed to write $lpath")
-                return 1u8
-            }
+    // Guard against ANY planned output file colliding with compiler input sources (Closure JS,
+    // CLJS/CLJC sources, or direct/transitive local JS modules) BEFORE writing any artifact.
+    let input_source_ids: Set<str> = Set.new()
+    for i in 0..irs.len() {
+        let disk_p = cp.full_disk_path_of(irs[i].rel_path)
+        if !disk_p.is_empty() {
+            let _ = input_source_ids.insert(cljs_ts.incremental.resolve_file_identity(disk_p))
         }
-        if lwrote { files_written += 1 } else { files_skipped += 1 }
-        let _ = current_js.insert(lf.filename.clone())
-        current_js_list.push(lf.filename.clone())
+    }
+    for i in 0..js_plan.unbridged_paths.len() {
+        let _ = input_source_ids.insert(cljs_ts.incremental.resolve_file_identity(js_plan.unbridged_paths[i]))
     }
 
     let js_bridge_roots: Vec<str> = []
@@ -451,6 +474,44 @@ pub fn compile_project(
         cljs_ts.release_opt.optimize_release_with_js_roots(mut irs, entries, js_bridge_roots, merged_defines)
     } else {
         cljs_ts.release_opt.ReleasePlan.inactive()
+    }
+
+    let planned_out_names: Vec<str> = ["cljs_rt.js"]
+    if release_plan.active && (release_plan.shared_kw_order.len() > 0 || release_plan.shared_lit_order.len() > 0) {
+        planned_out_names.push("cljs_k.js")
+    }
+    if is_test_target {
+        planned_out_names.push("node-test-runner.js")
+    }
+    for li in 0..js_plan.emitted_files.len() {
+        planned_out_names.push(js_plan.emitted_files[li].filename.clone())
+    }
+    for i in 0..irs.len() {
+        if release_plan.active && !release_plan.live_ns.contains(irs[i].ns) { continue }
+        let mfile = cljs_ts.munge.munge_ns(irs[i].ns)
+        planned_out_names.push("$mfile.js")
+        if eff_source_maps {
+            planned_out_names.push("$mfile.js.map")
+        }
+    }
+    if cljs_ts.incremental.find_output_collision(norm_out_dir, planned_out_names, input_source_ids) is .Some(col_p) {
+        std.sys.Stdio.eprintln("error: output file '$col_p' would overwrite an input source file")
+        return 1u8
+    }
+
+    // Emit bridged local ESM / goog:* JS modules
+    for li in 0..js_plan.emitted_files.len() {
+        let lf = js_plan.emitted_files[li]
+        let lpath = std.path.join(norm_out_dir, lf.filename)
+        let lwrote = try { write_if_changed(lpath, lf.content)? } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("error: failed to write $lpath")
+                return 1u8
+            }
+        }
+        if lwrote { files_written += 1 } else { files_skipped += 1 }
+        let _ = current_js.insert(lf.filename.clone())
+        current_js_list.push(lf.filename.clone())
     }
 
     if release_plan.active && (release_plan.shared_kw_order.len() > 0 || release_plan.shared_lit_order.len() > 0) {
@@ -479,6 +540,27 @@ pub fn compile_project(
         if gk.starts_with("goog.events.") || gk.starts_with("goog.net.") { used_goog_events_net = true }
         if gk.starts_with("goog.date.") { used_goog_date = true }
         if gk.starts_with("goog.crypt.") || gk.starts_with("goog.Uri.") { used_goog_crypt_uri = true }
+    }
+    if release_plan.active {
+        // Local JS modules (bridged ESM or unbridged CJS) can require transitive CJS files or
+        // access `globalThis.goog[...]` dynamically; conservatively retain optional `goog.*` blocks
+        // whenever local JS modules are present in the build graph.
+        if js_plan.resolved_specs.len() > 0 || js_plan.emitted_files.len() > 0 || js_plan.unbridged_paths.len() > 0 {
+            used_goog_long = true
+            used_goog_events_net = true
+            used_goog_date = true
+            used_goog_crypt_uri = true
+        }
+        for li in 0..js_plan.emitted_files.len() {
+            scan_js_for_rt_flags(
+                js_plan.emitted_files[li].content,
+                mut used_goog_long,
+                mut used_goog_events_net,
+                mut used_goog_date,
+                mut used_goog_crypt_uri,
+                mut used_cljs_test,
+            )
+        }
     }
 
     // Emit all compiled JS modules (and optional .js.map source maps)
@@ -510,11 +592,14 @@ pub fn compile_project(
             )
         }
         if release_plan.active {
-            if !used_goog_long && emitted.js.contains("goog.math") { used_goog_long = true }
-            if !used_goog_events_net && (emitted.js.contains("goog.events") || emitted.js.contains("goog.net")) { used_goog_events_net = true }
-            if !used_goog_date && emitted.js.contains("goog.date") { used_goog_date = true }
-            if !used_goog_crypt_uri && (emitted.js.contains("goog.crypt") || emitted.js.contains("goog.Uri") || emitted.js.contains("uri_QMARK_")) { used_goog_crypt_uri = true }
-            if !used_cljs_test && (emitted.js.contains("_register_test_var") || emitted.js.contains("_cljs_test_") || emitted.js.contains("_shadow_test_data")) { used_cljs_test = true }
+            scan_js_for_rt_flags(
+                emitted.js,
+                mut used_goog_long,
+                mut used_goog_events_net,
+                mut used_goog_date,
+                mut used_goog_crypt_uri,
+                mut used_cljs_test,
+            )
         }
         let wrote = try { write_if_changed(js_path, emitted.js)? } catch {
             std.sys.IoError { .. } => {
@@ -617,6 +702,17 @@ pub fn compile_project(
             cp,
             mut macro_env,
         )
+        let fatal_dts_errs: u64 = 0
+        for di in 0..dts_out.diagnostics.len() {
+            let dg = dts_out.diagnostics[di]
+            if dg.kind == "macro-host-error" || dg.kind == "schema-builder-budget" {
+                std.sys.Stdio.eprintln("error: [${dg.kind}] ${dg.message}")
+                fatal_dts_errs += 1
+            }
+        }
+        if fatal_dts_errs > 0 {
+            return 1u8
+        }
         for i in 0..dts_out.files.len() {
             let f = dts_out.files[i]
             let p = std.path.join(norm_dts_dir, f.filename)
@@ -641,37 +737,63 @@ pub fn compile_project(
     }
 
     let stale_removed = if separate_dts_dir {
-        let r_out = cljs_ts.incremental.cleanup_stale(
+        let r_out = cljs_ts.incremental.cleanup_stale_protected(
             norm_out_dir,
             prev_manifest,
             current_js,
             Set.new(),
             current_maps,
+            input_source_ids,
         )
-        cljs_ts.incremental.save_manifest(norm_out_dir, current_js_list, [], current_maps_list)
+        for fi in 0..r_out.failed_js.len() {
+            std.sys.Stdio.eprintln("warning: failed to remove stale artifact '${r_out.failed_js[fi]}'")
+            push_unique_entry(mut current_js_list, r_out.failed_js[fi])
+        }
+        for fi in 0..r_out.failed_maps.len() {
+            std.sys.Stdio.eprintln("warning: failed to remove stale artifact '${r_out.failed_maps[fi]}'")
+            push_unique_entry(mut current_maps_list, r_out.failed_maps[fi])
+        }
+        cljs_ts.incremental.save_manifest(norm_out_dir, current_js_list, r_out.failed_dts, current_maps_list)
         let r_dts = if eff_emit_dts || prev_sep_dts.len() > 0 {
-            let rd = cljs_ts.incremental.cleanup_stale_dts_only(norm_dts_dir, prev_sep_dts, current_dts)
+            let (rd, failed_sep_dts) = cljs_ts.incremental.cleanup_stale_dts_only_checked(norm_dts_dir, prev_sep_dts, current_dts)
+            for fi in 0..failed_sep_dts.len() {
+                std.sys.Stdio.eprintln("warning: failed to remove stale artifact '${failed_sep_dts[fi]}'")
+                push_unique_entry(mut current_dts_list, failed_sep_dts[fi])
+            }
             cljs_ts.incremental.save_dts_only_manifest(norm_dts_dir, current_dts_list)
             rd
         } else {
             0u64
         }
-        r_out + r_dts
+        r_out.removed + r_dts
     } else {
         let orphan_dts = cljs_ts.incremental.load_dts_only_manifest(norm_out_dir)
         for oi in 0..orphan_dts.len() {
             push_unique_entry(mut prev_manifest.dts_files, orphan_dts[oi])
         }
-        let r = cljs_ts.incremental.cleanup_stale(
+        let r = cljs_ts.incremental.cleanup_stale_protected(
             norm_out_dir,
             prev_manifest,
             current_js,
             current_dts,
             current_maps,
+            input_source_ids,
         )
+        for fi in 0..r.failed_js.len() {
+            std.sys.Stdio.eprintln("warning: failed to remove stale artifact '${r.failed_js[fi]}'")
+            push_unique_entry(mut current_js_list, r.failed_js[fi])
+        }
+        for fi in 0..r.failed_dts.len() {
+            std.sys.Stdio.eprintln("warning: failed to remove stale artifact '${r.failed_dts[fi]}'")
+            push_unique_entry(mut current_dts_list, r.failed_dts[fi])
+        }
+        for fi in 0..r.failed_maps.len() {
+            std.sys.Stdio.eprintln("warning: failed to remove stale artifact '${r.failed_maps[fi]}'")
+            push_unique_entry(mut current_maps_list, r.failed_maps[fi])
+        }
         cljs_ts.incremental.save_manifest(norm_out_dir, current_js_list, current_dts_list, current_maps_list)
         cljs_ts.incremental.remove_dts_only_manifest(norm_out_dir)
-        r
+        r.removed
     }
     let t6 = std.perf.now_ns()
 
@@ -687,7 +809,7 @@ pub fn compile_project(
     0u8
 }
 
-pub const CLJS_TS_VERSION: str = "0.1.4"
+pub const CLJS_TS_VERSION: str = "0.1.5"
 
 priv fn emit_skill_topic(raw_topic: str) -> u8 needs { std.sys.Stdio } {
     let topic = raw_topic.trim()
@@ -805,7 +927,12 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.St
                 cli_defines.push((k, cljs_ts.project_config.parse_cli_define_str(vv.to_owned())))
                 i += 2
             } else if a == "--entry" && i + 1 < args.len() {
-                explicit_entries.push(args[i + 1].clone())
+                let earg = args[i + 1].trim()
+                if earg.is_empty() {
+                    std.sys.Stdio.eprintln("error: --entry must not be empty")
+                    return 1u8
+                }
+                explicit_entries.push(earg)
                 i += 2
             } else if a == "--config" && i + 1 < args.len() {
                 config_file = args[i + 1].clone()
@@ -1839,4 +1966,65 @@ test "run_cli prints --skill manuals, --help overview, and rejects invalid --ski
         run_cli(["--skill"])
     }
     assert rc_full == 1u8
+}
+
+test "CLI rejects empty --entry without deleting prior outputs, blocks --out overwriting Closure input, and aborts on schema-builder budget errors" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("cljs-ts-safety-b2") { root =>
+            let src_dir = std.path.join(root, "src")
+            let demo_dir = std.path.join(src_dir, "demo")
+            let out_dir = std.path.join(root, "out")
+            std.sys.Fs.make_dir_all(demo_dir)?
+            std.sys.Fs.write_atomic(std.path.join(root, "deps.edn"), "{:paths [\"src\"]}\n")?
+            std.sys.Fs.write_atomic(
+                std.path.join(demo_dir, "app.cljs"),
+                """
+                (ns demo.app)
+                (def ^:export ok 1)
+                """,
+            )?
+            let rc_ok = provide { std.sys.Stdio.Null } {
+                run_cli(["compile", "--project", root.clone(), "--entry", "demo.app", "--out", out_dir.clone(), "--no-dts"])
+            }
+            assert rc_ok == 0u8
+            assert std.sys.Fs.exists(std.path.join(out_dir, "demo.app.js"))?
+
+            // 1. Empty --entry must fail and leave existing outputs untouched
+            let rc_empty = provide { std.sys.Stdio.Null } {
+                run_cli(["compile", "--project", root.clone(), "--entry", "", "--out", out_dir.clone(), "--no-dts"])
+            }
+            assert rc_empty == 1u8
+            assert std.sys.Fs.exists(std.path.join(out_dir, "demo.app.js"))?
+
+            // 2. Output colliding with Closure JS input file (`--out src`) must fail without overwriting source
+            let vendor_src = "goog.provide(\"vendor\");\nvendor.x = 7;\n"
+            std.sys.Fs.write_atomic(std.path.join(src_dir, "vendor.js"), vendor_src)?
+            let rc_overlap = provide { std.sys.Stdio.Null } {
+                run_cli(["compile", "--project", root.clone(), "--entry", "vendor", "--out", src_dir.clone(), "--mode", "dev", "--no-dts"])
+            }
+            assert rc_overlap == 1u8
+            assert (std.sys.Fs.read_text(std.path.join(src_dir, "vendor.js"))?) == vendor_src
+
+            // 3. Schema builder exceeding evaluation budget must abort compilation
+            std.sys.Fs.write_atomic(
+                std.path.join(demo_dir, "builders.cljc"),
+                """
+                (ns demo.builders)
+                (defn blowup [n] (first (repeat n :string)))
+                """,
+            )?
+            std.sys.Fs.write_atomic(
+                std.path.join(demo_dir, "bad_dts.cljs"),
+                """
+                (ns demo.bad-dts
+                  (:require [demo.builders :as b]))
+                (def ^:export ^{:schema (b/blowup 60000)} x "hi")
+                """,
+            )?
+            let rc_budget = provide { std.sys.Stdio.Null } {
+                run_cli(["compile", "--project", root.clone(), "--entry", "demo.bad-dts", "--out", std.path.join(root, "out2")])
+            }
+            assert rc_budget == 1u8
+        }?
+    }
 }

@@ -514,7 +514,7 @@ test "incremental: manifest save/load round-trip, sorting, and stale cleanup" {
         let _ = cur_js.insert("a.js")
         let cur_dts: Set<str> = Set.new()
         let _ = cur_dts.insert("a.d.ts")
-        let removed = cljs_ts.incremental.cleanup_stale(dir, m, cur_js, cur_dts, Set.new())
+        let removed = cljs_ts.incremental.cleanup_stale_protected(dir, m, cur_js, cur_dts, Set.new(), Set.new()).removed
         assert removed == 2
         assert std.sys.Fs.exists(std.path.join(dir, "a.js")) ?? false
         assert std.sys.Fs.exists(std.path.join(dir, "a.d.ts")) ?? false

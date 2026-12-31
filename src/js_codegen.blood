@@ -86,56 +86,8 @@ priv fn push_js_regex(mut out: std.bytes.Bytes, pat: str) {
     out.push_byte(')')
 }
 
-priv fn push_num_lit(mut out: std.bytes.Bytes, raw: str) {
-    if raw == "NaN" || raw == "Infinity" || raw == "-Infinity" {
-        out.push_str(raw)
-    } else if raw.ends_with("N") || raw.ends_with("M") {
-        let v: view str = raw[0..(raw.len() - 1)]
-        out.push_str(v)
-    } else if raw.contains("r") || raw.contains("R") {
-        // Clojure radix literal like 16rFF, -16rFF, -36rr, +2r1010 (split at first r/R only)
-        let rb: [u8] = raw
-        let neg = rb.len() > 1 && rb[0] == '-'
-        let start_off: u64 = if rb.len() > 1 && (rb[0] == '-' || rb[0] == '+') { 1 } else { 0 }
-        let r_idx_opt: Option<u64> = for k in start_off..rb.len() {
-            if rb[k] == 'r' || rb[k] == 'R' { break .Some(k) }
-        } else {
-            .None
-        }
-        if r_idx_opt is .Some(r_idx) && r_idx > start_off && r_idx + 1 < rb.len() {
-            let rad_v: view str = raw[start_off..r_idx]
-            let dig_v: view str = raw[(r_idx + 1)..rb.len()]
-            if neg { out.push_str("(-") }
-            out.push_str("parseInt(")
-            push_js_str(mut out, dig_v.to_owned())
-            out.push_str(", ")
-            out.push_str(rad_v)
-            out.push_byte(')')
-            if neg { out.push_byte(')') }
-        } else {
-            out.push_str(raw)
-        }
-    } else {
-        // Strict-mode JS forbids legacy octal 0377; emit 0o377
-        let b: [u8] = raw
-        let neg = b.len() > 1 && b[0] == '-'
-        let start: u64 = if neg { 1 } else { 0 }
-        let is_octal = b.len() > start + 1 && b[start] == '0' && b[start + 1] >= '0' && b[start + 1] <= '7'
-        if is_octal {
-            let all_oct = true
-            for i in (start + 1)..b.len() {
-                if b[i] < '0' || b[i] > '7' { all_oct = false }
-            }
-            if all_oct {
-                if neg { out.push_byte('-') }
-                out.push_str("0o")
-                let rest_v: view str = raw[(start + 1)..b.len()]
-                out.push_str(rest_v)
-                return
-            }
-        }
-        out.push_str(raw)
-    }
+priv fn push_num_lit(mut out: std.bytes.Bytes, raw: str, is_float: bool) {
+    out.push_str(cljs_ts.munge.normalize_num_lit_js(raw, is_float))
 }
 
 priv fn emit_quoted_form(mut e: EmitCtx, form_id: u32) {
@@ -147,8 +99,8 @@ priv fn emit_quoted_form(mut e: EmitCtx, form_id: u32) {
     match e.pool.nodes[idx].kind {
         .Nil => e.out.push_str("null")
         .Bool { val } => e.out.push_str(if val { "true" } else { "false" })
-        .Int { raw } => push_num_lit(mut e.out, raw)
-        .Float { raw } => push_num_lit(mut e.out, raw)
+        .Int { raw } => push_num_lit(mut e.out, raw, false)
+        .Float { raw } => push_num_lit(mut e.out, raw, true)
         .Ratio { num, den } => {
             e.out.push_byte('(')
             e.out.push_str(num)
@@ -374,19 +326,43 @@ priv fn emit_return(mut e: EmitCtx, expr_id: u32, loop_vars: Vec<str>, in_while_
         }
         .Loop { bindings, body } => {
             let bs = bindings.clone()
-            let lvars: Vec<str> = []
+            let slot_vars: Vec<str> = []
+            let body_vars: Vec<str> = []
             e.out.push_str("{\n")
             for i in 0..bs.len() {
-                let lname = cljs_ts.munge.munge_ident(bs[i].name)
-                lvars.push(lname.clone())
+                let sname = e.fresh("lp")
+                slot_vars.push(sname.clone())
+                body_vars.push(cljs_ts.munge.munge_ident(bs[i].name))
                 e.out.push_str("let ")
-                e.out.push_str(lname)
-                e.out.push_str(" = ")
-                emit_expr(mut e, bs[i].init)
+                e.out.push_str(sname)
                 e.out.push_str(";\n")
             }
+            if bs.len() > 0 {
+                e.out.push_str("{\n")
+                for i in 0..bs.len() {
+                    e.out.push_str("const ")
+                    e.out.push_str(body_vars[i])
+                    e.out.push_str(" = ")
+                    emit_expr(mut e, bs[i].init)
+                    e.out.push_str(";\n")
+                }
+                for i in 0..bs.len() {
+                    e.out.push_str(slot_vars[i])
+                    e.out.push_str(" = ")
+                    e.out.push_str(body_vars[i])
+                    e.out.push_str(";\n")
+                }
+                e.out.push_str("}\n")
+            }
             e.out.push_str("while (true) {\n")
-            emit_return(mut e, body, lvars, true)
+            for i in 0..body_vars.len() {
+                e.out.push_str("const ")
+                e.out.push_str(body_vars[i])
+                e.out.push_str(" = ")
+                e.out.push_str(slot_vars[i])
+                e.out.push_str(";\n")
+            }
+            emit_return(mut e, body, slot_vars, true)
             e.out.push_str("}\n}\n")
         }
         .Recur { args } => {
@@ -473,6 +449,16 @@ priv fn emit_return(mut e: EmitCtx, expr_id: u32, loop_vars: Vec<str>, in_while_
         }
         .Binding { pairs, body } => {
             let ps = pairs.clone()
+            let next_vals: Vec<str> = []
+            for i in 0..ps.len() {
+                let nv = e.fresh("bind")
+                next_vals.push(nv.clone())
+                e.out.push_str("const ")
+                e.out.push_str(nv)
+                e.out.push_str(" = ")
+                emit_expr(mut e, ps[i].val)
+                e.out.push_str(";\n")
+            }
             let saved: Vec<str> = []
             for i in 0..ps.len() {
                 let sv = e.fresh("old")
@@ -483,19 +469,21 @@ priv fn emit_return(mut e: EmitCtx, expr_id: u32, loop_vars: Vec<str>, in_while_
                 emit_var_ref_ctx(mut e, ps[i].var_ns, ps[i].var_name)
                 e.out.push_str(";\n")
             }
+            e.out.push_str("try {\n")
             for i in 0..ps.len() {
                 emit_var_ref_ctx(mut e, ps[i].var_ns, ps[i].var_name)
                 e.out.push_str(" = ")
-                emit_expr(mut e, ps[i].val)
+                e.out.push_str(next_vals[i])
                 e.out.push_str(";\n")
             }
-            e.out.push_str("try {\n")
             emit_return(mut e, body, loop_vars, in_while_loop)
             e.out.push_str("} finally {\n")
-            for i in 0..ps.len() {
-                emit_var_ref_ctx(mut e, ps[i].var_ns, ps[i].var_name)
+            let k = ps.len()
+            while k > 0 {
+                k -= 1
+                emit_var_ref_ctx(mut e, ps[k].var_ns, ps[k].var_name)
                 e.out.push_str(" = ")
-                e.out.push_str(saved[i])
+                e.out.push_str(saved[k])
                 e.out.push_str(";\n")
             }
             e.out.push_str("}\n")
@@ -733,9 +721,7 @@ priv fn emit_proto_method_fn_with_fields(
             }
         }
         if cljs_ts.analyzer.expr_has_recur(e.exprs, m.body) {
-            e.out.push_str("while (true) {\n")
-            emit_return(mut e, m.body, m_lvars, true)
-            e.out.push_str("}\n")
+            emit_recur_loop(mut e, m_lvars, m.body)
         } else {
             emit_return(mut e, m.body, [], false)
         }
@@ -959,6 +945,29 @@ priv fn emit_extend_type(mut e: EmitCtx, target_expr: u32, target_name: str, imp
     }
 }
 
+priv fn emit_recur_loop(mut e: EmitCtx, lvars: Vec<str>, body: u32) {
+    let slot_vars: Vec<str> = []
+    for i in 0..lvars.len() {
+        let sname = e.fresh("lp")
+        slot_vars.push(sname.clone())
+        e.out.push_str("let ")
+        e.out.push_str(sname)
+        e.out.push_str(" = ")
+        e.out.push_str(lvars[i])
+        e.out.push_str(";\n")
+    }
+    e.out.push_str("while (true) {\n")
+    for i in 0..lvars.len() {
+        e.out.push_str("const ")
+        e.out.push_str(lvars[i])
+        e.out.push_str(" = ")
+        e.out.push_str(slot_vars[i])
+        e.out.push_str(";\n")
+    }
+    emit_return(mut e, body, slot_vars, true)
+    e.out.push_str("}\n")
+}
+
 priv fn emit_arity_body(mut e: EmitCtx, ar: cljs_ts.ir.FnArity) {
     let lvars: Vec<str> = []
     for i in 0..ar.params.len() {
@@ -968,9 +977,7 @@ priv fn emit_arity_body(mut e: EmitCtx, ar: cljs_ts.ir.FnArity) {
         lvars.push(cljs_ts.munge.munge_ident(ar.rest_param))
     }
     if ar.has_recur {
-        e.out.push_str("while (true) {\n")
-        emit_return(mut e, ar.body, lvars, true)
-        e.out.push_str("}\n")
+        emit_recur_loop(mut e, lvars, ar.body)
     } else {
         emit_return(mut e, ar.body, lvars, false)
     }
@@ -1180,8 +1187,8 @@ priv fn emit_expr(mut e: EmitCtx, expr_id: u32) {
     match e.exprs.nodes[idx].kind {
         .Nil => e.out.push_str("null")
         .Bool { val } => e.out.push_str(if val { "true" } else { "false" })
-        .Int { raw } => push_num_lit(mut e.out, raw)
-        .Float { raw } => push_num_lit(mut e.out, raw)
+        .Int { raw } => push_num_lit(mut e.out, raw, false)
+        .Float { raw } => push_num_lit(mut e.out, raw, true)
         .Str { val } => push_js_str(mut e.out, val)
         .Regex { pattern } => push_js_regex(mut e.out, pattern)
         .Keyword { ns, name } => emit_kw_ctx(mut e, ns, name)
@@ -2896,4 +2903,95 @@ demo.closure.val = 42;
     assert out.contains("// /** in line comment")
     assert out.contains("/**/")
     assert out.contains("demo.closure.val = 42;")
+}
+
+test "loop/fn recur closures, destructured loop inits, binding throw safety, radix numbers, and macro meta merge" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("cljs_ts_codegen_b1") { root =>
+            let demo_dir = std.path.join(root, "src/demo")
+            let out_dir = std.path.join(root, "out")
+            std.sys.Fs.make_dir_all(demo_dir)?
+            std.sys.Fs.write_atomic(std.path.join(root, "deps.edn"), "{:paths [\"src\"]}\n")?
+            std.sys.Fs.write_atomic(
+                std.path.join(demo_dir, "macros.clj"),
+                """
+                (ns demo.macros)
+                (defmacro publish [n v]
+                  `(def ^:export ~n ~v))
+                """,
+            )?
+            std.sys.Fs.write_atomic(
+                std.path.join(demo_dir, "app.cljs"),
+                """
+                (ns demo.app
+                  (:require-macros [demo.macros :refer [publish]]))
+
+                (publish ^{:doc "Public answer"} answer 42)
+
+                (def ^:dynamic *a* 0)
+                (def ^:dynamic *b* 0)
+
+                (defn ^:export loop-closure []
+                  (loop [i 0 f nil]
+                    (if (= i 0)
+                      (recur 1 (fn [] i))
+                      (f))))
+
+                (defn ^:export fn-recur-closure [i f]
+                  (if (= i 0)
+                    (recur 1 (fn [] i))
+                    (f)))
+
+                (defn ^:export loop-destr-init []
+                  (loop [[x] [7] y x]
+                    (if (> y 5)
+                      (recur [(- x 1)] (- y 1))
+                      (+ (* x 10) y))))
+
+                (defn ^:export binding-throw-safe []
+                  (try
+                    (binding [*a* 1
+                              *b* (throw (js/Error. "boom"))]
+                      99)
+                    (catch :default _
+                      *a*)))
+
+                (defn ^:export radix-nums []
+                  #js {:r36n 36r1N
+                       :r36m 36r1M
+                       :octPlus +010
+                       :octMinus -010
+                       :octBig 0377N})
+                """,
+            )?
+            let opts = cljs_ts.CompileOptions {
+                mode: "dev"
+                explicit_entries: ["demo.app"]
+                dts_enabled_override: .Some(false)
+            }
+            let rc = provide { std.sys.Stdio.Null } {
+                cljs_ts.compile_project(root, "", out_dir, [], opts)
+            }
+            assert rc == 0u8
+            let cmd = std.sys.command("node")
+            cmd.cwd = out_dir
+            cmd.args.push("-e")
+            cmd.args.push(r##"
+                const assert = require("node:assert/strict");
+                const app = require("./demo.app.js");
+                assert.equal(app.answer, 42);
+                assert.equal(app.loop_closure(), 0);
+                assert.equal(app.fn_recur_closure(0, null), 0);
+                assert.equal(app.loop_destr_init(), 55);
+                assert.equal(app.binding_throw_safe(), 0);
+                const nums = app.radix_nums();
+                assert.equal(nums.r36n, 59);
+                assert.equal(nums.r36m, 58);
+                assert.equal(nums.octPlus, 8);
+                assert.equal(nums.octMinus, -8);
+                assert.equal(nums.octBig, 255);
+            "##)
+            let _ = std.sys.Process.run(cmd)?
+        }?
+    }
 }

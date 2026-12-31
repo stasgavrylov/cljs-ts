@@ -238,10 +238,56 @@ priv fn infer_const_type_from_init(
             tp.unknown()
         }
         .Tagged { tag, val } => {
-            if tag == "js" { return infer_clj_to_js_type(ir, val, mut tp) }
+            if tag == "js" { return infer_js_literal_type(ir, val, mut tp) }
             tp.unknown()
         }
         _ => tp.unknown()
+    }
+}
+
+/// Infers a shallow TypeScript type for `#js [...]` / `#js {...}` reader literals.
+/// Unlike `(clj->js ...)`, `#js` does not recursively convert nested keywords or CLJS collections.
+priv fn infer_js_literal_type(
+    ir: cljs_ts.ir.NsIr,
+    form_id: u32,
+    mut tp: cljs_ts.ts_type.TsPool,
+) -> u32 {
+    if form_id == cljs_ts.edn.NO_FORM || form_id.to_u64() >= ir.pool.nodes.len() {
+        return tp.unknown()
+    }
+    match ir.pool.nodes[form_id.to_u64()].kind {
+        .Vector { items } => {
+            if items.len() == 0 {
+                let u = tp.unknown()
+                return tp.array(u, false)
+            }
+            let ms: Vec<u32> = []
+            for i in 0..items.len() { ms.push(infer_const_type_from_init(ir, items[i], mut tp)) }
+            let elem = tp.union(ms)
+            tp.array(elem, false)
+        }
+        .Map { entries } => {
+            let props: Vec<cljs_ts.ts_type.ObjProp> = []
+            let i: u64 = 0
+            while i + 1 < entries.len() {
+                // Match analyzer.blood `#js` key semantics: drop keyword namespaces (`#js {:ns/k 1}` -> `k`).
+                let kstr = match ir.pool.nodes[entries[i].to_u64()].kind {
+                    .Keyword { name, .. } => name.clone()
+                    .Str { val } => val.clone()
+                    .Symbol { name, .. } => name.clone()
+                    _ => cljs_ts.ts_schema.transform_map_key(ir.pool, entries[i], "")
+                }
+                let vty = infer_const_type_from_init(ir, entries[i + 1], mut tp)
+                props.push(cljs_ts.ts_type.ObjProp {
+                    name: cljs_ts.ts_type.format_prop_name(kstr)
+                    ty: vty
+                    optional: false
+                })
+                i += 2
+            }
+            tp.object(move props, cljs_ts.ts_type.NO_TYPE, cljs_ts.ts_type.NO_TYPE, false)
+        }
+        _ => infer_const_type_from_init(ir, form_id, mut tp)
     }
 }
 
@@ -847,7 +893,7 @@ priv fn emit_all_dts_from_index(
 
     // Build shared types closure (all global registry refs reachable from entry declarations,
     // INCLUDING global refs nested inside inline local registries!)
-    let local_closure = if all_local_defs.len() > 0 {
+    if all_local_defs.len() > 0 {
         let loc_keys: Set<str> = Set.new()
         let lkv = all_local_defs.keys_view()
         for k in 0..lkv.len() { let _ = loc_keys.insert(lkv[k].clone()) }
@@ -857,9 +903,7 @@ priv fn emit_all_dts_from_index(
             all_local_defs, Set.new(), Set.new(), readonly,
         )
         merge_sets(mut all_val_refs, lc.refs_used)
-        true
-    } else { false }
-    let _ = local_closure
+    }
 
     let global_val_refs: Set<str> = Set.new()
     let av = all_val_refs.items_view()
@@ -882,6 +926,28 @@ priv fn emit_all_dts_from_index(
 
     let files: Vec<EmittedDts> = []
     let all_diags: Vec<cljs_ts.ts_schema.SchemaDiag> = []
+    let entry_set_dts: Set<str> = Set.new()
+    for ei in 0..sorted_entries.len() { let _ = entry_set_dts.insert(sorted_entries[ei].clone()) }
+    for k in 0..idx.builder_diags.len() {
+        let dg = idx.builder_diags[k]
+        let is_reachable = if dg.schema_kw.starts_with("def:") {
+            let rest_v: view str = dg.schema_kw[4..dg.schema_kw.len()]
+            let slash_opt: Option<u64> = try { .Some(rest_v.to_owned().find("/")?) } catch { NotFound { .. } => .None }
+            match slash_opt {
+                .Some(sp) => {
+                    let ns_v: view str = dg.schema_kw[4..(4 + sp)]
+                    entry_set_dts.contains(ns_v.to_owned())
+                }
+                .None => true
+            }
+        } else {
+            shared_types.contains(dg.schema_kw) || all_val_refs.contains(dg.schema_kw) ||
+            all_in_refs.contains(dg.schema_kw) || idx.touched_schemas.contains(dg.schema_kw)
+        }
+        if is_reachable {
+            all_diags.push(dg.clone())
+        }
+    }
     for k in 0..shared_closure.diagnostics.len() {
         all_diags.push(shared_closure.diagnostics[k].clone())
     }
@@ -902,6 +968,7 @@ priv fn emit_all_dts_from_index(
     let rctx = cljs_ts.ts_type.RenderCtx {
         shared_types: shared_types.clone()
         input_dedup_to_value: shared_closure.input_dedup_to_value.clone()
+        alias_names: shared_closure.alias_names.clone()
     }
     let module_names: Vec<str> = Vec.with_capacity<str>(sorted_entries.len())
 
@@ -954,6 +1021,44 @@ priv fn emit_all_dts_from_index(
                 mod_local, shared_types, shared_types, readonly,
             )
             merge_sets(mut mod_refs, lc.refs_used)
+            for dk in 0..lc.diagnostics.len() {
+                all_diags.push(lc.diagnostics[dk].clone())
+            }
+            // If any local alias was disambiguated due to collision (e.g. `:demo/foo-bar` vs `:demo/foo_bar`),
+            // re-render this module's exports with the merged shared + local alias map so references match declarations.
+            let has_local_rename = false
+            let laks = lc.alias_names.keys_view()
+            for ak in 0..laks.len() {
+                if lc.alias_names.get_view(laks[ak]) is .Some(alloc_nm) {
+                    if alloc_nm != cljs_ts.ts_type.ref_base_name(laks[ak]) {
+                        has_local_rename = true
+                        break
+                    }
+                }
+            }
+            if has_local_rename {
+                let merged_aliases = rctx.alias_names.clone()
+                for ak in 0..laks.len() {
+                    if lc.alias_names.get_view(laks[ak]) is .Some(alloc_nm) {
+                        merged_aliases.insert(laks[ak].clone(), alloc_nm.to_owned())
+                    }
+                }
+                let merged_dedup = rctx.input_dedup_to_value.clone()
+                merge_sets(mut merged_dedup, lc.input_dedup_to_value)
+                let mod_rctx = cljs_ts.ts_type.RenderCtx {
+                    shared_types: rctx.shared_types.clone()
+                    input_dedup_to_value: move merged_dedup
+                    alias_names: move merged_aliases
+                }
+                by_name = Map.new()
+                for j in 0..ir.defs.len() {
+                    let d = ir.defs[j]
+                    if !d.is_export { continue }
+                    let is_fn = def_is_runtime_fn(d, ir, fn_vars)
+                    let cd = compile_exported_def(mut idx, mut tp, ir, d, is_fn, mod_rctx, readonly)
+                    by_name.insert(cd.js_name.clone(), move cd)
+                }
+            }
             lc.declarations
         } else { [] }
 

@@ -272,6 +272,217 @@ pub fn registry_type_name(ns: str, name: str) -> str {
     out.to_str() ?? ""
 }
 
+/// Parses unsigned digits in radix 2..=36 into `u64`, rejecting overflow or invalid digits.
+pub fn parse_radix_digits_u64(digits: str, radix: u64) -> Option<u64> {
+    if digits.is_empty() || radix < 2 || radix > 36 { return .None }
+    let b: [u8] = digits
+    let acc: u64 = 0
+    for i in 0..b.len() {
+        let c = b[i]
+        let d: u64 = if c >= '0' && c <= '9' {
+            (c - '0').to_u64()
+        } else if c >= 'a' && c <= 'z' {
+            (c - 'a').to_u64() + 10
+        } else if c >= 'A' && c <= 'Z' {
+            (c - 'A').to_u64() + 10
+        } else {
+            return .None
+        }
+        if d >= radix { return .None }
+        if acc > (std.u64.MAX - d) / radix { return .None }
+        acc = acc * radix + d
+    }
+    .Some(acc)
+}
+
+/// Validates and normalizes an EDN/ClojureScript numeric literal into a strict-mode JS and TS literal.
+/// Returns `.None` for non-finite values, malformed literals, or integers overflowing `u64`.
+pub fn normalize_num_lit_strict(raw: str, is_float: bool) -> Option<str> {
+    let clean = raw.trim()
+    if clean.is_empty() || clean.contains("_") { return .None }
+    let neg_raw = clean.starts_with("-")
+    let plus_raw = clean.starts_with("+")
+    let unsigned_raw = if neg_raw || plus_raw {
+        let v: view str = clean[1..clean.len()]
+        v.to_owned()
+    } else {
+        clean.clone()
+    }
+    // Check Clojure radix integer `<radix>r<digits>` / `<radix>R<digits>` BEFORE stripping trailing `N`/`M`
+    // so valid base-23..36 digits like `36r1N` or `36r1M` are preserved intact.
+    if !is_float && !unsigned_raw.is_empty() {
+        let rb: [u8] = unsigned_raw
+        let r_idx_opt: Option<u64> = for i in 0..rb.len() {
+            if rb[i] == 'r' || rb[i] == 'R' { break .Some(i) }
+            if rb[i] < '0' || rb[i] > '9' { break .None }
+        } else { .None }
+        if (r_idx_opt is .Some(ri)) && ri > 0 && ri + 1 < rb.len() {
+            let rp_v: view str = unsigned_raw[0..ri]
+            let dp_v: view str = unsigned_raw[(ri + 1)..unsigned_raw.len()]
+            let rdx_opt: Option<u64> = try { .Some(std.num.parse_u64(rp_v.to_owned())?) } catch {
+                Malformed { .. } => .None
+                std.Overflow { .. } => .None
+            }
+            let .Some(rdx) = rdx_opt else { return .None }
+            let digits_raw = dp_v.to_owned()
+            let digits = if rdx <= 23 && digits_raw.ends_with("N") {
+                let dv: view str = digits_raw[0..(digits_raw.len() - 1)]
+                dv.to_owned()
+            } else {
+                digits_raw
+            }
+            let .Some(val) = parse_radix_digits_u64(digits, rdx) else { return .None }
+            let s = std.bytes.Bytes.new()
+            if neg_raw && val > 0 { s.push_byte('-') }
+            s.push_u64(val)
+            return .Some(s.to_str() ?? "0")
+        }
+    }
+    let body = if clean.ends_with("N") || clean.ends_with("M") {
+        let v: view str = clean[0..(clean.len() - 1)]
+        v.to_owned()
+    } else {
+        clean
+    }
+    if body.is_empty() { return .None }
+    let neg = body.starts_with("-")
+    let pos_plus = body.starts_with("+")
+    let unsigned_body = if neg || pos_plus {
+        let v: view str = body[1..body.len()]
+        v.to_owned()
+    } else {
+        body.clone()
+    }
+    if unsigned_body.is_empty() { return .None }
+    let is_prefixed_int = unsigned_body.starts_with("0x") || unsigned_body.starts_with("0X") ||
+        unsigned_body.starts_with("0b") || unsigned_body.starts_with("0B") ||
+        unsigned_body.starts_with("0o") || unsigned_body.starts_with("0O")
+    if is_float || unsigned_body.contains(".") || (!is_prefixed_int && (unsigned_body.contains("e") || unsigned_body.contains("E"))) {
+        let norm_float = if pos_plus { unsigned_body.clone() } else { body.clone() }
+        let f_opt: Option<f64> = try { .Some(std.num.parse_f64(norm_float)?) } catch { Malformed { .. } => .None }
+        let .Some(fv) = f_opt else { return .None }
+        if fv != fv || fv == (1.0 / 0.0) || fv == (-1.0 / 0.0) { return .None }
+        return .Some(norm_float)
+    }
+    if unsigned_body.starts_with("0x") || unsigned_body.starts_with("0X") {
+        let hv: view str = unsigned_body[2..unsigned_body.len()]
+        let .Some(val) = parse_radix_digits_u64(hv.to_owned(), 16) else { return .None }
+        let s = std.bytes.Bytes.new()
+        if neg && val > 0 { s.push_byte('-') }
+        s.push_u64(val)
+        return .Some(s.to_str() ?? "0")
+    }
+    if unsigned_body.starts_with("0b") || unsigned_body.starts_with("0B") {
+        let bv: view str = unsigned_body[2..unsigned_body.len()]
+        let .Some(val) = parse_radix_digits_u64(bv.to_owned(), 2) else { return .None }
+        let s = std.bytes.Bytes.new()
+        if neg && val > 0 { s.push_byte('-') }
+        s.push_u64(val)
+        return .Some(s.to_str() ?? "0")
+    }
+    if unsigned_body.starts_with("0o") || unsigned_body.starts_with("0O") {
+        let ov: view str = unsigned_body[2..unsigned_body.len()]
+        let .Some(val) = parse_radix_digits_u64(ov.to_owned(), 8) else { return .None }
+        let s = std.bytes.Bytes.new()
+        if neg && val > 0 { s.push_byte('-') }
+        s.push_u64(val)
+        return .Some(s.to_str() ?? "0")
+    }
+    if unsigned_body.len() > 1 && unsigned_body.starts_with("0") {
+        let ov: view str = unsigned_body[1..unsigned_body.len()]
+        let .Some(val) = parse_radix_digits_u64(ov.to_owned(), 8) else { return .None }
+        let s = std.bytes.Bytes.new()
+        if neg && val > 0 { s.push_byte('-') }
+        s.push_u64(val)
+        return .Some(s.to_str() ?? "0")
+    }
+    let .Some(val) = parse_radix_digits_u64(unsigned_body, 10) else { return .None }
+    let s = std.bytes.Bytes.new()
+    if neg && val > 0 { s.push_byte('-') }
+    s.push_u64(val)
+    .Some(s.to_str() ?? "0")
+}
+
+/// Normalizes a ClojureScript numeric literal for strict-mode JavaScript codegen,
+/// handling special IEEE floats, arbitrary-precision radix/BigInt fallbacks, and leading zeros.
+pub fn normalize_num_lit_js(raw: str, is_float: bool) -> str {
+    let clean = raw.trim()
+    if clean == "NaN" || clean == "Infinity" || clean == "-Infinity" || clean == "-0" || clean == "-0.0" {
+        return clean
+    }
+    if normalize_num_lit_strict(clean, is_float) is .Some(norm) {
+        return norm
+    }
+    let neg_raw = clean.starts_with("-")
+    let plus_raw = clean.starts_with("+")
+    let unsigned_raw = if neg_raw || plus_raw {
+        let v: view str = clean[1..clean.len()]
+        v.to_owned()
+    } else {
+        clean.clone()
+    }
+    // Overflowing radix literal fallback: emit `parseInt("digits", radix)`
+    if !is_float && !unsigned_raw.is_empty() {
+        let rb: [u8] = unsigned_raw
+        let r_idx_opt: Option<u64> = for i in 0..rb.len() {
+            if rb[i] == 'r' || rb[i] == 'R' { break .Some(i) }
+            if rb[i] < '0' || rb[i] > '9' { break .None }
+        } else { .None }
+        if (r_idx_opt is .Some(ri)) && ri > 0 && ri + 1 < rb.len() {
+            let rp_v: view str = unsigned_raw[0..ri]
+            let dp_v: view str = unsigned_raw[(ri + 1)..unsigned_raw.len()]
+            let rdx_opt: Option<u64> = try { .Some(std.num.parse_u64(rp_v.to_owned())?) } catch {
+                Malformed { .. } => .None
+                std.Overflow { .. } => .None
+            }
+            if rdx_opt is .Some(rdx) && rdx >= 2 && rdx <= 36 {
+                let digits_raw = dp_v.to_owned()
+                let digits = if rdx <= 23 && digits_raw.ends_with("N") {
+                    let dv: view str = digits_raw[0..(digits_raw.len() - 1)]
+                    dv.to_owned()
+                } else {
+                    digits_raw
+                }
+                if neg_raw {
+                    return "(-parseInt(\"$digits\", $rp_v))"
+                }
+                return "parseInt(\"$digits\", $rp_v)"
+            }
+        }
+    }
+    let body = if unsigned_raw.ends_with("N") || unsigned_raw.ends_with("M") {
+        let v: view str = unsigned_raw[0..(unsigned_raw.len() - 1)]
+        v.to_owned()
+    } else {
+        unsigned_raw
+    }
+    // Preserve overflowing octal literals (`02000000000000000000000`) in octal radix instead of decimal;
+    // strip invalid strict-mode leading zeros only on non-octal decimals (e.g. `08`, `-08`).
+    let stripped = if !body.contains(".") && !body.starts_with("0x") && !body.starts_with("0X") &&
+        !body.starts_with("0b") && !body.starts_with("0B") && !body.starts_with("0o") && !body.starts_with("0O") &&
+        body.len() > 1 && body.starts_with("0") {
+        let bb: [u8] = body
+        let all_oct = true
+        for oi in 1..bb.len() {
+            if bb[oi] < '0' || bb[oi] > '7' { all_oct = false }
+        }
+        if all_oct {
+            let ov: view str = body[1..bb.len()]
+            "0o${ov}"
+        } else {
+            let first_nz: u64 = 0
+            while first_nz + 1 < bb.len() && bb[first_nz] == '0' {
+                first_nz += 1
+            }
+            let sv: view str = body[first_nz..bb.len()]
+            sv.to_owned()
+        }
+    } else {
+        body
+    }
+    if neg_raw { "-$stripped" } else { stripped }
+}
+
 test "munge identifiers and namespaces" {
     assert munge_ident("normalize-name") == "normalize_name"
     assert munge_ident("is-date?") == "is_date_QMARK_"

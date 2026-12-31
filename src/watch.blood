@@ -515,7 +515,12 @@ priv fn load_session_config(
     let base_entries: Vec<str> = []
     let selected_plan_opt: Option<cljs_ts.shadow_config.BuildPlan> = if !opts.explicit_entries.is_empty() {
         for i in 0..opts.explicit_entries.len() {
-            push_unique_str(mut base_entries, opts.explicit_entries[i])
+            let trimmed = opts.explicit_entries[i].trim()
+            if trimmed.is_empty() {
+                std.sys.Stdio.eprintln("error: --entry must not be empty")
+                return .None
+            }
+            push_unique_str(mut base_entries, trimmed)
         }
         .None
     } else {
@@ -542,6 +547,11 @@ priv fn load_session_config(
             push_unique_str(mut base_entries, plan.entries[i])
         }
         .Some(plan)
+    }
+
+    if !is_test_target && base_entries.is_empty() {
+        std.sys.Stdio.eprintln("error: no entry namespaces specified")
+        return .None
     }
 
     if eff_emit_dts {
@@ -703,6 +713,7 @@ priv fn load_session_config(
         js_plan: cljs_ts.local_js.LocalJsPlan {
             resolved_specs: Map.new()
             emitted_files: []
+            unbridged_paths: []
             goog_namespaces: []
         }
         goog_defines_sorted
@@ -761,6 +772,17 @@ priv fn emit_dts_and_cleanup(
             sess.cp,
             mut sess.macro_env,
         )
+        let fatal_dts_errs: u64 = 0
+        for di in 0..dts_out.diagnostics.len() {
+            let dg = dts_out.diagnostics[di]
+            if dg.kind == "macro-host-error" || dg.kind == "schema-builder-budget" {
+                std.sys.Stdio.eprintln("error: [${dg.kind}] ${dg.message}")
+                fatal_dts_errs += 1
+            }
+        }
+        if fatal_dts_errs > 0 {
+            return .None
+        }
         for i in 0..dts_out.files.len() {
             let f = dts_out.files[i]
             let p = std.path.join(sess.norm_dts_dir, f.filename)
@@ -784,38 +806,76 @@ priv fn emit_dts_and_cleanup(
         if m_wrote { dts_written += 1 }
     }
 
+    let js_list = current_js_list.clone()
+    let maps_list = current_maps_list.clone()
+    let protected_ids: Set<str> = Set.new()
+    for i in 0..sess.irs.len() {
+        let disk_p = sess.cp.full_disk_path_of(sess.irs[i].rel_path)
+        if !disk_p.is_empty() {
+            let _ = protected_ids.insert(cljs_ts.incremental.resolve_file_identity(disk_p))
+        }
+    }
+    for i in 0..sess.js_plan.unbridged_paths.len() {
+        let _ = protected_ids.insert(cljs_ts.incremental.resolve_file_identity(sess.js_plan.unbridged_paths[i]))
+    }
     let stale_removed = if separate_dts_dir {
-        let r_out = cljs_ts.incremental.cleanup_stale(
+        let r_out = cljs_ts.incremental.cleanup_stale_protected(
             sess.norm_out_dir,
             prev_manifest,
             current_js,
             Set.new(),
             current_maps,
+            protected_ids,
         )
-        cljs_ts.incremental.save_manifest(sess.norm_out_dir, current_js_list, [], current_maps_list)
+        for fi in 0..r_out.failed_js.len() {
+            std.sys.Stdio.eprintln("warning: failed to remove stale artifact '${r_out.failed_js[fi]}'")
+            push_unique_str(mut js_list, r_out.failed_js[fi])
+        }
+        for fi in 0..r_out.failed_maps.len() {
+            std.sys.Stdio.eprintln("warning: failed to remove stale artifact '${r_out.failed_maps[fi]}'")
+            push_unique_str(mut maps_list, r_out.failed_maps[fi])
+        }
+        cljs_ts.incremental.save_manifest(sess.norm_out_dir, js_list, r_out.failed_dts, maps_list)
         let r_dts = if sess.eff_emit_dts || prev_sep_dts.len() > 0 {
-            let rd = cljs_ts.incremental.cleanup_stale_dts_only(sess.norm_dts_dir, prev_sep_dts, current_dts)
+            let (rd, failed_sep_dts) = cljs_ts.incremental.cleanup_stale_dts_only_checked(sess.norm_dts_dir, prev_sep_dts, current_dts)
+            for fi in 0..failed_sep_dts.len() {
+                std.sys.Stdio.eprintln("warning: failed to remove stale artifact '${failed_sep_dts[fi]}'")
+                push_unique_str(mut current_dts_list, failed_sep_dts[fi])
+            }
             cljs_ts.incremental.save_dts_only_manifest(sess.norm_dts_dir, current_dts_list)
             rd
         } else {
             0u64
         }
-        r_out + r_dts
+        r_out.removed + r_dts
     } else {
         let orphan_dts = cljs_ts.incremental.load_dts_only_manifest(sess.norm_out_dir)
         for oi in 0..orphan_dts.len() {
             push_unique_str(mut prev_manifest.dts_files, orphan_dts[oi])
         }
-        let r = cljs_ts.incremental.cleanup_stale(
+        let r = cljs_ts.incremental.cleanup_stale_protected(
             sess.norm_out_dir,
             prev_manifest,
             current_js,
             current_dts,
             current_maps,
+            protected_ids,
         )
-        cljs_ts.incremental.save_manifest(sess.norm_out_dir, current_js_list, current_dts_list, current_maps_list)
+        for fi in 0..r.failed_js.len() {
+            std.sys.Stdio.eprintln("warning: failed to remove stale artifact '${r.failed_js[fi]}'")
+            push_unique_str(mut js_list, r.failed_js[fi])
+        }
+        for fi in 0..r.failed_dts.len() {
+            std.sys.Stdio.eprintln("warning: failed to remove stale artifact '${r.failed_dts[fi]}'")
+            push_unique_str(mut current_dts_list, r.failed_dts[fi])
+        }
+        for fi in 0..r.failed_maps.len() {
+            std.sys.Stdio.eprintln("warning: failed to remove stale artifact '${r.failed_maps[fi]}'")
+            push_unique_str(mut maps_list, r.failed_maps[fi])
+        }
+        cljs_ts.incremental.save_manifest(sess.norm_out_dir, js_list, current_dts_list, maps_list)
         cljs_ts.incremental.remove_dts_only_manifest(sess.norm_out_dir)
-        r
+        r.removed
     }
     .Some((dts_written, stale_removed))
 }
@@ -852,6 +912,8 @@ priv fn run_full_build(
     kind: str,
 ) -> WatchCycleStats needs { std.sys.Fs, std.sys.Stdio } {
     let t0 = std.perf.now_ns()
+    // Mark recovery required until full emission and cleanup succeed (cleared only on full completion).
+    sess.needs_full_rebuild = true
 
     // Reset entries to base entries (re-discover test namespaces on disk if this is a test target)
     let entries = sess.base_entries.clone()
@@ -878,6 +940,7 @@ priv fn run_full_build(
     let js_plan = cljs_ts.local_js.LocalJsPlan {
         resolved_specs: Map.new()
         emitted_files: []
+        unbridged_paths: []
         goog_namespaces: []
     }
     for step in 0..17 {
@@ -992,6 +1055,36 @@ priv fn run_full_build(
         }
     }
 
+    // Guard against ANY planned output file colliding with compiler input sources BEFORE writing anything.
+    let input_source_ids: Set<str> = Set.new()
+    for i in 0..irs.len() {
+        let disk_p = sess.cp.full_disk_path_of(irs[i].rel_path)
+        if !disk_p.is_empty() {
+            let _ = input_source_ids.insert(cljs_ts.incremental.resolve_file_identity(disk_p))
+        }
+    }
+    for i in 0..js_plan.unbridged_paths.len() {
+        let _ = input_source_ids.insert(cljs_ts.incremental.resolve_file_identity(js_plan.unbridged_paths[i]))
+    }
+    let planned_out_names: Vec<str> = ["cljs_rt.js"]
+    if sess.is_test_target {
+        planned_out_names.push("node-test-runner.js")
+    }
+    for li in 0..js_plan.emitted_files.len() {
+        planned_out_names.push(js_plan.emitted_files[li].filename.clone())
+    }
+    for i in 0..irs.len() {
+        let mfile = cljs_ts.munge.munge_ns(irs[i].ns)
+        planned_out_names.push("$mfile.js")
+        if sess.eff_source_maps {
+            planned_out_names.push("$mfile.js.map")
+        }
+    }
+    if cljs_ts.incremental.find_output_collision(sess.norm_out_dir, planned_out_names, input_source_ids) is .Some(col_p) {
+        std.sys.Stdio.eprintln("error: output file '$col_p' would overwrite an input source file")
+        return empty_fail_stats(kind, (std.perf.now_ns() - t0) / 1_000_000, sess.irs.len())
+    }
+
     let prev_manifest = cljs_ts.incremental.load_manifest(sess.norm_out_dir)
     let js_written: u64 = 0
     let map_written: u64 = 0
@@ -1050,6 +1143,7 @@ priv fn run_full_build(
         let wrote = try { cljs_ts.incremental.write_if_changed(js_path, emitted.js)? } catch {
             std.sys.IoError { .. } => {
                 std.sys.Stdio.eprintln("error: failed to write $js_path")
+                sess.needs_full_rebuild = true
                 return empty_fail_stats(kind, (std.perf.now_ns() - t0) / 1_000_000, sess.irs.len())
             }
         }
@@ -1063,6 +1157,7 @@ priv fn run_full_build(
             let mwrote = try { cljs_ts.incremental.write_if_changed(map_path, map_json)? } catch {
                 std.sys.IoError { .. } => {
                     std.sys.Stdio.eprintln("error: failed to write $map_path")
+                    sess.needs_full_rebuild = true
                     return empty_fail_stats(kind, (std.perf.now_ns() - t0) / 1_000_000, sess.irs.len())
                 }
             }
@@ -1079,6 +1174,7 @@ priv fn run_full_build(
         let rwrote = try { cljs_ts.incremental.write_if_changed(runner_path, runner_js)? } catch {
             std.sys.IoError { .. } => {
                 std.sys.Stdio.eprintln("error: failed to write $runner_path")
+                sess.needs_full_rebuild = true
                 return empty_fail_stats(kind, (std.perf.now_ns() - t0) / 1_000_000, sess.irs.len())
             }
         }
@@ -1099,9 +1195,6 @@ priv fn run_full_build(
     sess.available_ns = move available_ns
     sess.js_plan = move js_plan
     sess.inlined_resource_paths = move inlined_resource_paths
-    sess.dirty_nss = Set.new()
-    sess.needs_full_rebuild = false
-    sess.needs_config_reload = false
     sess.next_file_id = (unit_count + 1).to_u32()
 
     let .Some((dts_written, stale_removed)) = emit_dts_and_cleanup(
@@ -1112,9 +1205,13 @@ priv fn run_full_build(
         current_maps_list,
         mut prev_manifest,
     ) else {
+        sess.needs_full_rebuild = true
         refresh_macro_disk_paths(mut sess)
         return empty_fail_stats(kind, (std.perf.now_ns() - t0) / 1_000_000, sess.irs.len())
     }
+    sess.dirty_nss = Set.new()
+    sess.needs_full_rebuild = false
+    sess.needs_config_reload = false
     refresh_macro_disk_paths(mut sess)
 
     let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000
@@ -1377,10 +1474,7 @@ pub fn WatchSession.apply_diff(
                 return empty_fail_stats("incremental", (std.perf.now_ns() - t0) / 1_000_000, sess.irs.len())
             }
 
-            // Commit rebuilt IRs, update preloaded sources, and emit ONLY rebuilt JS/map files
-            for si in 0..parsed_sources.len() {
-                sess.macro_env.update_preloaded_source(parsed_sources[si].0, parsed_sources[si].1)
-            }
+            // Emit rebuilt JS/map files first; only commit macro sources and clear dirty_nss after all writes succeed
             let rebuilt_count = new_irs.len()
             let js_written: u64 = 0
             let map_written: u64 = 0
@@ -1406,6 +1500,7 @@ pub fn WatchSession.apply_diff(
                 let wrote = try { cljs_ts.incremental.write_if_changed(js_path, emitted.js)? } catch {
                     std.sys.IoError { .. } => {
                         std.sys.Stdio.eprintln("error: failed to write $js_path")
+                        for di in 0..target_nss.len() { let _ = sess.dirty_nss.insert(target_nss[di].clone()) }
                         return empty_fail_stats("incremental", (std.perf.now_ns() - t0) / 1_000_000, sess.irs.len())
                     }
                 }
@@ -1416,6 +1511,7 @@ pub fn WatchSession.apply_diff(
                     let mwrote = try { cljs_ts.incremental.write_if_changed(map_path, map_json)? } catch {
                         std.sys.IoError { .. } => {
                             std.sys.Stdio.eprintln("error: failed to write $map_path")
+                            for di in 0..target_nss.len() { let _ = sess.dirty_nss.insert(target_nss[di].clone()) }
                             return empty_fail_stats("incremental", (std.perf.now_ns() - t0) / 1_000_000, sess.irs.len())
                         }
                     }
@@ -1428,7 +1524,9 @@ pub fn WatchSession.apply_diff(
                     NotFound { .. } => false
                 }
             }
-            sess.dirty_nss = Set.new()
+            for si in 0..parsed_sources.len() {
+                sess.macro_env.update_preloaded_source(parsed_sources[si].0, parsed_sources[si].1)
+            }
 
             // Re-emit .d.ts if enabled (uses full cached IRs + write_if_changed)
             let dts_written: u64 = 0
@@ -1453,11 +1551,13 @@ pub fn WatchSession.apply_diff(
                     current_maps_list,
                     mut prev_manifest,
                 ) else {
+                    for di in 0..target_nss.len() { let _ = sess.dirty_nss.insert(target_nss[di].clone()) }
                     return empty_fail_stats("incremental", (std.perf.now_ns() - t0) / 1_000_000, sess.irs.len())
                 }
                 dts_written = dw
                 stale_removed = sr
             }
+            sess.dirty_nss = Set.new()
             refresh_macro_disk_paths(mut sess)
 
             let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000
@@ -1934,5 +2034,52 @@ test "WatchSession tracks macro-only .cljc newly discovered during incremental a
             assert st2.ok
             assert std.sys.Fs.read_text(std.path.join(out, "demo.app.js"))?.contains("badge-v2")
         }?
+    }
+}
+
+test "WatchSession retains dirty namespaces after output write failure and recovers on next edit" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Null } {
+            std.r#test.with_temp_dir("cljs-ts-watch-write-fail") { root =>
+                let src_dir = std.path.join(root, "src/demo")
+                let out = std.path.join(root, "out")
+                std.sys.Fs.make_dir_all(src_dir)?
+                std.sys.Fs.write_atomic(std.path.join(root, "deps.edn"), "{:paths [\"src\"]}\n")?
+                let a_path = std.path.join(src_dir, "a.cljs")
+                let b_path = std.path.join(src_dir, "b.cljs")
+                std.sys.Fs.write_atomic(a_path, "(ns demo.a)\n(def ^:export va 1)\n")?
+                std.sys.Fs.write_atomic(b_path, "(ns demo.b (:require [demo.a]))\n(def ^:export vb 1)\n")?
+
+                let opts = cljs_ts.CompileOptions {
+                    mode: "dev"
+                    explicit_entries: ["demo.b"]
+                    dts_enabled_override: .Some(false)
+                }
+                let (sess_opt, st0) = WatchSession.start(root, "", out, opts)
+                assert st0.ok
+                let .Some(sess) = sess_opt else {
+                    assert false
+                    return
+                }
+
+                // Obstruct demo.a.js with a directory so write_if_changed fails with IoError
+                let a_out = std.path.join(out, "demo.a.js")
+                std.sys.Fs.remove(a_out)?
+                std.sys.Fs.make_dir_all(a_out)?
+
+                std.sys.Fs.write_atomic(a_path, "(ns demo.a)\n(def ^:export va 222)\n")?
+                std.sys.Fs.write_atomic(b_path, "(ns demo.b (:require [demo.a]))\n(def ^:export vb 222)\n")?
+                let st1 = sess.apply_diff(WatchDiff.SourcesModified { paths: [a_path.clone(), b_path.clone()] })
+                assert !st1.ok
+
+                // Clear the obstruction and touch ONLY demo.b; demo.a must still rebuild from dirty_nss!
+                std.sys.Fs.remove_tree(a_out)?
+                std.sys.Fs.write_atomic(b_path, "(ns demo.b (:require [demo.a]))\n(def ^:export vb 333)\n")?
+                let st2 = sess.apply_diff(WatchDiff.SourcesModified { paths: [b_path] })
+                assert st2.ok
+                assert std.sys.Fs.read_text(a_out)?.contains("222")
+                assert std.sys.Fs.read_text(std.path.join(out, "demo.b.js"))?.contains("333")
+            }?
+        }
     }
 }

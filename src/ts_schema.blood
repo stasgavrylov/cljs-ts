@@ -73,6 +73,12 @@ pub struct SchemaIndex {
     def_schemas: Map<str, u32>
     /// Schemas whose JS boundary representation is an opaque branded CLJS handle.
     opaque_schemas: Set<str>
+    /// Configured Malli registry namespaces (used to restrict built-in schema op dispatch).
+    malli_registry_ns: Set<str> = Set.new()
+    /// Diagnostics collected during pure `.cljc` schema-builder expansion.
+    builder_diags: Vec<SchemaDiag> = []
+    /// All registry keywords semantically resolved during compilation (including key-transformed inline refs).
+    touched_schemas: Set<str> = Set.new()
 }
 
 pub fn SchemaIndex.new() -> SchemaIndex {
@@ -82,6 +88,9 @@ pub fn SchemaIndex.new() -> SchemaIndex {
         var_defs: Map.new()
         def_schemas: Map.new()
         opaque_schemas: Set.new()
+        malli_registry_ns: Set.new()
+        builder_diags: []
+        touched_schemas: Set.new()
     }
 }
 
@@ -352,6 +361,7 @@ priv fn collect_referenced_schemas_into(
                 if !out.contains(fq) {
                     if schemas.lookup(fq) is .Some(sf) {
                         out.insert(fq, sf)
+                        collect_referenced_schemas_into(pool, schemas, sf, mut out)
                     }
                 }
             }
@@ -374,6 +384,7 @@ priv fn expand_form_builders(
     mut idx: SchemaIndex,
     cp: cljs_ts.classpath.Classpath,
     mut macro_env: cljs_ts.clj_eval.MacroEnv,
+    owner_key: str,
     raw_id: u32,
     depth: u32,
 ) -> u32 needs { std.sys.Fs } {
@@ -398,7 +409,7 @@ priv fn expand_form_builders(
             let exp_args: Vec<u32> = Vec.with_capacity(xs.len() - 1)
             let changed_arg = false
             for i in 1..xs.len() {
-                let ea = expand_form_builders(mut idx, cp, mut macro_env, xs[i], depth + 1)
+                let ea = expand_form_builders(mut idx, cp, mut macro_env, owner_key, xs[i], depth + 1)
                 if ea != xs[i] { changed_arg = true }
                 exp_args.push(ea)
             }
@@ -412,15 +423,21 @@ priv fn expand_form_builders(
             }
             let after_builtin = eval_schema_form(mut idx, rebuilt, 0)
             if after_builtin != rebuilt {
-                return expand_form_builders(mut idx, cp, mut macro_env, after_builtin, depth + 1)
+                return expand_form_builders(mut idx, cp, mut macro_env, owner_key, after_builtin, depth + 1)
             }
-            if !hns.is_empty() && hns != "cljs.core" && hns != "clojure.core" {
+            if !hns.is_empty() && hns != "cljs.core" && hns != "clojure.core" && hns != "clojure.string" && hns != "clojure.set" {
                 let matched_schemas: Map<str, u32> = Map.new()
                 for i in 0..exp_args.len() {
                     collect_referenced_schemas_into(idx.pool, idx.schemas, exp_args[i], mut matched_schemas)
                 }
-                if macro_env.eval_schema_fn_call(cp, hns, hname, mut idx.pool, matched_schemas, exp_args, span) is .Some(res_id) {
-                    return expand_form_builders(mut idx, cp, mut macro_env, res_id, depth + 1)
+                match macro_env.eval_schema_fn_call_checked(cp, hns, hname, mut idx.pool, matched_schemas, exp_args, span) {
+                    .Ok { form_id: res_id } => {
+                        return expand_form_builders(mut idx, cp, mut macro_env, owner_key, res_id, depth + 1)
+                    }
+                    .EvalError { kind, message } => {
+                        idx.builder_diags.push(SchemaDiag { kind, message, schema_kw: owner_key.clone() })
+                    }
+                    .Missing => ()
                 }
             }
             rebuilt
@@ -437,7 +454,7 @@ priv fn expand_form_builders(
                     out.push(xs[i])
                     continue
                 }
-                let ev = expand_form_builders(mut idx, cp, mut macro_env, xs[i], depth + 1)
+                let ev = expand_form_builders(mut idx, cp, mut macro_env, owner_key, xs[i], depth + 1)
                 if ev != xs[i] { changed = true }
                 out.push(ev)
             }
@@ -461,14 +478,14 @@ priv fn expand_form_builders(
                         let j: u64 = 0
                         while j + 1 < r_entries.len() {
                             r_out.push(r_entries[j])
-                            let rv = expand_form_builders(mut idx, cp, mut macro_env, r_entries[j + 1], depth + 1)
+                            let rv = expand_form_builders(mut idx, cp, mut macro_env, owner_key, r_entries[j + 1], depth + 1)
                             if rv != r_entries[j + 1] { r_changed = true }
                             r_out.push(rv)
                             j += 2
                         }
                         if r_changed { idx.pool.map(move r_out, idx.pool.span_of(v)) } else { v }
                     } else {
-                        expand_form_builders(mut idx, cp, mut macro_env, v, depth + 1)
+                        expand_form_builders(mut idx, cp, mut macro_env, owner_key, v, depth + 1)
                     }
                     if ev != v { changed = true }
                     out.push(ev)
@@ -489,6 +506,7 @@ pub fn SchemaIndex.expand_schema_builders(
     cp: cljs_ts.classpath.Classpath,
     mut macro_env: cljs_ts.clj_eval.MacroEnv,
 ) needs { std.sys.Fs } {
+    idx.malli_registry_ns = macro_env.malli_registry_ns.clone()
     let skeys: Vec<str> = []
     let skv = idx.schemas.keys_view()
     for i in 0..skv.len() { skeys.push(skv[i].clone()) }
@@ -497,7 +515,7 @@ pub fn SchemaIndex.expand_schema_builders(
         for i in 0..skeys.len() {
             let k = skeys[i]
             if idx.schemas.lookup(k) is .Some(fid) {
-                let ef = expand_form_builders(mut idx, cp, mut macro_env, fid, 0)
+                let ef = expand_form_builders(mut idx, cp, mut macro_env, k, fid, 0)
                 if ef != fid {
                     idx.schemas.insert(k.clone(), ef)
                     any_changed = true
@@ -514,7 +532,7 @@ pub fn SchemaIndex.expand_schema_builders(
     for i in 0..dkeys.len() {
         let k = dkeys[i]
         if idx.def_schemas.lookup(k) is .Some(fid) {
-            let ef = expand_form_builders(mut idx, cp, mut macro_env, fid, 0)
+            let ef = expand_form_builders(mut idx, cp, mut macro_env, "def:$k", fid, 0)
             if ef != fid {
                 idx.def_schemas.insert(k.clone(), ef)
             }
@@ -676,15 +694,18 @@ pub fn eval_schema_form(mut idx: SchemaIndex, form_id: u32, depth: u32) -> u32 {
         .List { items } => {
             let litems = items.clone()
             if litems.len() == 0 { return form_id }
-            let hsym = idx.pool.sym_full_name(litems[0]) ?? ""
-            let hshort = strip_ns(hsym)
-            if hshort == "quote" && litems.len() >= 2 {
+            let (hns, hshort) = match idx.pool.nodes[litems[0].to_u64()].kind {
+                .Symbol { ns, name } => (ns.clone(), name.clone())
+                _ => ("", "")
+            }
+            let is_core_ns = hns.is_empty() || hns == "cljs.core" || hns == "clojure.core"
+            let is_set_ns = hns == "clojure.set"
+            let is_malli_ns = hns.is_empty() || hns == "malli.core" || hns == "malli.util"
+            let is_reg_ns = hns.is_empty() || hns == "malli.registry" || hns == "malli.core" || idx.malli_registry_ns.contains(hns)
+            if is_core_ns && hshort == "quote" && litems.len() >= 2 {
                 return litems[1]
             }
-            if (hsym == "malli.registry/registered-schema" ||
-                hsym == "malli.registry/resolve-schema" ||
-                hshort == "registered-schema" ||
-                hshort == "resolve-schema") && litems.len() >= 2 {
+            if is_reg_ns && (hshort == "registered-schema" || hshort == "resolve-schema") && litems.len() >= 2 {
                 let k = eval_schema_form(mut idx, litems[1], depth + 1)
                 if form_kw_fq(idx.pool, k) is .Some(kfq) {
                     if idx.schemas.lookup(kfq) is .Some(s) {
@@ -693,10 +714,10 @@ pub fn eval_schema_form(mut idx: SchemaIndex, form_id: u32, depth: u32) -> u32 {
                 }
                 return k
             }
-            if hshort == "schema" && litems.len() >= 2 {
+            if is_reg_ns && hshort == "schema" && litems.len() >= 2 {
                 return eval_schema_form(mut idx, litems[1], depth + 1)
             }
-            if hshort == "->" && litems.len() >= 2 {
+            if is_core_ns && hshort == "->" && litems.len() >= 2 {
                 let acc = litems[1]
                 for k in 2..litems.len() {
                     let step = litems[k]
@@ -711,11 +732,11 @@ pub fn eval_schema_form(mut idx: SchemaIndex, form_id: u32, depth: u32) -> u32 {
                 }
                 return eval_schema_form(mut idx, acc, depth + 1)
             }
-            if hshort == "assoc" && litems.len() >= 4 {
+            if (is_core_ns || is_malli_ns) && hshort == "assoc" && litems.len() >= 4 {
                 let base = eval_schema_form(mut idx, litems[1], depth + 1)
                 return map_schema_assoc(mut idx.pool, base, litems[2], litems[3], span)
             }
-            if hshort == "dissoc" && litems.len() >= 3 {
+            if (is_core_ns || is_malli_ns) && hshort == "dissoc" && litems.len() >= 3 {
                 let base = eval_schema_form(mut idx, litems[1], depth + 1)
                 let drop_keys: Set<str> = Set.new()
                 for k in 2..litems.len() {
@@ -723,7 +744,7 @@ pub fn eval_schema_form(mut idx: SchemaIndex, form_id: u32, depth: u32) -> u32 {
                 }
                 return map_schema_dissoc(mut idx.pool, base, drop_keys, span)
             }
-            if hshort == "optional-keys" && litems.len() >= 2 {
+            if is_malli_ns && hshort == "optional-keys" && litems.len() >= 2 {
                 let base = eval_schema_form(mut idx, litems[1], depth + 1)
                 let opt_keys: Set<str> = Set.new()
                 let all_opt = litems.len() == 2
@@ -735,27 +756,27 @@ pub fn eval_schema_form(mut idx: SchemaIndex, form_id: u32, depth: u32) -> u32 {
                 }
                 return map_schema_optional_keys(mut idx.pool, base, opt_keys, all_opt, span)
             }
-            if hshort == "closed-schema" && litems.len() >= 2 {
+            if is_malli_ns && hshort == "closed-schema" && litems.len() >= 2 {
                 let base = eval_schema_form(mut idx, litems[1], depth + 1)
                 return make_map_closed(mut idx.pool, base, span)
             }
-            if hshort == "update-properties" && litems.len() >= 2 {
+            if is_malli_ns && hshort == "update-properties" && litems.len() >= 2 {
                 let base = eval_schema_form(mut idx, litems[1], depth + 1)
                 return make_map_closed(mut idx.pool, base, span)
             }
-            if hshort == "merge" && litems.len() >= 2 {
+            if (is_core_ns || is_malli_ns) && hshort == "merge" && litems.len() >= 2 {
                 let out: Vec<u32> = [idx.pool.kw("", "merge", span)]
                 for k in 1..litems.len() {
                     out.push(eval_schema_form(mut idx, litems[k], depth + 1))
                 }
                 return idx.pool.vec(move out, span)
             }
-            if hshort == "sorted-set" || hshort == "hash-set" {
+            if is_core_ns && (hshort == "sorted-set" || hshort == "hash-set") {
                 let out: Vec<u32> = []
                 for k in 1..litems.len() { out.push(eval_schema_form(mut idx, litems[k], depth + 1)) }
                 return idx.pool.vec(move out, span)
             }
-            if hshort == "into" && litems.len() >= 3 {
+            if is_core_ns && hshort == "into" && litems.len() >= 3 {
                 let target = eval_schema_form(mut idx, litems[1], depth + 1)
                 // Handle both 2-arg `(into to from)` and 3-arg `(into to xform from)`!
                 let src_idx: u64 = if litems.len() >= 4 { 3 } else { 2 }
@@ -767,7 +788,7 @@ pub fn eval_schema_form(mut idx: SchemaIndex, form_id: u32, depth: u32) -> u32 {
                 for k in 0..s_items.len() { out.push(s_items[k]) }
                 return idx.pool.vec(move out, span)
             }
-            if (hshort == "concat" || hshort == "union" || hshort == "disj") && litems.len() >= 2 {
+            if ((is_core_ns && (hshort == "concat" || hshort == "disj")) || ((is_core_ns || is_set_ns) && hshort == "union")) && litems.len() >= 2 {
                 if hshort == "disj" {
                     let base_items = form_vec_items(idx.pool, eval_schema_form(mut idx, litems[1], depth + 1))
                     let drop: Set<str> = Set.new()
@@ -788,10 +809,10 @@ pub fn eval_schema_form(mut idx: SchemaIndex, form_id: u32, depth: u32) -> u32 {
                 }
                 return idx.pool.vec(move out, span)
             }
-            if (hshort == "vec" || hshort == "set" || hshort == "seq" || hshort == "distinct" || hshort == "sort") && litems.len() >= 2 {
+            if is_core_ns && (hshort == "vec" || hshort == "set" || hshort == "seq" || hshort == "distinct" || hshort == "sort") && litems.len() >= 2 {
                 return eval_schema_form(mut idx, litems[1], depth + 1)
             }
-            if hshort == "keys" && litems.len() >= 2 {
+            if is_core_ns && hshort == "keys" && litems.len() >= 2 {
                 let m = eval_schema_form(mut idx, litems[1], depth + 1)
                 let entries = form_map_entries(idx.pool, m)
                 let out: Vec<u32> = []
@@ -802,7 +823,7 @@ pub fn eval_schema_form(mut idx: SchemaIndex, form_id: u32, depth: u32) -> u32 {
                 }
                 return idx.pool.vec(move out, span)
             }
-            if hshort == "vals" && litems.len() >= 2 {
+            if is_core_ns && hshort == "vals" && litems.len() >= 2 {
                 let m = eval_schema_form(mut idx, litems[1], depth + 1)
                 let entries = form_map_entries(idx.pool, m)
                 let out: Vec<u32> = []
@@ -813,7 +834,7 @@ pub fn eval_schema_form(mut idx: SchemaIndex, form_id: u32, depth: u32) -> u32 {
                 }
                 return idx.pool.vec(move out, span)
             }
-            if hshort == "conj" && litems.len() >= 3 {
+            if is_core_ns && hshort == "conj" && litems.len() >= 3 {
                 let base = form_vec_items(idx.pool, eval_schema_form(mut idx, litems[1], depth + 1))
                 for k in 2..litems.len() {
                     base.push(eval_schema_form(mut idx, litems[k], depth + 1))
@@ -1079,6 +1100,7 @@ priv fn compile_registry_ref(
     kw: str,
     opts: CompileOpts,
 ) -> CompileResult {
+    let _ = idx.touched_schemas.insert(kw.clone())
     // Opaque boundary handle: never expand into raw properties even under key-transform!
     if idx.opaque_schemas.contains(kw) {
         let ty = tp.ref_ty(kw, false)
@@ -1127,8 +1149,20 @@ priv fn compile_literal(
     match pool.nodes[nidx].kind {
         .Nil => .Some(tp.lit_raw("null"))
         .Bool { val } => .Some(tp.lit_raw(if val { "true" } else { "false" }))
-        .Int { raw } => .Some(tp.lit_raw(raw))
-        .Float { raw } => .Some(tp.lit_raw(raw))
+        .Int { raw } => {
+            if cljs_ts.munge.normalize_num_lit_strict(raw, false) is .Some(norm) {
+                .Some(tp.lit_raw(norm))
+            } else {
+                .Some(tp.primitive("number"))
+            }
+        }
+        .Float { raw } => {
+            if cljs_ts.munge.normalize_num_lit_strict(raw, true) is .Some(norm) {
+                .Some(tp.lit_raw(norm))
+            } else {
+                .Some(tp.primitive("number"))
+            }
+        }
         .Char { val } => .Some(tp.lit_str(val))
         .Str { val } => .Some(tp.lit_str(val))
         .Keyword { ns, name, .. } => {
@@ -1288,8 +1322,11 @@ priv fn compile_vector_schema(
     if raw_ts_id != cljs_ts.edn.NO_FORM {
         if idx.pool.str_val(raw_ts_id) is .Some(ts_str) {
             let r = CompileResult.simple(tp.raw(ts_str))
-            if ts_str.trim() == "any" {
-                r.diagnostics.push(SchemaDiag { kind: "forbidden-any", message: "replaced explicit any with unknown", schema_kw: "" })
+            let fk = cljs_ts.ts_type.raw_ts_forbidden_kind(ts_str)
+            if fk == "forbidden-any" {
+                r.diagnostics.push(SchemaDiag { kind: "forbidden-any", message: "replaced forbidden explicit any in '$ts_str' with unknown", schema_kw: "" })
+            } else if fk == "forbidden-set" {
+                r.diagnostics.push(SchemaDiag { kind: "forbidden-set", message: "replaced forbidden Set/ReadonlySet in '$ts_str' with unknown", schema_kw: "" })
             }
             return r
         }
@@ -1663,7 +1700,14 @@ priv fn compile_any_schema(
             return CompileResult.simple(tp.generic("Record", [k, v], false))
         }
         if !nm.is_empty() {
-            return CompileResult.simple(tp.raw(nm))
+            let r = CompileResult.simple(tp.raw(nm))
+            let fk = cljs_ts.ts_type.raw_ts_forbidden_kind(nm)
+            if fk == "forbidden-any" {
+                r.diagnostics.push(SchemaDiag { kind: "forbidden-any", message: "replaced forbidden explicit any in :ts/instance-of '$nm' with unknown", schema_kw: "" })
+            } else if fk == "forbidden-set" {
+                r.diagnostics.push(SchemaDiag { kind: "forbidden-set", message: "replaced forbidden Set/ReadonlySet in :ts/instance-of '$nm' with unknown", schema_kw: "" })
+            }
+            return r
         }
     }
     let r = CompileResult.simple(tp.unknown())

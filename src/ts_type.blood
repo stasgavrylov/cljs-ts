@@ -77,16 +77,164 @@ pub fn TsPool.lit_raw(mut p: TsPool, text: str) -> u32 {
     p.add(TsKind.Literal { text: text.clone() })
 }
 
+priv fn is_ts_ident_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$'
+}
+
+priv fn skip_ts_trivia_fwd(b: [u8], start: u64) -> u64 {
+    let n = b.len()
+    let i = start
+    while i < n {
+        let c = b[i]
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+            i += 1
+            continue
+        }
+        if c == '/' && i + 1 < n && b[i + 1] == '/' {
+            i += 2
+            while i < n && b[i] != '\n' { i += 1 }
+            continue
+        }
+        if c == '/' && i + 1 < n && b[i + 1] == '*' {
+            i += 2
+            while i + 1 < n && !(b[i] == '*' && b[i + 1] == '/') { i += 1 }
+            if i + 1 < n { i += 2 }
+            continue
+        }
+        break
+    }
+    i
+}
+
+/// Checks whether a raw TypeScript type expression references a forbidden type (`any`, `Set<...>`,
+/// or `ReadonlySet<...>`) outside string literals and object property labels (`key: ...`).
+/// Scans inside template-literal `${...}` interpolations, distinguishes conditional types (`T ? any : never`),
+/// and skips comments between `Set` and `<`.
+/// Returns `"forbidden-any"`, `"forbidden-set"`, or `""` when valid.
+pub fn raw_ts_forbidden_kind(ts: str) -> str {
+    let b: [u8] = ts
+    let n = b.len()
+    let i: u64 = 0
+    // Track brace depths belonging to template literal `${...}` interpolations.
+    let tpl_interp_stack: Vec<u64> = []
+    let brace_depth: u64 = 0
+    let prev_tok_ch: u8 = 0
+    while i < n {
+        let c = b[i]
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+            i += 1
+            continue
+        }
+        // Skip comments
+        if c == '/' && i + 1 < n && b[i + 1] == '/' {
+            i += 2
+            while i < n && b[i] != '\n' { i += 1 }
+            continue
+        }
+        if c == '/' && i + 1 < n && b[i + 1] == '*' {
+            i += 2
+            while i + 1 < n && !(b[i] == '*' && b[i + 1] == '/') { i += 1 }
+            if i + 1 < n { i += 2 }
+            continue
+        }
+        // Skip single- and double-quoted string literals
+        if c == '"' || c == '\'' {
+            let q = c
+            i += 1
+            while i < n {
+                if b[i] == '\\' && i + 1 < n { i += 2; continue }
+                if b[i] == q { i += 1; break }
+                i += 1
+            }
+            prev_tok_ch = '"'
+            continue
+        }
+        // Template literal: scan text until backtick or `${` interpolation
+        if c == '`' {
+            i += 1
+            while i < n {
+                if b[i] == '\\' && i + 1 < n { i += 2; continue }
+                if b[i] == '`' { i += 1; prev_tok_ch = '`'; break }
+                if b[i] == '$' && i + 1 < n && b[i + 1] == '{' {
+                    tpl_interp_stack.push(brace_depth)
+                    brace_depth += 1
+                    i += 2
+                    prev_tok_ch = '{'
+                    break
+                }
+                i += 1
+            }
+            continue
+        }
+        if c == '{' {
+            brace_depth += 1
+            prev_tok_ch = '{'
+            i += 1
+            continue
+        }
+        if c == '}' {
+            if brace_depth > 0 { brace_depth -= 1 }
+            let resumes_tpl = tpl_interp_stack.len() > 0 && tpl_interp_stack[tpl_interp_stack.len() - 1] == brace_depth
+            if resumes_tpl {
+                let _ = tpl_interp_stack.pop() ?? 0u64
+                i += 1
+                while i < n {
+                    if b[i] == '\\' && i + 1 < n { i += 2; continue }
+                    if b[i] == '`' { i += 1; prev_tok_ch = '`'; break }
+                    if b[i] == '$' && i + 1 < n && b[i + 1] == '{' {
+                        tpl_interp_stack.push(brace_depth)
+                        brace_depth += 1
+                        i += 2
+                        prev_tok_ch = '{'
+                        break
+                    }
+                    i += 1
+                }
+                continue
+            }
+            prev_tok_ch = '}'
+            i += 1
+            continue
+        }
+        if is_ts_ident_byte(c) {
+            let start = i
+            while i < n && is_ts_ident_byte(b[i]) { i += 1 }
+            let tok_v: view str = ts[start..i]
+            let next_pos = skip_ts_trivia_fwd(b, i)
+            let next_ch: u8 = if next_pos < n { b[next_pos] } else { 0 }
+            let after_q_pos = if next_ch == '?' { skip_ts_trivia_fwd(b, next_pos + 1) } else { n }
+            let is_colon_after = next_ch == ':' || (next_ch == '?' && after_q_pos < n && b[after_q_pos] == ':')
+            // Only treat `ident:` / `ident?:` as a property or parameter label when preceded by
+            // an object/param delimiter (`{`, `,`, `;`, `(`, or start-of-string), NOT after `?` (conditional type).
+            let label_ctx = prev_tok_ch == 0 || prev_tok_ch == '{' || prev_tok_ch == ',' || prev_tok_ch == ';' || prev_tok_ch == '('
+            let is_prop_label = is_colon_after && label_ctx
+            if prev_tok_ch != '.' && !is_prop_label {
+                if tok_v == "any" {
+                    return "forbidden-any"
+                }
+                if (tok_v == "Set" || tok_v == "ReadonlySet") && next_ch == '<' {
+                    return "forbidden-set"
+                }
+            }
+            prev_tok_ch = 'a'
+            continue
+        }
+        prev_tok_ch = c
+        i += 1
+    }
+    ""
+}
+
 pub fn TsPool.raw(mut p: TsPool, ts: str) -> u32 {
     let trimmed = ts.trim()
-    if trimmed == "unknown" {
-        return p.add(TsKind.Unknown)
-    }
-    if trimmed == "any" {
+    if trimmed == "unknown" || trimmed == "any" {
         return p.add(TsKind.Unknown)
     }
     if trimmed == "never" {
         return p.never()
+    }
+    if !raw_ts_forbidden_kind(trimmed).is_empty() {
+        return p.add(TsKind.Unknown)
     }
     p.add(TsKind.Raw { typescript: ts.clone() })
 }
@@ -389,15 +537,17 @@ priv fn node_precedence(p: TsPool, id: u32) -> u32 {
 pub struct RenderCtx {
     /// If non-empty, refs present in `shared_types` receive `Shared.` prefix.
     shared_types: Set<str>
-    /// Map from `schema_kw` -> base TS alias name (e.g. `Example_Schema_User`).
-    /// When absent, computed via `cljs_ts.munge.registry_type_name`.
+    /// Input refs whose rendered type matches their value alias (so `Input_*` is omitted).
     input_dedup_to_value: Set<str>
+    /// Optional collision-free base TS alias name overrides (`schema_kw` -> allocated identifier).
+    alias_names: Map<str, str> = Map.new()
 }
 
 pub fn RenderCtx.default() -> RenderCtx {
     RenderCtx {
         shared_types: Set.new()
         input_dedup_to_value: Set.new()
+        alias_names: Map.new()
     }
 }
 
@@ -413,7 +563,10 @@ pub fn ref_base_name(schema_kw: str) -> str {
 }
 
 pub fn render_ref_name(ctx: RenderCtx, schema_kw: str, input: bool) -> str {
-    let base = ref_base_name(schema_kw)
+    let base = match ctx.alias_names.get_view(schema_kw) {
+        .Some(allocated) => allocated.to_owned()
+        .None => ref_base_name(schema_kw)
+    }
     let use_input = input && !ctx.input_dedup_to_value.contains(schema_kw)
     let is_shared = ctx.shared_types.contains(schema_kw)
     if use_input {
@@ -567,7 +720,51 @@ priv fn render_at(p: TsPool, id: u32, depth: u64, ctx: RenderCtx) -> str {
     }
 }
 
-/// Formats prose-only JSDoc with escaped `*/`, returning empty string when `doc` is blank.
+priv fn sanitize_jsdoc_line(raw_line: str) -> str {
+    let no_tabs = raw_line.replace("\t", "  ")
+    let b: [u8] = no_tabs
+    let n = b.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        if b[i] == '@' {
+            let rest_v: view str = no_tabs[(i + 1)..n]
+            let tag_len: u64 = if rest_v.starts_with("returns") {
+                7u64
+            } else if rest_v.starts_with("param") {
+                5u64
+            } else if rest_v.starts_with("type") {
+                4u64
+            } else {
+                0u64
+            }
+            if tag_len > 0 {
+                let after_tag = i + 1 + tag_len
+                let ws_end = after_tag
+                while ws_end < n && b[ws_end] == ' ' { ws_end += 1 }
+                if ws_end < n && b[ws_end] == '{' {
+                    // Strip redundant `@param {T}` / `@returns {T}` / `@type {T}` type annotation into plain prose
+                    let tag_v: view str = no_tabs[(i + 1)..after_tag]
+                    out.push_str(tag_v)
+                    let depth: u64 = 1
+                    let j = ws_end + 1
+                    while j < n && depth > 0 {
+                        if b[j] == '{' { depth += 1 }
+                        else if b[j] == '}' { depth -= 1 }
+                        j += 1
+                    }
+                    i = j
+                    continue
+                }
+            }
+        }
+        out.push_byte(b[i])
+        i += 1
+    }
+    out.to_str() ?? no_tabs
+}
+
+/// Formats prose-only JSDoc with escaped `*/`, no tabs, and no redundant `@param`/`@returns`/`@type` type tags.
 pub fn format_prose_jsdoc(doc: str) -> str {
     let trimmed = doc.trim()
     if trimmed.is_empty() {
@@ -578,7 +775,7 @@ pub fn format_prose_jsdoc(doc: str) -> str {
     let b = std.bytes.Bytes.with_capacity(safe.len() + 32)
     b.push_str("/**\n")
     for i in 0..lines.len() {
-        let line = lines[i]
+        let line = sanitize_jsdoc_line(lines[i])
         if line.trim().is_empty() {
             b.push_str(" *\n")
         } else {

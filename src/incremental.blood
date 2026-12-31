@@ -128,13 +128,74 @@ priv fn matches_artifact_kind(name: str, suffix: str) -> bool {
     is_safe_artifact_filename(name) && name.len() > suffix.len() && name.ends_with(suffix)
 }
 
-priv fn remove_stale_list(
+/// Returns a physical identity key for `path` (using `(dev, inode_hi, inode)` when `stat` succeeds
+/// with a non-zero inode, falling back to canonical resolved path).
+pub fn resolve_file_identity(path: str) -> str needs { std.sys.Fs } {
+    let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(path)?) } catch {
+        std.sys.IoError { .. } => .None
+    }
+    if st_opt is .Some(st) && (st.inode != 0 || st.inode_hi != 0) {
+        return "ino:${st.dev}:${st.inode_hi}:${st.inode}"
+    }
+    std.sys.Fs.resolve(path) catch {
+        std.sys.IoError { .. } => {
+            let parent = match std.path.parent_view(path) {
+                .Some(pv) => pv.to_owned()
+                .None => "."
+            }
+            let base = match std.path.file_name_view(path) {
+                .Some(bv) => bv.to_owned()
+                .None => path.clone()
+            }
+            let rp = std.sys.Fs.resolve(parent) catch { std.sys.IoError { .. } => std.path.normalize(parent) }
+            std.path.join(rp, base)
+        }
+    }
+}
+
+/// Validates that none of `planned_names` in `out_dir` share physical file identity with `protected_ids`.
+/// Returns the first colliding output path, or `.None` when all outputs are safe.
+pub fn find_output_collision(
+    out_dir: str,
+    planned_names: Vec<str>,
+    protected_ids: Set<str>,
+) -> Option<str> needs { std.sys.Fs } {
+    for i in 0..planned_names.len() {
+        let p = std.path.join(out_dir, planned_names[i])
+        if protected_ids.contains(resolve_file_identity(p)) {
+            return .Some(p)
+        }
+    }
+    .None
+}
+
+pub struct CleanupReport {
+    removed: u64
+    failed_js: Vec<str>
+    failed_dts: Vec<str>
+    failed_maps: Vec<str>
+}
+
+priv fn collect_current_physical_paths(out_dir: str, current: Set<str>) -> Set<str> needs { std.sys.Fs } {
+    let real_paths: Set<str> = Set.new()
+    let items = current.items_view()
+    for i in 0..items.len() {
+        let p = std.path.join(out_dir, items[i])
+        let _ = real_paths.insert(resolve_file_identity(p))
+    }
+    real_paths
+}
+
+priv fn remove_stale_list_checked(
     out_dir: str,
     prev_files: Vec<str>,
     current: Set<str>,
+    protected_ids: Set<str>,
     required_suffix: str,
-) -> u64 needs { std.sys.Fs } {
+) -> (u64, Vec<str>) needs { std.sys.Fs } {
     let removed: u64 = 0
+    let failed: Vec<str> = []
+    let current_real = collect_current_physical_paths(out_dir, current)
     for i in 0..prev_files.len() {
         let f = prev_files[i]
         if !matches_artifact_kind(f, required_suffix) {
@@ -143,17 +204,27 @@ priv fn remove_stale_list(
         if !current.contains(f) {
             let p = std.path.join(out_dir, f)
             if std.sys.Fs.exists(p) ?? false {
+                // Skip deletion when the old spelling resolves to a current output file (e.g. APFS
+                // case-only rename) or a protected compiler input source file.
+                let rp = resolve_file_identity(p)
+                if current_real.contains(rp) || protected_ids.contains(rp) {
+                    continue
+                }
                 let ok = try {
                     std.sys.Fs.remove(p)?
                     true
                 } catch {
                     std.sys.IoError { .. } => false
                 }
-                if ok { removed += 1 }
+                if ok {
+                    removed += 1
+                } else {
+                    failed.push(f.clone())
+                }
             }
         }
     }
-    removed
+    (removed, failed)
 }
 
 priv fn remove_file_if_exists(path: str) -> u64 needs { std.sys.Fs } {
@@ -169,22 +240,53 @@ priv fn remove_file_if_exists(path: str) -> u64 needs { std.sys.Fs } {
     0u64
 }
 
+/// Removes any previously emitted `.js`, `.d.ts`, or `.js.map` files no longer in the current build,
+/// never deleting files whose physical identity matches `protected_ids`.
+pub fn cleanup_stale_protected(
+    out_dir: str,
+    prev: BuildManifest,
+    current_js: Set<str>,
+    current_dts: Set<str>,
+    current_maps: Set<str>,
+    protected_ids: Set<str>,
+) -> CleanupReport needs { std.sys.Fs } {
+    let (r_js, failed_js) = remove_stale_list_checked(out_dir, prev.js_files, current_js, protected_ids, ".js")
+    let (r_dts, failed_dts) = remove_stale_list_checked(out_dir, prev.dts_files, current_dts, protected_ids, ".d.ts")
+    let r_mod: u64 = if prev.dts_files.len() > 0 && current_dts.len() == 0 && failed_dts.len() == 0 {
+        remove_file_if_exists(std.path.join(out_dir, DTS_MODULES_FILE))
+    } else {
+        0u64
+    }
+    let (r_maps, failed_maps) = remove_stale_list_checked(out_dir, prev.map_files, current_maps, protected_ids, ".js.map")
+    CleanupReport {
+        removed: r_js + r_dts + r_mod + r_maps
+        failed_js
+        failed_dts
+        failed_maps
+    }
+}
+
+/// Removes any previously emitted `.js`, `.d.ts`, or `.js.map` files no longer in the current build,
+/// returning both the removed count and any filenames whose deletion failed (so callers keep tracking them).
+priv fn cleanup_stale_checked(
+    out_dir: str,
+    prev: BuildManifest,
+    current_js: Set<str>,
+    current_dts: Set<str>,
+    current_maps: Set<str>,
+) -> CleanupReport needs { std.sys.Fs } {
+    cleanup_stale_protected(out_dir, prev, current_js, current_dts, current_maps, Set.new())
+}
+
 /// Removes any previously emitted `.js`, `.d.ts`, or `.js.map` files no longer in the current build.
-pub fn cleanup_stale(
+priv fn cleanup_stale(
     out_dir: str,
     prev: BuildManifest,
     current_js: Set<str>,
     current_dts: Set<str>,
     current_maps: Set<str>,
 ) -> u64 needs { std.sys.Fs } {
-    let removed: u64 = 0
-    removed += remove_stale_list(out_dir, prev.js_files, current_js, ".js")
-    removed += remove_stale_list(out_dir, prev.dts_files, current_dts, ".d.ts")
-    if prev.dts_files.len() > 0 && current_dts.len() == 0 {
-        removed += remove_file_if_exists(std.path.join(out_dir, DTS_MODULES_FILE))
-    }
-    removed += remove_stale_list(out_dir, prev.map_files, current_maps, ".js.map")
-    removed
+    cleanup_stale_checked(out_dir, prev, current_js, current_dts, current_maps).removed
 }
 
 pub fn load_dts_only_manifest(dts_dir: str) -> Vec<str> needs { std.sys.Fs } {
@@ -230,11 +332,16 @@ pub fn save_dts_only_manifest(dts_dir: str, dts_files: Vec<str>) needs { std.sys
     }
 }
 
-pub fn cleanup_stale_dts_only(dts_dir: str, prev_dts: Vec<str>, current_dts: Set<str>) -> u64 needs { std.sys.Fs } {
-    let removed = remove_stale_list(dts_dir, prev_dts, current_dts, ".d.ts")
-    if prev_dts.len() > 0 && current_dts.len() == 0 {
+pub fn cleanup_stale_dts_only_checked(dts_dir: str, prev_dts: Vec<str>, current_dts: Set<str>) -> (u64, Vec<str>) needs { std.sys.Fs } {
+    let (removed, failed) = remove_stale_list_checked(dts_dir, prev_dts, current_dts, Set.new(), ".d.ts")
+    if prev_dts.len() > 0 && current_dts.len() == 0 && failed.len() == 0 {
         removed += remove_file_if_exists(std.path.join(dts_dir, DTS_MODULES_FILE))
     }
+    (removed, failed)
+}
+
+priv fn cleanup_stale_dts_only(dts_dir: str, prev_dts: Vec<str>, current_dts: Set<str>) -> u64 needs { std.sys.Fs } {
+    let (removed, _) = cleanup_stale_dts_only_checked(dts_dir, prev_dts, current_dts)
     removed
 }
 
@@ -329,5 +436,24 @@ test "cleanup_stale and cleanup_stale_dts_only enforce artifact suffix per manif
         assert std.sys.Fs.exists("/mix_kind/handwritten.js")?
         assert std.sys.Fs.exists("/mix_kind/readme.md")?
         assert !(std.sys.Fs.exists("/mix_kind/old.js")?)
+    }
+}
+
+test "cleanup_stale_checked preserves newly written files on case-insensitive case-only renames" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("cljs-ts-case-rename") { root =>
+            std.sys.Fs.write_atomic(std.path.join(root, "demo.widget.js"), "// new lowercase\n")?
+            let prev = BuildManifest {
+                js_files: ["demo.Widget.js"]
+                dts_files: []
+                map_files: []
+            }
+            let cur_js: Set<str> = Set.new()
+            let _ = cur_js.insert("demo.widget.js")
+            let rep = cleanup_stale_checked(root, prev, cur_js, Set.new(), Set.new())
+            let _ = rep
+            assert std.sys.Fs.exists(std.path.join(root, "demo.widget.js"))?
+            assert (std.sys.Fs.read_text(std.path.join(root, "demo.widget.js"))?) == "// new lowercase\n"
+        }?
     }
 }

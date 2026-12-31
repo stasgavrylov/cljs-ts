@@ -9,7 +9,7 @@ on:
       tag:
         description: "Release tag to build (for dry-run testing without publishing)"
         required: false
-        default: "v0.1.4"
+        default: "v0.1.5"
 
 permissions:
   contents: read
@@ -25,14 +25,22 @@ jobs:
           - os: macos-15
             blood_host: macos-arm64
             asset_suffix: darwin-arm64
+            blood_target: ""
             blood_cpu: ""
+          - os: macos-15
+            blood_host: macos-arm64
+            asset_suffix: darwin-x86_64
+            blood_target: x86_64-apple-darwin
+            blood_cpu: "generic"
           - os: ubuntu-24.04
             blood_host: linux-x86_64
             asset_suffix: linux-x86_64
+            blood_target: ""
             blood_cpu: ""
           - os: ubuntu-24.04-arm
             blood_host: linux-arm64
             asset_suffix: linux-arm64
+            blood_target: ""
             blood_cpu: "generic"
 
     env:
@@ -84,23 +92,38 @@ jobs:
         shell: bash
         env:
           BLOOD_CPU: ${{ matrix.blood_cpu }}
+          BLOOD_TARGET: ${{ matrix.blood_target }}
         run: |
           set -euo pipefail
           if [ -z "${BLOOD_CPU}" ]; then
             unset BLOOD_CPU
           fi
           blood check
-          blood test --all-reaching
-          blood lint
+          if [ -z "${BLOOD_TARGET}" ]; then
+            blood test --all-reaching
+            blood lint
+          fi
           mkdir -p dist
-          blood build --release --opt 3 -o dist/cljs_ts
+          if [ -n "${BLOOD_TARGET}" ]; then
+            blood build --release --opt 3 --target "${BLOOD_TARGET}" -o dist/cljs_ts
+          else
+            blood build --release --opt 3 -o dist/cljs_ts
+          fi
           chmod 0755 dist/cljs_ts
 
       - name: Smoke-test compiled binary
         shell: bash
+        env:
+          ASSET_SUFFIX: ${{ matrix.asset_suffix }}
         run: |
           set -euo pipefail
-          ./dist/cljs_ts --version
+          file ./dist/cljs_ts
+          run_bin=(./dist/cljs_ts)
+          if [ "${ASSET_SUFFIX}" = "darwin-x86_64" ]; then
+            file ./dist/cljs_ts | grep -q "x86_64"
+            run_bin=(arch -x86_64 ./dist/cljs_ts)
+          fi
+          "${run_bin[@]}" --version
           smoke_dir="$(mktemp -d)"
           trap 'rm -rf "$smoke_dir"' EXIT
           mkdir -p "${smoke_dir}/src/smoke"
@@ -109,7 +132,7 @@ jobs:
           (ns smoke.core)
           (defn ^:export add-pi [x] (Math/floor (+ x Math/PI)))
           EOF
-          ./dist/cljs_ts compile --project "${smoke_dir}" --entry smoke.core --out "${smoke_dir}/out"
+          "${run_bin[@]}" compile --project "${smoke_dir}" --entry smoke.core --out "${smoke_dir}/out"
           node -e "const assert = require('node:assert/strict'); const m = require('${smoke_dir}/out/smoke.core.js'); assert.equal(m.add_pi(4), 7);"
 
       - name: Package release tarball
@@ -123,7 +146,7 @@ jobs:
           elif [[ -n "${INPUT_TAG}" ]]; then
             tag="${INPUT_TAG}"
           else
-            tag="v0.1.4"
+            tag="v0.1.5"
           fi
           if [[ ! "${tag}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9._-]+)?$ ]]; then
             echo "error: invalid release tag '${tag}' (expected vMAJOR.MINOR.PATCH[-PRERELEASE])" >&2

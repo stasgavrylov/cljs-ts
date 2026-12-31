@@ -437,24 +437,77 @@ priv fn analyze_let_or_loop(
         return a.exprs.add(cljs_ts.ir.ExprKind.Nil, span)
     }
     let raw = vec_items(pool, items[1])
+    let has_loop_destr = if is_loop {
+        let k: u64 = 0
+        for _ in 0..raw.len() {
+            if k + 1 >= raw.len() { break false }
+            if !is_sym(pool, raw[k]) { break true }
+            k += 2
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+    if has_loop_destr {
+        // Evaluate initializers sequentially in an outer `let` so destructured names
+        // (e.g. `(loop [[x] [7] y x] y)`) are in scope for later initializers before `loop`.
+        let init_locals = outer_locals.clone()
+        let init_bindings: Vec<cljs_ts.ir.LetBinding> = []
+        let init_tmps: Vec<str> = []
+        let i: u64 = 0
+        while i + 1 < raw.len() {
+            let pat = raw[i]
+            let init_e = analyze_expr(mut a, mut pool, raw[i + 1], init_locals)
+            let itmp = a.fresh_local("loop_init")
+            init_bindings.push(cljs_ts.ir.LetBinding { name: itmp.clone(), init: init_e })
+            init_tmps.push(itmp.clone())
+            let itmp_e = a.exprs.add(cljs_ts.ir.ExprKind.Local { name: itmp }, span)
+            desugar_destructure(mut a, mut pool, pat, itmp_e, mut init_locals, mut init_bindings, span)
+            i += 2
+        }
+        let loop_locals = outer_locals.clone()
+        let loop_bindings: Vec<cljs_ts.ir.LetBinding> = []
+        let post_destr: Vec<cljs_ts.ir.LetBinding> = []
+        let j: u64 = 0
+        let slot: u64 = 0
+        while j + 1 < raw.len() && slot < init_tmps.len() {
+            let pat = raw[j]
+            let slot_init = a.exprs.add(cljs_ts.ir.ExprKind.Local { name: init_tmps[slot].clone() }, span)
+            if is_sym(pool, pat) {
+                let nm = pool.sym_full_name(pat) ?? "_"
+                let unique = a.bind_local(nm, mut loop_locals)
+                loop_bindings.push(cljs_ts.ir.LetBinding { name: unique, init: slot_init })
+            } else {
+                let tmp = a.fresh_local("loop")
+                loop_bindings.push(cljs_ts.ir.LetBinding { name: tmp.clone(), init: slot_init })
+                let tmp_e = a.exprs.add(cljs_ts.ir.ExprKind.Local { name: tmp }, span)
+                desugar_destructure(mut a, mut pool, pat, tmp_e, mut loop_locals, mut post_destr, span)
+            }
+            j += 2
+            slot += 1
+        }
+        let body_forms: Vec<u32> = []
+        for k in 2..items.len() { body_forms.push(items[k]) }
+        let body_e = analyze_body(mut a, mut pool, body_forms, loop_locals, span)
+        let loop_body = if post_destr.len() > 0 {
+            a.exprs.add(cljs_ts.ir.ExprKind.Let { bindings: move post_destr, body: body_e }, span)
+        } else {
+            body_e
+        }
+        let loop_e = a.exprs.add(cljs_ts.ir.ExprKind.Loop { bindings: move loop_bindings, body: loop_body }, span)
+        return a.exprs.add(cljs_ts.ir.ExprKind.Let { bindings: move init_bindings, body: loop_e }, span)
+    }
     let locals = outer_locals.clone()
     let bindings: Vec<cljs_ts.ir.LetBinding> = []
-    let post_destr: Vec<cljs_ts.ir.LetBinding> = []
     let i: u64 = 0
     while i + 1 < raw.len() {
         let pat = raw[i]
         let init_e = analyze_expr(mut a, mut pool, raw[i + 1], locals)
         if is_loop {
-            if is_sym(pool, pat) {
-                let nm = pool.sym_full_name(pat) ?? "_"
-                let unique = a.bind_local(nm, mut locals)
-                bindings.push(cljs_ts.ir.LetBinding { name: unique, init: init_e })
-            } else {
-                let tmp = a.fresh_local("loop")
-                bindings.push(cljs_ts.ir.LetBinding { name: tmp.clone(), init: init_e })
-                let tmp_e = a.exprs.add(cljs_ts.ir.ExprKind.Local { name: tmp }, span)
-                desugar_destructure(mut a, mut pool, pat, tmp_e, mut locals, mut post_destr, span)
-            }
+            let nm = pool.sym_full_name(pat) ?? "_"
+            let unique = a.bind_local(nm, mut locals)
+            bindings.push(cljs_ts.ir.LetBinding { name: unique, init: init_e })
         } else {
             desugar_destructure(mut a, mut pool, pat, init_e, mut locals, mut bindings, span)
         }
@@ -464,12 +517,7 @@ priv fn analyze_let_or_loop(
     for k in 2..items.len() { body_forms.push(items[k]) }
     let body_e = analyze_body(mut a, mut pool, body_forms, locals, span)
     if is_loop {
-        let loop_body = if post_destr.len() > 0 {
-            a.exprs.add(cljs_ts.ir.ExprKind.Let { bindings: move post_destr, body: body_e }, span)
-        } else {
-            body_e
-        }
-        a.exprs.add(cljs_ts.ir.ExprKind.Loop { bindings: move bindings, body: loop_body }, span)
+        a.exprs.add(cljs_ts.ir.ExprKind.Loop { bindings: move bindings, body: body_e }, span)
     } else {
         a.exprs.add(cljs_ts.ir.ExprKind.Let { bindings: move bindings, body: body_e }, span)
     }

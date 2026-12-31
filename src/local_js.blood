@@ -8,6 +8,7 @@ pub struct LocalJsFile {
 pub struct LocalJsPlan {
     resolved_specs: Map<str, str>
     emitted_files: Vec<LocalJsFile>
+    unbridged_paths: Vec<str>
     goog_namespaces: Vec<str>
 }
 
@@ -2206,7 +2207,7 @@ priv fn try_transpile_export(
         } else {
             syn.push_str("Object.keys(")
             syn.push_str(tmp)
-            syn.push_str(").forEach(function(k) { if (k !== \"default\" && k !== \"__esModule\") Object.defineProperty(exports, k, { enumerable: true, configurable: true, get: function() { return ")
+            syn.push_str(").forEach(function(k) { if (k !== \"default\" && k !== \"__esModule\" && !Object.prototype.hasOwnProperty.call(exports, k)) Object.defineProperty(exports, k, { enumerable: true, configurable: true, get: function() { return ")
             syn.push_str(tmp)
             syn.push_str("[k]; } }); });\n")
         }
@@ -2573,6 +2574,8 @@ pub fn plan_local_js_modules(
         goog_namespaces: []
     }
     let resolved_specs: Map<str, str> = Map.new()
+    let unbridged_paths: Vec<str> = []
+    let seen_unbridged: Set<str> = Set.new()
 
     for i in 0..requests.len() {
         let from_dir = requests[i].0
@@ -2591,6 +2594,18 @@ pub fn plan_local_js_modules(
         } else {
             let rel = rel_require_from_out(abs_out_dir, abs_js)
             resolved_specs.insert(key, rel)
+            if !seen_unbridged.contains(abs_js) {
+                let _ = seen_unbridged.insert(abs_js.clone())
+                unbridged_paths.push(abs_js)
+            }
+        }
+    }
+
+    // Collect ALL transitively discovered local JS inputs (direct CJS, ESM->CJS, CJS->CJS) from `needs_cache`.
+    for nk in st.needs_cache.keys_view() {
+        if !seen_unbridged.contains(nk) {
+            let _ = seen_unbridged.insert(nk.clone())
+            unbridged_paths.push(nk.clone())
         }
     }
 
@@ -2610,6 +2625,7 @@ pub fn plan_local_js_modules(
     LocalJsPlan {
         resolved_specs
         emitted_files
+        unbridged_paths
         goog_namespaces: st.goog_namespaces
     }
 }
@@ -3275,6 +3291,34 @@ test "transpiled circular ESM, mutable live exports, this-binding, and lexical s
             cmd_c.args.push("-e")
             cmd_c.args.push(script_consumer)
             let _ = std.sys.Process.run(cmd_c)?
+        }?
+    }
+}
+
+test "ESM wildcard re-exports do not overwrite explicit local exports" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("cljs-ts-esm-star-precedence") { root =>
+            let src_dir = std.path.join(root, "src")
+            let out_dir = std.path.join(root, "out")
+            std.sys.Fs.make_dir_all(src_dir)?
+            std.sys.Fs.make_dir_all(out_dir)?
+            std.sys.Fs.write_atomic(std.path.join(src_dir, "a.js"), "export const x = 1;\nexport const y = 3;\n")?
+            std.sys.Fs.write_atomic(std.path.join(src_dir, "b.js"), "export const x = 2;\nexport * from './a.js';\n")?
+
+            let plan = plan_local_js_modules([(src_dir.clone(), "./b.js")], root, out_dir)
+            std.sys.Fs.write_atomic(std.path.join(out_dir, "cljs_rt.js"), cljs_ts.cljs_rt_js.emit_runtime_js())?
+            for i in 0..plan.emitted_files.len() {
+                let f = plan.emitted_files[i]
+                std.sys.Fs.write_atomic(std.path.join(out_dir, f.filename), f.content)?
+            }
+            let spec_b = if plan.resolved_specs.get_view("$src_dir\n./b.js") is .Some(s) { s.to_owned() } else { "" }
+            assert !spec_b.is_empty()
+
+            let cmd = std.sys.command("node")
+            cmd.cwd = out_dir
+            cmd.args.push("-e")
+            cmd.args.push("const assert = require('node:assert/strict'); const b = require('$spec_b'); assert.equal(b.x, 2); assert.equal(b.y, 3);")
+            let _ = std.sys.Process.run(cmd)?
         }?
     }
 }

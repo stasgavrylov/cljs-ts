@@ -2046,12 +2046,24 @@ priv fn eval_sq(
             let um = eval_sq(mut env, cp, mut st, cur_ns, pool_idx, fmeta, locals, mut auto_gensyms)?
             let prev_m = st.vp.meta_of(uv)
             let merged_m = if prev_m != cljs_ts.clj_val.NO_VAL {
-                let entries = cljs_ts.clj_val.seq_items(st.vp, um)
                 let acc = prev_m
-                for k in 0..entries.len() {
-                    let pair = cljs_ts.clj_val.seq_items(st.vp, entries[k])
-                    if pair.len() >= 2 {
-                        acc = cljs_ts.clj_val.map_assoc_one(mut st.vp, acc, pair[0], pair[1])
+                let um_idx = um.to_u64()
+                if um_idx < st.vp.nodes.len() {
+                    if st.vp.nodes[um_idx].kind is .Map { entries } {
+                        let es = entries.clone()
+                        let k: u64 = 0
+                        while k + 1 < es.len() {
+                            acc = cljs_ts.clj_val.map_assoc_one(mut st.vp, acc, es[k], es[k + 1])
+                            k += 2
+                        }
+                    } else {
+                        let entries = cljs_ts.clj_val.seq_items(st.vp, um)
+                        for k in 0..entries.len() {
+                            let pair = cljs_ts.clj_val.seq_items(st.vp, entries[k])
+                            if pair.len() >= 2 {
+                                acc = cljs_ts.clj_val.map_assoc_one(mut st.vp, acc, pair[0], pair[1])
+                            }
+                        }
                     }
                 }
                 acc
@@ -3090,6 +3102,42 @@ priv fn call_builtin_cat0(
     }
     if raw_name == "malli.core/schema" {
         return if args.len() >= 1 { args[0] } else { st.vp.nil() }
+    }
+    if (raw_name == "malli.core/deref" || raw_name == "malli.core/deref-all") && args.len() >= 1 {
+        let cur = args[0]
+        let max_steps: u64 = if raw_name == "malli.core/deref-all" { 16u64 } else { 1u64 }
+        for _ in 0..max_steps {
+            let cidx = cur.to_u64()
+            if cidx >= st.vp.nodes.len() { break }
+            let next_opt: Option<u32> = match st.vp.nodes[cidx].kind {
+                .Keyword { ns, name } => {
+                    let fq = if ns.is_empty() { name.clone() } else { "$ns/$name" }
+                    st.known_schema_vals.lookup(fq)
+                }
+                .Vector { items } => {
+                    if items.len() >= 2 && items[0].to_u64() < st.vp.nodes.len() {
+                        if st.vp.nodes[items[0].to_u64()].kind is .Keyword { ns, name } {
+                            if ns.is_empty() && name == "ref" {
+                                let last_id = items[items.len() - 1]
+                                if last_id.to_u64() < st.vp.nodes.len() {
+                                    if st.vp.nodes[last_id.to_u64()].kind is .Keyword { ns: rns, name: rnm } {
+                                        let rfq = if rns.is_empty() { rnm.clone() } else { "$rns/$rnm" }
+                                        st.known_schema_vals.lookup(rfq)
+                                    } else { .None }
+                                } else { .None }
+                            } else { .None }
+                        } else { .None }
+                    } else { .None }
+                }
+                _ => .None
+            }
+            if next_opt is .Some(nxt) {
+                cur = nxt
+            } else {
+                break
+            }
+        }
+        return cur
     }
     if raw_name == "malli.core/type" && args.len() >= 1 {
         if malli_map_parts(st.vp, args[0]) is .Some((h, _, _)) { return h }
@@ -9104,9 +9152,15 @@ priv fn copy_form_plain(
     res
 }
 
-/// Evaluates a pure `.cljc`/`.cljs` schema-builder function call against prefiltered `known_schemas`
-/// (already scoped by the caller to schemas referenced by `arg_forms`).
-pub fn MacroEnv.eval_schema_fn_call(
+pub enum SchemaCallResult {
+    Missing
+    Ok { form_id: u32 }
+    EvalError { kind: str, message: str }
+}
+
+/// Evaluates a pure `.cljc`/`.cljs` schema-builder function call against prefiltered `known_schemas`,
+/// distinguishing missing functions from fatal host-JVM / step-budget evaluation failures.
+pub fn MacroEnv.eval_schema_fn_call_checked(
     mut env: MacroEnv,
     cp: cljs_ts.classpath.Classpath,
     fn_ns: str,
@@ -9115,11 +9169,12 @@ pub fn MacroEnv.eval_schema_fn_call(
     known_schemas: Map<str, u32>,
     arg_forms: Vec<u32>,
     span: cljs_ts.span.Span,
-) -> Option<u32> needs { std.sys.Fs } {
+) -> SchemaCallResult needs { std.sys.Fs } {
     if !env.has_fn_mode(cp, fn_ns, fn_name, true) {
-        return .None
+        return SchemaCallResult.Missing
     }
-    let st = take_eval_state(mut env, fn_ns, "$fn_ns/$fn_name", true, 0, 50_000, 96, false)
+    let fq = "$fn_ns/$fn_name"
+    let st = take_eval_state(mut env, fn_ns, fq, true, 0, 50_000, 96, false)
     let mkeys = known_schemas.keys_view()
     for i in 0..mkeys.len() {
         let k = mkeys[i].clone()
@@ -9132,26 +9187,70 @@ pub fn MacroEnv.eval_schema_fn_call(
     for i in 0..arg_forms.len() {
         st.arg_buf.push(cljs_ts.clj_val.form_to_val(pool, arg_forms[i], mut st.vp, false))
     }
+    let err_kind = ""
+    let err_msg = ""
     let res_opt: Option<u32> = try {
         .Some(invoke_ns_fn_by_name_from_arg_buf(mut env, cp, mut st, fn_ns, fn_name, arg_start, arg_forms.len())?)
     } catch {
-        EvalAbort.HostError { .. } => .None
-        EvalAbort.BudgetExceeded { .. } => .None
+        EvalAbort.HostError { offending, message } => {
+            err_kind = "macro-host-error"
+            err_msg = "schema builder '$fq' invoked unsupported host-JVM construct '$offending': $message"
+            .None
+        }
+        EvalAbort.BudgetExceeded { message } => {
+            err_kind = "schema-builder-budget"
+            err_msg = "schema builder '$fq' exceeded evaluation budget: $message"
+            .None
+        }
         EvalAbort.Thrown { .. } => .None
         EvalAbort.Recur => .None
     }
     let .Some(rv) = res_opt else {
         recycle_eval_state(mut env, move st)
-        return .None
+        if !err_kind.is_empty() {
+            return SchemaCallResult.EvalError { kind: err_kind, message: err_msg }
+        }
+        return SchemaCallResult.Missing
     }
     let s_budget: u64 = 200_000
     let sf_opt: Option<u32> = try {
         .Some(cljs_ts.clj_val.val_to_form_bounded(st.vp, rv, mut pool, span, mut s_budget)?)
     } catch {
-        cljs_ts.clj_val.FormBudgetError { .. } => .None
+        cljs_ts.clj_val.FormBudgetError { max_forms } => {
+            err_kind = "schema-builder-budget"
+            err_msg = "schema builder '$fq' output exceeded form budget ($max_forms)"
+            .None
+        }
     }
     recycle_eval_state(mut env, move st)
-    sf_opt
+    match sf_opt {
+        .Some(form_id) => SchemaCallResult.Ok { form_id }
+        .None => {
+            if !err_kind.is_empty() {
+                SchemaCallResult.EvalError { kind: err_kind, message: err_msg }
+            } else {
+                SchemaCallResult.Missing
+            }
+        }
+    }
+}
+
+/// Evaluates a pure `.cljc`/`.cljs` schema-builder function call against prefiltered `known_schemas`
+/// (already scoped by the caller to schemas referenced by `arg_forms`).
+priv fn MacroEnv.eval_schema_fn_call(
+    mut env: MacroEnv,
+    cp: cljs_ts.classpath.Classpath,
+    fn_ns: str,
+    fn_name: str,
+    mut pool: cljs_ts.edn.FormPool,
+    known_schemas: Map<str, u32>,
+    arg_forms: Vec<u32>,
+    span: cljs_ts.span.Span,
+) -> Option<u32> needs { std.sys.Fs } {
+    match env.eval_schema_fn_call_checked(cp, fn_ns, fn_name, mut pool, known_schemas, arg_forms, span) {
+        .Ok { form_id } => .Some(form_id)
+        _ => .None
+    }
 }
 
 priv fn MacroEnv.eval_pure_fn_call(
@@ -9217,13 +9316,21 @@ pub fn MacroEnv.capture_registrar_call_in_ns(
         if need_eval {
             let cap_before = st.captured.len()
             let copied = copy_form_plain(dst_pool, af, mut env.pools[caller_pidx.to_u64()])
+            let host_err: Option<(str, str)> = .None
             let evaled_opt: Option<u32> = try {
                 .Some(eval_expr(mut env, cp, mut st, caller_ns, caller_pidx, copied, empty_l)?)
             } catch {
-                EvalAbort.HostError { .. } => .None
+                EvalAbort.HostError { offending, message } => {
+                    host_err = .Some((offending, message))
+                    .None
+                }
                 EvalAbort.BudgetExceeded { .. } => .None
                 EvalAbort.Thrown { .. } => .None
                 EvalAbort.Recur => .None
+            }
+            if host_err is .Some((offending, msg)) {
+                recycle_eval_state(mut env, move st)
+                fail MacroEvalError { macro_fq, offending, message: msg }
             }
             if evaled_opt is .Some(ev) {
                 arg_vals.push(ev)

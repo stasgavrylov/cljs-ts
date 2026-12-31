@@ -7,6 +7,8 @@ pub struct AliasClosure {
     refs_used: Set<str>
     /// Input refs whose rendered body matched their value alias (so callers should reference the value alias instead!).
     input_dedup_to_value: Set<str>
+    /// Collision-free base TS alias names allocated for every schema keyword in this closure.
+    alias_names: Map<str, str>
     diagnostics: Vec<cljs_ts.ts_schema.SchemaDiag>
 }
 
@@ -425,11 +427,44 @@ pub fn build_alias_closure(
     }
     prune_cyclic_multi_defaults(mut tp, in_keys, mut input_compiled, mut in_graph)
 
+    // Allocate unique deterministic TS alias names across all keys in this closure
+    // so distinct keywords like `:demo/foo-bar` and `:demo/foo_bar` never collide on `Demo_FooBar`.
+    let all_alias_keys: Vec<str> = []
+    let seen_alias_keys: Set<str> = Set.new()
+    for i in 0..val_keys.len() {
+        if !seen_alias_keys.contains(val_keys[i]) {
+            let _ = seen_alias_keys.insert(val_keys[i].clone())
+            all_alias_keys.push(val_keys[i].clone())
+        }
+    }
+    for i in 0..in_keys.len() {
+        if !seen_alias_keys.contains(in_keys[i]) {
+            let _ = seen_alias_keys.insert(in_keys[i].clone())
+            all_alias_keys.push(in_keys[i].clone())
+        }
+    }
+    all_alias_keys.sort()
+    let alias_names: Map<str, str> = Map.new()
+    let used_alias_ids: Set<str> = Set.new()
+    for i in 0..all_alias_keys.len() {
+        let k = all_alias_keys[i]
+        let base = cljs_ts.ts_type.ref_base_name(k)
+        let candidate = base.clone()
+        let suffix: u64 = 2
+        while used_alias_ids.contains(candidate) {
+            candidate = "${base}_$suffix"
+            suffix += 1
+        }
+        let _ = used_alias_ids.insert(candidate.clone())
+        alias_names.insert(k.clone(), candidate)
+    }
+
     let safe_in_types: Map<str, u32> = Map.new()
     let input_dedup: Set<str> = Set.new()
     let prelim_rctx = cljs_ts.ts_type.RenderCtx {
         shared_types: shared_types_for_render.clone()
         input_dedup_to_value: Set.new()
+        alias_names: alias_names.clone()
     }
     for i in 0..in_keys.len() {
         let k = in_keys[i]
@@ -454,6 +489,7 @@ pub fn build_alias_closure(
     let rctx = cljs_ts.ts_type.RenderCtx {
         shared_types: shared_types_for_render.clone()
         input_dedup_to_value: input_dedup.clone()
+        alias_names: alias_names.clone()
     }
 
     // Collect all opaque brand symbols referenced by emitted aliases
@@ -481,25 +517,53 @@ pub fn build_alias_closure(
         declarations.push("declare const $bs: unique symbol;")
     }
 
-    // Emit value aliases + Extract<> branch aliases
+    // Emit value aliases + sorted Extract<> branch aliases (reserving generated names in `used_alias_ids`)
+    let emitted_alias_ids: Set<str> = used_alias_ids.clone()
+    for i in 0..in_keys.len() {
+        let k = in_keys[i]
+        if input_dedup.contains(k) { continue }
+        let base = match alias_names.get_view(k) {
+            .Some(allocated) => allocated.to_owned()
+            .None => cljs_ts.ts_type.ref_base_name(k)
+        }
+        let _ = emitted_alias_ids.insert("Input_$base")
+    }
     for i in 0..val_keys.len() {
         let k = val_keys[i]
         if safe_val_types.lookup(k) is .Some(ty) {
-            let alias_name = cljs_ts.ts_type.ref_base_name(k)
+            let alias_name = match alias_names.get_view(k) {
+                .Some(allocated) => allocated.to_owned()
+                .None => cljs_ts.ts_type.ref_base_name(k)
+            }
             let rendered = cljs_ts.ts_type.render(tp, ty, rctx)
             declarations.push("export type $alias_name = $rendered;")
             if value_compiled.lookup(k) is .Some(cr) {
                 if cr.multi_info is .Some(mi) {
                     let ref_s = cljs_ts.ts_type.render_ref_name(rctx, k, false)
                     let key_q = cljs_ts.ts_type.quote_ts_string(mi.key_str)
+                    let branch_decls: Vec<str> = []
+                    let seen_branch_raw: Set<str> = Set.new()
                     for b in 0..mi.branches.len() {
                         let br = mi.branches[b]
                         if br.is_literal && !br.value_lit.is_empty() {
                             let tag_nm = cljs_ts.munge.to_capital_case(br.value_raw)
-                            if cljs_ts.ts_type.is_valid_ts_ident(tag_nm) {
-                                declarations.push("export type ${alias_name}_$tag_nm = Extract<$ref_s, { $key_q: ${br.value_lit} }>;")
+                            if cljs_ts.ts_type.is_valid_ts_ident(tag_nm) && !seen_branch_raw.contains(tag_nm) {
+                                let _ = seen_branch_raw.insert(tag_nm.clone())
+                                let bbase = "${alias_name}_$tag_nm"
+                                let bname = bbase.clone()
+                                let bsuf: u64 = 2
+                                while emitted_alias_ids.contains(bname) {
+                                    bname = "${bbase}_$bsuf"
+                                    bsuf += 1
+                                }
+                                let _ = emitted_alias_ids.insert(bname.clone())
+                                branch_decls.push("export type $bname = Extract<$ref_s, { $key_q: ${br.value_lit} }>;")
                             }
                         }
+                    }
+                    branch_decls.sort()
+                    for bi in 0..branch_decls.len() {
+                        declarations.push(branch_decls[bi].clone())
                     }
                 }
             }
@@ -511,7 +575,10 @@ pub fn build_alias_closure(
         let k = in_keys[i]
         if input_dedup.contains(k) { continue }
         if safe_in_types.lookup(k) is .Some(ty) {
-            let base = cljs_ts.ts_type.ref_base_name(k)
+            let base = match alias_names.get_view(k) {
+                .Some(allocated) => allocated.to_owned()
+                .None => cljs_ts.ts_type.ref_base_name(k)
+            }
             let rendered = cljs_ts.ts_type.render(tp, ty, rctx)
             declarations.push("export type Input_$base = $rendered;")
         }
@@ -521,6 +588,7 @@ pub fn build_alias_closure(
         declarations: move declarations
         refs_used: move refs_used
         input_dedup_to_value: move input_dedup
+        alias_names: move alias_names
         diagnostics: move diagnostics
     }
 }

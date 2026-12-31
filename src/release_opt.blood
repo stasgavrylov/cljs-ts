@@ -41,39 +41,53 @@ priv fn fq_key(ns: str, name: str) -> str {
 }
 
 priv fn is_pure_core_fn(name: str) -> bool {
-    // Strictly first-order / constructor core functions that never invoke user callbacks
-    // and have no observable side effects when their return value is discarded.
+    // Strictly pure constructors, combinator builders, arithmetic, bitwise, and type predicates
+    // that never invoke user callbacks, dispatch open protocols, or realize lazy sequences.
     match name {
         "atom" | "volatile!" | "delay" | "partial" | "comp" | "complement" | "constantly" |
-        "juxt" | "fnil" | "every-pred" | "some-fn" | "memoize" | "identity" |
-        "hash-map" | "array-map" | "sorted-map" |
-        "hash-set" | "sorted-set" |
-        "vector" | "list" | "list*" | "set" | "vec" | "seq" | "sequence" |
-        "keyword" | "symbol" | "re-pattern" | "make-hierarchy" | "fn->comparator" |
-        "str" | "name" | "namespace" | "subs" | "format" | "pr-str" | "print-str" |
+        "juxt" | "fnil" | "every-pred" | "some-fn" | "memoize" | "identity" | "fn->comparator" |
+        "hash-map" | "array-map" | "sorted-map" | "hash-set" | "sorted-set" |
+        "vector" | "list" | "cons" | "range" | "repeat" |
+        "keyword" | "symbol" | "re-pattern" | "make-hierarchy" |
+        "subs" |
         "inc" | "dec" | "+" | "-" | "*" | "/" | "mod" | "rem" | "quot" | "min" | "max" | "abs" |
         "bit-and" | "bit-or" | "bit-xor" | "bit-not" | "bit-shift-left" | "bit-shift-right" |
         "unsigned-bit-shift-right" | "bit-shift-right-zero-fill" |
-        "not" | "boolean" | "=" | "not=" | "==" | "<" | "<=" | ">" | ">=" | "identical?" | "compare" |
+        "not" | "boolean" | "==" | "<" | "<=" | ">" | ">=" | "identical?" |
         "nil?" | "some?" | "true?" | "false?" | "boolean?" | "number?" | "integer?" | "int?" |
         "pos-int?" | "nat-int?" | "neg-int?" | "float?" | "double?" | "pos?" | "neg?" | "zero?" |
         "even?" | "odd?" | "string?" | "keyword?" | "simple-keyword?" | "qualified-keyword?" |
         "symbol?" | "simple-symbol?" | "qualified-symbol?" | "vector?" | "list?" | "seq?" |
         "sequential?" | "map?" | "set?" | "coll?" | "associative?" | "counted?" | "indexed?" |
         "fn?" | "ifn?" | "regexp?" | "uuid?" | "inst?" | "object?" | "array?" | "sorted?" |
-        "get" | "get-in" | "nth" | "first" | "second" | "rest" | "next" | "nfirst" | "fnext" |
-        "nnext" | "ffirst" | "last" | "butlast" | "peek" | "pop" | "count" | "empty" |
-        "empty?" | "not-empty" | "contains?" | "find" | "key" | "val" | "keys" | "vals" |
-        "assoc" | "assoc-in" | "dissoc" | "conj" | "disj" | "cons" | "merge" | "select-keys" |
-        "concat" | "flatten" | "range" | "repeat" | "reverse" | "distinct" | "distinct?" |
-        "dedupe" | "frequencies" | "zipmap" |
-        "interpose" | "interleave" | "partition" | "partition-all" |
-        "take" | "drop" | "take-nth" | "take-last" | "drop-last" | "split-at" | "subvec" |
-        "with-meta" | "meta" | "clj->js" | "js->clj" |
-        "re-find" | "re-matches" | "re-seq" | "js-obj" | "array" | "object-array" |
+        "js-obj" | "array" |
         "int" | "long" | "double" | "float" | "char" | "uuid" => true
         _ => false
     }
+}
+
+priv fn is_pure_clojure_string_fn(name: str) -> bool {
+    // Excludes callback-accepting `replace`, `replace-first`, and `escape`, as well as `join` (realizes seqs).
+    match name {
+        "blank?" | "capitalize" | "ends-with?" | "includes?" | "index-of" | "last-index-of" |
+        "lower-case" | "reverse" | "split" | "split-lines" | "starts-with?" |
+        "trim" | "trim-newline" | "triml" | "trimr" | "upper-case" => true
+        _ => false
+    }
+}
+
+priv fn is_pure_clojure_set_fn(name: str) -> bool {
+    // Excludes `select` (invokes user predicate) and seq-realizing relational ops.
+    match name {
+        "subset?" | "superset?" | "map-invert" => true
+        _ => false
+    }
+}
+
+priv fn is_pure_var_call(ns: str, name: str) -> bool {
+    (ns == "cljs.core" && is_pure_core_fn(name)) ||
+    (ns == "clojure.string" && is_pure_clojure_string_fn(name)) ||
+    (ns == "clojure.set" && is_pure_clojure_set_fn(name))
 }
 
 priv fn is_pure_expr(exprs: cljs_ts.ir.ExprPool, id: u32) -> bool {
@@ -133,10 +147,7 @@ priv fn is_pure_expr(exprs: cljs_ts.ir.ExprPool, id: u32) -> bool {
         .Call { callee, args } => {
             if callee.to_u64() >= exprs.nodes.len() { return false }
             let callee_pure = match exprs.nodes[callee.to_u64()].kind {
-                .VarRef { ns, name } => {
-                    (ns == "cljs.core" && is_pure_core_fn(name)) ||
-                    ns == "clojure.set" || ns == "clojure.string"
-                }
+                .VarRef { ns, name } => is_pure_var_call(ns, name)
                 .JsGlobal { path } => {
                     path.starts_with("Math.") || path == "goog.object.get" || path.starts_with("goog.string.")
                 }
@@ -918,11 +929,7 @@ priv fn expr_has_external_effect(own_ns: str, exprs: cljs_ts.ir.ExprPool, id: u3
             if callee.to_u64() < exprs.nodes.len() {
                 match exprs.nodes[callee.to_u64()].kind {
                     .VarRef { ns, name } => {
-                        if ns == "cljs.core" {
-                            if !is_pure_core_fn(name) { return true }
-                        } else if ns != own_ns && ns != "clojure.set" && ns != "clojure.string" {
-                            return true
-                        }
+                        if !is_pure_var_call(ns, name) { return true }
                     }
                     .JsGlobal { path } => {
                         if !path.starts_with("Math.") && path != "goog.object.get" && !path.starts_with("goog.string.") {
@@ -1953,11 +1960,15 @@ priv fn serialize_const_atom(
         .Nil => { out.push_str("null"); true }
         .Bool { val } => { out.push_str(if val { "true" } else { "false" }); true }
         .Int { raw } => {
-            if raw.contains("r") || raw.contains("R") || raw.ends_with("N") || raw.ends_with("M") || (raw.len() > 1 && raw.starts_with("0")) {
+            if raw.trim() == "-0" {
                 return false
             }
-            out.push_str(raw)
-            true
+            if cljs_ts.munge.normalize_num_lit_strict(raw, false) is .Some(norm) {
+                out.push_str(norm)
+                true
+            } else {
+                false
+            }
         }
         .Str { val } => {
             if val.len() > 48 { return false }
@@ -2277,6 +2288,111 @@ test "release optimization prunes dead code, folds goog.DEBUG, mangles internals
                 assert.equal(res.uriNil, false);
                 assert.equal(res.infFor, 8);
                 assert.equal(res.dynV, 6);
+            "##)
+            let _ = std.sys.Process.run(cmd)?
+        }?
+    }
+}
+
+test "release optimization preserves same-ns init, callbacks, lazy-seq effects, strict octals, and local ESM goog deps" {
+    provide { std.sys.Host } {
+        std.r#test.with_temp_dir("cljs_ts_rel_soundness") { root =>
+            let acme_dir = std.path.join(root, "src/acme")
+            let out_dir = std.path.join(root, "out")
+            std.sys.Fs.make_dir_all(acme_dir)?
+            std.sys.Fs.write_atomic(std.path.join(root, "deps.edn"), "{:paths [\"src\"]}\n")?
+            std.sys.Fs.write_atomic(
+                std.path.join(root, "shadow-cljs.edn"),
+                """
+                {:source-paths ["src"]
+                 :builds {:app {:target :npm-module
+                                :output-dir "out"
+                                :entries [acme.app]}}}
+                """,
+            )?
+            // Same-namespace initialization call in a require-only namespace
+            std.sys.Fs.write_atomic(
+                std.path.join(acme_dir, "boot.cljs"),
+                """
+                (ns acme.boot)
+                (defn init-global! []
+                  (aset js/globalThis "__acme_booted" true))
+                (init-global!)
+                """,
+            )?
+            // Bridged local ESM file importing an unbridged CJS file that uses globalThis.goog.math.Long
+            std.sys.Fs.write_atomic(
+                std.path.join(acme_dir, "long_cjs.js"),
+                """
+                exports.makeSeven = function() {
+                  return globalThis.goog.math.Long.fromInt(7).toNumber();
+                };
+                """,
+            )?
+            std.sys.Fs.write_atomic(
+                std.path.join(acme_dir, "long_helper.mjs"),
+                """
+                import longCjs from "./long_cjs.js";
+                export function makeSeven() {
+                  return longCjs.makeSeven();
+                }
+                """,
+            )?
+            std.sys.Fs.write_atomic(
+                std.path.join(acme_dir, "app.cljs"),
+                """
+                (ns acme.app
+                  (:require [acme.boot]
+                            [clojure.string :as str]
+                            ["./long_helper.mjs" :as lh]))
+                (def hits (atom 0))
+                (def ignored-cb (clj->js :x :keyword-fn (fn [_] (swap! hits inc) "x")))
+                (def ignored-str (str/replace "a" #"a" (fn [_] (swap! hits inc) "b")))
+                (def lazy-src (lazy-seq (swap! hits inc) [1]))
+                (def ignored-lazy (first lazy-src))
+                (def lazy-arr-src (lazy-seq (swap! hits inc) [2]))
+                (def ignored-obj-arr (object-array lazy-arr-src))
+                (def custom-named
+                  (reify INamed
+                    (-name [_] (swap! hits inc) "example")
+                    (-namespace [_] nil)))
+                (def ignored-named (name custom-named))
+                (defn ^:export check []
+                  #js {:booted (boolean (aget js/globalThis "__acme_booted"))
+                       :hits @hits
+                       :octals [[-010] [-010] [-010]]
+                       :negZeros [[-0] [-0] [-0]]
+                       :seven (lh/makeSeven)})
+                """,
+            )?
+
+            let opts = cljs_ts.CompileOptions {
+                build_id: "app"
+                mode: "release"
+                dts_enabled_override: .Some(false)
+            }
+            let rc = provide { std.sys.Stdio.Null } {
+                cljs_ts.compile_project(root, "", out_dir, [], opts)
+            }
+            assert rc == 0u8
+            assert std.sys.Fs.exists(std.path.join(out_dir, "acme.boot.js"))?
+            let k_js = std.sys.Fs.read_text(std.path.join(out_dir, "cljs_k.js"))?
+            assert !k_js.contains("-010")
+            assert k_js.contains("-8")
+
+            let cmd = std.sys.command("node")
+            cmd.cwd = out_dir
+            cmd.args.push("-e")
+            cmd.args.push(r##"
+                const assert = require("node:assert/strict");
+                const app = require("./acme.app.js");
+                const res = app.check();
+                assert.equal(res.booted, true);
+                assert.equal(res.hits, 5);
+                assert.equal(res.seven, 7);
+                const firstOct = res.octals._arr[0]._arr[0];
+                assert.equal(firstOct, -8);
+                assert.equal(Object.is(res.negZeros._arr[0]._arr[0], -0), true);
             "##)
             let _ = std.sys.Process.run(cmd)?
         }?

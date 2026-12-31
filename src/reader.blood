@@ -256,7 +256,7 @@ priv fn parse_number_or_sym(mut pool: cljs_ts.edn.FormPool, tok: str, span: cljs
                 let den_v: view str = tok[(slash + 1)..n]
                 return pool.add(cljs_ts.edn.FormKind.Ratio { num: num_v.to_owned(), den: den_v.to_owned() }, span)
             }
-            if has_dot || has_exp || (n > 1 && b[n - 1] == 'M') {
+            if has_dot || has_exp || (!is_radix && !is_hex && n > 1 && b[n - 1] == 'M') {
                 return pool.add(cljs_ts.edn.FormKind.Float { raw: tok.clone() }, span)
             }
             return pool.add(cljs_ts.edn.FormKind.Int { raw: tok.clone() }, span)

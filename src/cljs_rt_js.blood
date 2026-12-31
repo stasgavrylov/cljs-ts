@@ -1253,10 +1253,13 @@ function equiv(a, b) {
     return truth(a.__protos["cljs.core/IEquiv"]._equiv(a, b));
   }
   if (isSequential(a) && isSequential(b)) {
-    const sa = toJsArray(a), sb = toJsArray(b);
-    if (sa.length !== sb.length) return false;
-    for (let i = 0; i < sa.length; i++) if (!equiv(sa[i], sb[i])) return false;
-    return true;
+    let sa = seq(a), sb = seq(b);
+    while (sa != null && sb != null) {
+      if (!equiv(first(sa), first(sb))) return false;
+      sa = next(sa);
+      sb = next(sb);
+    }
+    return sa == null && sb == null;
   }
   if (a instanceof PersistentMap && b instanceof PersistentMap) {
     if (a._count !== b._count) return false;
@@ -1431,10 +1434,20 @@ function seq(x) {
   if (Array.isArray(x)) return x.length === 0 ? null : new PersistentList(x.slice(), null, 0);
   if (typeof x === "string") return x.length === 0 ? null : new PersistentList(Array.from(x), null, 0);
   if (typeof x[Symbol.iterator] === "function") {
-    const arr = Array.from(x);
-    return arr.length === 0 ? null : new PersistentList(arr, null, 0);
+    return es6IteratorSeq(x[Symbol.iterator]());
   }
   throw new Error(String(x) + " is not ISeqable");
+}
+
+function es6IteratorSeq(it) {
+  function step() {
+    return new LazySeq(() => {
+      const r = it.next();
+      if (r.done) return null;
+      return new Cons(r.value, step());
+    });
+  }
+  return seq(step());
 }
 
 function toJsArray(x) {
@@ -1587,8 +1600,12 @@ function nth(coll, n, notFound) {
       ? coll.__protos["cljs.core/IIndexed"]._nth(coll, idx, notFound)
       : coll.__protos["cljs.core/IIndexed"]._nth(coll, idx);
   }
-  const arr = toJsArray(coll);
-  if (idx >= 0 && idx < arr.length) return arr[idx];
+  if (idx >= 0) {
+    let s = seq(coll);
+    let i = idx;
+    while (s != null && i > 0) { s = next(s); i--; }
+    if (s != null) return first(s);
+  }
   if (notFound !== undefined) return notFound;
   throw new Error("Index out of bounds: " + n);
 }
@@ -2511,9 +2528,11 @@ function cat(rf) {
     if (args.length === 0) return invoke(rf);
     if (args.length === 1) return invoke(rf, args[0]);
     let acc = args[0];
-    for (const x of toJsArray(args[1])) {
-      acc = invoke(rf, acc, x);
-      if (acc instanceof Reduced) return new Reduced(acc);
+    let s = seq(args[1]);
+    while (s != null) {
+      acc = invoke(rf, acc, first(s));
+      if (acc instanceof Reduced) return acc;
+      s = next(s);
     }
     return acc;
   };
@@ -2521,33 +2540,28 @@ function cat(rf) {
 function mapcat(f, ...colls) {
   if (colls.length === 0) return comp(map(f), cat);
   const mapped = map(f, ...colls);
-  if (isLazyOrCustomSeq(mapped)) {
-    function stepOuter(osq) {
-      return new LazySeq(() => {
-        let os = seq(osq);
-        while (os != null) {
-          const is = seq(first(os));
-          if (is != null) {
-            return stepInner(is, os);
-          }
-          os = next(os);
+  function stepOuter(osq) {
+    return new LazySeq(() => {
+      let os = seq(osq);
+      while (os != null) {
+        const is = seq(first(os));
+        if (is != null) {
+          return stepInner(is, os);
         }
-        return null;
-      });
-    }
-    function stepInner(is, os) {
-      return new Cons(first(is), new LazySeq(() => {
-        const ni = next(is);
-        if (ni != null) return stepInner(ni, os);
-        const no = next(os);
-        return no == null ? null : seq(stepOuter(no));
-      }));
-    }
-    return stepOuter(mapped);
+        os = next(os);
+      }
+      return null;
+    });
   }
-  const out = [];
-  for (const s of toJsArray(mapped)) for (const x of toJsArray(s)) out.push(x);
-  return listLit(out);
+  function stepInner(is, os) {
+    return new Cons(first(is), new LazySeq(() => {
+      const ni = next(is);
+      if (ni != null) return stepInner(ni, os);
+      const no = next(os);
+      return no == null ? null : seq(stepOuter(no));
+    }));
+  }
+  return stepOuter(mapped);
 }
 
 function some(pred, coll) {
@@ -2901,35 +2915,30 @@ function partitionBy(f, coll) {
         if (prev === NOT_FOUND || equiv(v, prev)) {
           prev = v; buf.push(args[1]); return args[0];
         }
-        const c = vecLit(buf); buf = [args[1]]; prev = v;
-        return invoke(rf, args[0], c);
+        const c = vecLit(buf);
+        const res = invoke(rf, args[0], c);
+        if (res instanceof Reduced) {
+          buf = [];
+          prev = NOT_FOUND;
+          return res;
+        }
+        buf = [args[1]];
+        prev = v;
+        return res;
       };
     };
   }
-  if (isLazyOrCustomSeq(coll)) {
-    function buildRun(s) {
+  function buildPart(sq) {
+    return new LazySeq(() => {
+      const s = seq(sq);
       if (s == null) return null;
       const x0 = first(s), fv = invoke(f, x0);
-      const run = [x0];
-      let cur = next(s);
-      while (cur != null && equiv(invoke(f, first(cur)), fv)) {
-        run.push(first(cur));
-        cur = next(cur);
-      }
-      return new Cons(listLit(run), cur == null ? null : new LazySeq(() => buildRun(cur)));
-    }
-    return new LazySeq(() => buildRun(seq(coll)));
+      const run = new Cons(x0, takeWhile((x) => equiv(invoke(f, x), fv), next(s)));
+      const tail = new LazySeq(() => seq(buildPart(dropWhile((x) => equiv(invoke(f, x), fv), next(s)))));
+      return new Cons(run, tail);
+    });
   }
-  const arr = toJsArray(coll), out = [];
-  if (arr.length === 0) return EMPTY_LIST;
-  let cur = [arr[0]], prev = invoke(f, arr[0]);
-  for (let i = 1; i < arr.length; i++) {
-    const v = invoke(f, arr[i]);
-    if (equiv(v, prev)) cur.push(arr[i]);
-    else { out.push(listLit(cur)); cur = [arr[i]]; prev = v; }
-  }
-  out.push(listLit(cur));
-  return listLit(out);
+  return buildPart(coll);
 }
 
 function groupBy(f, coll) {
@@ -3192,6 +3201,11 @@ function jsToClj(x, ...opts) {
     if (typeof v !== "object") return v;
     if (v instanceof Keyword || v instanceof Sym || v.__isRecord || v instanceof Date || v instanceof RegExp) return v;
     if (v instanceof PersistentMap) {
+      if (v._cmp) {
+        let res = new PersistentMap([], v._meta, v._cmp);
+        for (const [mk, mv] of v._entries) res = res._assoc(conv(mk), conv(mv));
+        return res;
+      }
       const flat = [];
       for (const [mk, mv] of v._entries) flat.push(conv(mk), conv(mv));
       const res = mapLit(flat);
@@ -3202,6 +3216,14 @@ function jsToClj(x, ...opts) {
       return v._meta != null ? withMeta(res, v._meta) : res;
     }
     if (v instanceof PersistentSet) {
+      if (v._map._cmp) {
+        let m = new PersistentMap([], null, v._map._cmp);
+        for (const [k] of v._map._entries) {
+          const ck = conv(k);
+          m = m._assoc(ck, ck);
+        }
+        return new PersistentSet(m, v._meta);
+      }
       const res = setLit(v._map._entries.map(([k]) => conv(k)));
       return v._meta != null ? withMeta(res, v._meta) : res;
     }
@@ -4392,23 +4414,30 @@ Object.assign(core, {
         return function(...args) {
           if (args.length === 0) return invoke(rf);
           if (args.length === 1) return invoke(rf, args[0]);
+          if (n <= 0) return invoke(rf, args[0], args[1]);
           const takeIt = (i % n) === 0;
           i++;
           return takeIt ? invoke(rf, args[0], args[1]) : args[0];
         };
       };
     }
-    const a = toJsArray(coll), out = [];
-    for (let i = 0; i < a.length; i += Math.max(1, n)) out.push(a[i]);
-    return listLit(out);
+    if (n <= 0) {
+      return new LazySeq(() => {
+        const s = seq(coll);
+        return s == null ? null : seq(core.repeat(first(s)));
+      });
+    }
+    function step(sq) {
+      return new LazySeq(() => {
+        const s = seq(sq);
+        if (s == null) return null;
+        return new Cons(first(s), step(drop(n, s)));
+      });
+    }
+    return step(coll);
   },
   array_seq: (arr, i) => arraySeq(arr, i || 0),
-  es6_iterator_seq: (it) => {
-    const out = [];
-    let step = it.next();
-    while (!step.done) { out.push(step.value); step = it.next(); }
-    return out.length === 0 ? null : listLit(out);
-  },
+  es6_iterator_seq: (it) => es6IteratorSeq(it),
   es6_iterator: (coll) => new core.ES6Iterator(coll),
   es6_entries_iterator: (coll) => new core.ES6EntriesIterator(coll),
   swap_vals_BANG_: (a, f, ...args) => {
@@ -4961,38 +4990,45 @@ Object.assign(core, {
         };
       };
     }
-    const a = toJsArray(c), out = [];
-    for (let i = 0; i < a.length; i++) { if (i > 0) out.push(sep); out.push(a[i]); }
-    return listLit(out);
+    function step(sq, needSep) {
+      return new LazySeq(() => {
+        const s = seq(sq);
+        if (s == null) return null;
+        if (needSep) return new Cons(sep, new LazySeq(() => new Cons(first(s), step(next(s), true))));
+        return new Cons(first(s), step(next(s), true));
+      });
+    }
+    return step(c, false);
   },
   interleave: (...cs) => {
-    let sqs = cs.map(seq);
-    const out = [];
-    while (sqs.length > 0 && sqs.every(s => s != null)) {
-      for (const s of sqs) out.push(first(s));
-      sqs = sqs.map(next);
+    if (cs.length === 0) return EMPTY_LIST;
+    function step(seqs) {
+      return new LazySeq(() => {
+        const realized = seqs.map(seq);
+        if (realized.some(s => s == null)) return null;
+        function emit(idx) {
+          if (idx + 1 < realized.length) {
+            return new Cons(first(realized[idx]), new LazySeq(() => emit(idx + 1)));
+          }
+          return new Cons(first(realized[idx]), step(realized.map(next)));
+        }
+        return emit(0);
+      });
     }
-    return listLit(out);
+    return step(cs);
   },
   flatten: (x) => {
-    const out = [];
-    function rec(v) {
-      if (isSequential(v)) for (const e of toJsArray(v)) rec(e);
-      else out.push(v);
-    }
-    if (isSequential(x)) rec(x);
-    return listLit(out);
+    if (!isSequential(x)) return EMPTY_LIST;
+    return filter((v) => !isSequential(v), rest(core.tree_seq(isSequential, seq, x)));
   },
   tree_seq: (branchP, childrenFn, root) => {
-    const out = [];
     function walk(node) {
-      out.push(node);
-      if (truth(invoke(branchP, node))) {
-        for (const c of toJsArray(invoke(childrenFn, node))) walk(c);
-      }
+      return new LazySeq(() => new Cons(
+        node,
+        truth(invoke(branchP, node)) ? mapcat(walk, invoke(childrenFn, node)) : null
+      ));
     }
-    walk(root);
-    return listLit(out);
+    return walk(root);
   },
   range: function(a, b, step) {
     let start = 0, end = Infinity, st = 1;
@@ -5028,21 +5064,45 @@ Object.assign(core, {
     return listLit(out);
   },
   iterate: (f, x) => {
-    function step(v) { return new LazySeq(() => new Cons(v, step(invoke(f, v)))); }
+    function step(v) { return new LazySeq(() => new Cons(v, new LazySeq(() => seq(step(invoke(f, v)))))); }
     return step(x);
   },
   cycle: (c) => {
-    const a = toJsArray(c);
-    if (a.length === 0) return EMPTY_LIST;
-    function step(i) { return new LazySeq(() => new Cons(a[i % a.length], step(i + 1))); }
-    return step(0);
+    return new LazySeq(() => {
+      const head = seq(c);
+      if (head == null) return null;
+      function step(cur) {
+        return new LazySeq(() => {
+          const s = seq(cur);
+          if (s == null) return seq(step(head));
+          return new Cons(first(s), step(next(s)));
+        });
+      }
+      return seq(step(head));
+    });
   },
   take_last: (n, c) => { const a = toJsArray(c); return a.length === 0 ? null : listLit(a.slice(Math.max(0, a.length - n))); },
   drop_last: function(a, b) {
     const n = arguments.length === 1 ? 1 : a;
     const c = arguments.length === 1 ? a : b;
-    const arr = toJsArray(c);
-    return listLit(arr.slice(0, Math.max(0, arr.length - n)));
+    return new LazySeq(() => {
+      const base = seq(c);
+      if (base == null) return null;
+      if (n <= 0) return base;
+      let lead = base;
+      for (let i = 0; i < n && lead != null; i++) lead = next(lead);
+      if (lead == null) return null;
+      function step(l, t) {
+        return new LazySeq(() => {
+          const sl = seq(l);
+          if (sl == null) return null;
+          const st = seq(t);
+          if (st == null) return null;
+          return new Cons(first(st), step(next(sl), next(st)));
+        });
+      }
+      return seq(step(lead, base));
+    });
   },
   // Function combinators
   apply, comp, partial, complement, juxt,
@@ -5987,6 +6047,71 @@ test "runtime supports lazy partition/cons/reductions over iterate, MultiFn Var 
             assert.equal($C.vector_QMARK_($C.second(convertedList)), true);
             const convertedSet = $C.js__GT_clj(rt.setLit([{ b: 3 }]), rt.kw(null, 'keywordize-keys'), true);
             assert.equal($C.get($C.first($C.seq(convertedSet)), rt.kw(null, 'b')), 3);
+
+            // 12. cat transducer unwraps Reduced properly & is lazy; js->clj preserves sorted comparators
+            const catRes = $C.into(rt.vecLit([]), $C.comp($C.cat, $C.take(1)), rt.vecLit([rt.vecLit([1, 2])]));
+            assert.equal($C.vector_QMARK_(catRes), true);
+            assert.equal($C.count(catRes), 1);
+            assert.equal($C.first(catRes), 1);
+            const catInf = $C.into(rt.vecLit([]), $C.comp($C.cat, $C.take(2)), rt.vecLit([$C.repeat(9)]));
+            assert.equal($C.count(catInf), 2);
+            assert.equal($C.first(catInf), 9);
+            assert.equal($C.second(catInf), 9);
+
+            const descCmp = (a, b) => (a > b ? -1 : a < b ? 1 : 0);
+            const sm = $C.sorted_map_by(descCmp, 1, { x: 1 }, 2, { x: 2 });
+            const smConv = $C.js__GT_clj(sm, rt.kw(null, 'keywordize-keys'), true);
+            assert.equal($C.sorted_QMARK_(smConv), true);
+            const sm2 = $C.assoc(smConv, 3, rt.mapLit([rt.kw(null, 'x'), 3]));
+            assert.equal($C.first($C.keys(sm2)), 3);
+            assert.equal($C.get($C.get(smConv, 2), rt.kw(null, 'x')), 2);
+            const ssSorted = $C.sorted_set_by(descCmp, 1, 2);
+            const ssConv = $C.js__GT_clj(ssSorted);
+            assert.equal($C.sorted_QMARK_(ssConv), true);
+            assert.equal($C.first($C.seq($C.conj(ssConv, 3))), 3);
+
+            // 13. Infinite-sequence laziness across nth, =, seq/es6-iterator-seq, mapcat, partition-by, take-nth,
+            // interpose, interleave, flatten, tree-seq, iterate, cycle, and drop-last
+            assert.equal($C.nth($C.iterate($C.inc, 0), 3), 3);
+            let iterStepCalls = 0;
+            const lazyIter = $C.iterate((x) => { iterStepCalls++; return x + 1; }, 10);
+            assert.equal($C.first(lazyIter), 10);
+            assert.equal(iterStepCalls, 0);
+            assert.equal($C.second(lazyIter), 11);
+            assert.equal(iterStepCalls, 1);
+
+            assert.equal($C._EQ_($C.repeat(1), $C.repeat(2)), false);
+            assert.equal($C._EQ_(rt.vecLit([1]), $C.range()), false);
+
+            function* guardedGen() { yield 101; yield 202; throw new Error("generator drained eagerly!"); }
+            const gSeq = $C.seq(guardedGen());
+            assert.equal($C.first(gSeq), 101);
+            assert.equal($C.first($C.es6_iterator_seq(guardedGen())), 101);
+            const catGen = $C.into(rt.vecLit([]), $C.comp($C.cat, $C.take(1)), rt.vecLit([guardedGen()]));
+            assert.deepEqual($C.clj__GT_js(catGen), [101]);
+
+            assert.deepEqual($C.clj__GT_js($C.take(3, $C.mapcat((x) => $C.repeat(x), rt.vecLit([7])))), [7, 7, 7]);
+            assert.equal($C.first($C.first($C.partition_by($C.identity, $C.repeat(1)))), 1);
+            const pbXform = $C.into(rt.vecLit([]), $C.comp($C.partition_by($C.even_QMARK_), $C.take(1)), rt.vecLit([2, 4, 1]));
+            assert.deepEqual($C.clj__GT_js(pbXform), [[2, 4]]);
+
+            assert.deepEqual($C.clj__GT_js($C.take(3, $C.take_nth(2, $C.range()))), [0, 2, 4]);
+            assert.deepEqual($C.clj__GT_js($C.take(3, $C.take_nth(0, rt.vecLit([42, 99])))), [42, 42, 42]);
+            assert.deepEqual($C.clj__GT_js($C.take(5, $C.interpose(rt.kw(null, 'sep'), $C.range()))), [0, 'sep', 1, 'sep', 2]);
+            assert.deepEqual($C.clj__GT_js($C.take(4, $C.interleave($C.range(), $C.repeat(rt.kw(null, 'x'))))), [0, 'x', 1, 'x']);
+            assert.deepEqual($C.clj__GT_js($C.take(4, $C.flatten(rt.vecLit([1, rt.vecLit([2, $C.range()])])))), [1, 2, 0, 1]);
+            assert.deepEqual(
+              $C.clj__GT_js($C.take(4, $C.tree_seq(() => true, (n) => rt.vecLit([n * 2, n * 2 + 1]), 1))),
+              [1, 2, 4, 8],
+            );
+            assert.deepEqual($C.clj__GT_js($C.take(5, $C.cycle($C.range()))), [0, 1, 2, 3, 4]);
+            assert.deepEqual($C.clj__GT_js($C.take(5, $C.cycle(rt.vecLit([1, 2])))), [1, 2, 1, 2, 1]);
+            assert.deepEqual($C.clj__GT_js($C.take(3, $C.drop_last(2, $C.range()))), [0, 1, 2]);
+            assert.deepEqual($C.clj__GT_js($C.drop_last(2, rt.vecLit([1, 2, 3, 4]))), [1, 2]);
+            function* finiteGen() { yield 1; yield 2; yield 3; }
+            assert.deepEqual($C.clj__GT_js($C.drop_last(1, finiteGen())), [1, 2]);
+            function* guardedDropGen() { yield 10; yield 20; yield 30; throw new Error("drop-last drained!"); }
+            assert.deepEqual($C.clj__GT_js($C.take(1, $C.drop_last(1, guardedDropGen()))), [10]);
             "##
             let cmd = std.sys.command("node")
             cmd.cwd = dir

@@ -24,7 +24,7 @@ Given a project with a `shadow-cljs.edn` (`:builds {:app {:entries [...]}}`), `c
 
 ### With `mise` (prebuilt binary, no Blood toolchain needed)
 
-Prebuilt native binaries are published on [GitHub Releases](https://github.com/stasgavrylov/cljs-ts/releases) for macOS arm64 (`darwin-arm64`), Linux x86_64 (`linux-x86_64`), and Linux arm64 (`linux-arm64`).
+Prebuilt native binaries are published on [GitHub Releases](https://github.com/stasgavrylov/cljs-ts/releases) for macOS arm64 (`darwin-arm64`), macOS x86_64 (`darwin-x86_64`), Linux x86_64 (`linux-x86_64`), and Linux arm64 (`linux-arm64`).
 
 Add `cljs_ts` to your project's `mise.toml`:
 
