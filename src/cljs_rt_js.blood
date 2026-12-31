@@ -3206,7 +3206,7 @@ function jsToClj(x, ...opts) {
       return v._meta != null ? withMeta(res, v._meta) : res;
     }
     if (v instanceof PersistentList || v instanceof LazySeq || v instanceof Cons || v instanceof RSeq) {
-      const res = list(...toJsArray(v).map(conv));
+      const res = listLit(toJsArray(v).map(conv));
       return v._meta != null ? withMeta(res, v._meta) : res;
     }
     if (isColl(v)) return v;
@@ -5982,6 +5982,11 @@ test "runtime supports lazy partition/cons/reductions over iterate, MultiFn Var 
             assert.equal($C.vector_QMARK_($C.get(converted, rt.kw(null, 'args'))), true);
             assert.equal($C.map_QMARK_($C.get(converted, rt.kw(null, 'opts'))), true);
             assert.equal($C.get($C.nth($C.get(converted, rt.kw(null, 'args')), 1), rt.kw(null, 'operator')), 'value');
+            const convertedList = $C.js__GT_clj($C.list({ a: 1 }, [2]), rt.kw(null, 'keywordize-keys'), true);
+            assert.equal($C.get($C.first(convertedList), rt.kw(null, 'a')), 1);
+            assert.equal($C.vector_QMARK_($C.second(convertedList)), true);
+            const convertedSet = $C.js__GT_clj(rt.setLit([{ b: 3 }]), rt.kw(null, 'keywordize-keys'), true);
+            assert.equal($C.get($C.first($C.seq(convertedSet)), rt.kw(null, 'b')), 3);
             "##
             let cmd = std.sys.command("node")
             cmd.cwd = dir
