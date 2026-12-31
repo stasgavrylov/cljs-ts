@@ -1558,33 +1558,37 @@ function count(x) {
 
 function nth(coll, n, notFound) {
   if (coll == null) return notFound === undefined ? null : notFound;
+  if (typeof n !== "number" || Number.isNaN(n)) {
+    throw new Error("Index must be an integer: " + n);
+  }
+  const idx = n < 0 ? -1 : Math.floor(n);
   if (coll instanceof PersistentList) {
-    if (n >= 0 && n < coll.length) return coll._base[coll._offset + n];
+    if (idx >= 0 && idx < coll.length) return coll._base[coll._offset + idx];
     if (notFound !== undefined) return notFound;
     throw new Error("Index out of bounds: " + n);
   }
   if (coll instanceof PersistentVector || coll instanceof MapEntry || coll instanceof TransientVector) {
-    if (n >= 0 && n < coll._arr.length) return coll._arr[n];
+    if (idx >= 0 && idx < coll._arr.length) return coll._arr[idx];
     if (notFound !== undefined) return notFound;
     throw new Error("Index out of bounds: " + n);
   }
   if (Array.isArray(coll) || typeof coll === "string") {
-    if (n >= 0 && n < coll.length) return coll[n];
+    if (idx >= 0 && idx < coll.length) return coll[idx];
     if (notFound !== undefined) return notFound;
     throw new Error("Index out of bounds: " + n);
   }
   if (coll.__reifyProtos && coll.__reifyProtos["cljs.core/IIndexed"]) {
     return arguments.length >= 3
-      ? coll.__reifyProtos["cljs.core/IIndexed"]._nth(coll, n, notFound)
-      : coll.__reifyProtos["cljs.core/IIndexed"]._nth(coll, n);
+      ? coll.__reifyProtos["cljs.core/IIndexed"]._nth(coll, idx, notFound)
+      : coll.__reifyProtos["cljs.core/IIndexed"]._nth(coll, idx);
   }
   if (coll.__protos && coll.__protos["cljs.core/IIndexed"]) {
     return arguments.length >= 3
-      ? coll.__protos["cljs.core/IIndexed"]._nth(coll, n, notFound)
-      : coll.__protos["cljs.core/IIndexed"]._nth(coll, n);
+      ? coll.__protos["cljs.core/IIndexed"]._nth(coll, idx, notFound)
+      : coll.__protos["cljs.core/IIndexed"]._nth(coll, idx);
   }
   const arr = toJsArray(coll);
-  if (n >= 0 && n < arr.length) return arr[n];
+  if (idx >= 0 && idx < arr.length) return arr[idx];
   if (notFound !== undefined) return notFound;
   throw new Error("Index out of bounds: " + n);
 }
@@ -3186,7 +3190,26 @@ function jsToClj(x, ...opts) {
   function conv(v) {
     if (v === null || v === undefined) return v;
     if (typeof v !== "object") return v;
-    if (v instanceof Keyword || v instanceof Sym || isColl(v) || v.__isRecord || v instanceof Date || v instanceof RegExp) return v;
+    if (v instanceof Keyword || v instanceof Sym || v.__isRecord || v instanceof Date || v instanceof RegExp) return v;
+    if (v instanceof PersistentMap) {
+      const flat = [];
+      for (const [mk, mv] of v._entries) flat.push(conv(mk), conv(mv));
+      const res = mapLit(flat);
+      return v._meta != null ? withMeta(res, v._meta) : res;
+    }
+    if (v instanceof PersistentVector || v instanceof MapEntry) {
+      const res = vecLit(v._arr.map(conv));
+      return v._meta != null ? withMeta(res, v._meta) : res;
+    }
+    if (v instanceof PersistentSet) {
+      const res = setLit(v._map._entries.map(([k]) => conv(k)));
+      return v._meta != null ? withMeta(res, v._meta) : res;
+    }
+    if (v instanceof PersistentList || v instanceof LazySeq || v instanceof Cons || v instanceof RSeq) {
+      const res = list(...toJsArray(v).map(conv));
+      return v._meta != null ? withMeta(res, v._meta) : res;
+    }
+    if (isColl(v)) return v;
     if (Array.isArray(v)) return vecLit(v.map(conv));
     const proto = Object.getPrototypeOf(v);
     if (proto === Object.prototype || proto === null) {
@@ -5949,6 +5972,16 @@ test "runtime supports lazy partition/cons/reductions over iterate, MultiFn Var 
             const sbAtom = new rt.goog.string.StringBuffer();
             $C._pr_writer(aSample, new $C.StringBufferWriter(sbAtom), null);
             assert.equal(sbAtom.toString(), '#object[cljs.core.Atom {:val 42}]');
+
+            // 11. nth rejects non-numeric index; js->clj recurses into CLJS collections containing JS objects/arrays
+            assert.throws(() => $C.nth(vSample, null), /Index must be an integer/);
+            assert.throws(() => $C.nth(vSample, undefined), /Index must be an integer/);
+            assert.equal($C.nth(null, null), null);
+            const mixedMap = rt.mapLit([rt.kw(null, 'args'), [1, { operator: 'value' }], rt.kw(null, 'opts'), {}]);
+            const converted = $C.js__GT_clj(mixedMap, rt.kw(null, 'keywordize-keys'), true);
+            assert.equal($C.vector_QMARK_($C.get(converted, rt.kw(null, 'args'))), true);
+            assert.equal($C.map_QMARK_($C.get(converted, rt.kw(null, 'opts'))), true);
+            assert.equal($C.get($C.nth($C.get(converted, rt.kw(null, 'args')), 1), rt.kw(null, 'operator')), 'value');
             "##
             let cmd = std.sys.command("node")
             cmd.cwd = dir
