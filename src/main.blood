@@ -809,7 +809,7 @@ pub fn compile_project(
     0u8
 }
 
-pub const CLJS_TS_VERSION: str = "0.1.5"
+pub const CLJS_TS_VERSION: str = "0.1.6"
 
 priv fn emit_skill_topic(raw_topic: str) -> u8 needs { std.sys.Stdio } {
     let topic = raw_topic.trim()

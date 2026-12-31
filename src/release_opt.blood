@@ -2310,6 +2310,17 @@ test "release optimization preserves same-ns init, callbacks, lazy-seq effects, 
                                 :entries [acme.app]}}}
                 """,
             )?
+            // Self-contained clojure.string stub so the test never depends on host ~/.m2/repository
+            let clj_dir = std.path.join(root, "src/clojure")
+            std.sys.Fs.make_dir_all(clj_dir)?
+            std.sys.Fs.write_atomic(
+                std.path.join(clj_dir, "string.cljs"),
+                """
+                (ns clojure.string)
+                (defn replace [s re f]
+                  (.replace s re f))
+                """,
+            )?
             // Same-namespace initialization call in a require-only namespace
             std.sys.Fs.write_atomic(
                 std.path.join(acme_dir, "boot.cljs"),
